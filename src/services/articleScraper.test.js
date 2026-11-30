@@ -12,6 +12,7 @@ import {
     extractArticleFromHtml,
     scrapeArticle,
     postProcessContent,
+    cleanArticleDom,
 } from './articleScraper';
 import { parseFeedXml, parseHomepageHtml } from './newsService';
 import { extractImageFromHtml } from './imageScraper';
@@ -266,6 +267,113 @@ describe('articleScraper multi-strategy extraction', () => {
         expect(processed).toContain('করে');
         expect(processed).toContain('দিন');
         expect(processed).toContain('সব');
+    });
+
+    it('trims duplicate top metadata, Google News banners, inline Read More cards, and Popular/Latest/Tag footers', () => {
+        const clutteredHtml = `
+            <div>
+                <p>প্রকাশিত: ০২:০৬, ১ ডিসেম্বর ২০২৬ , ১ ডিসেম্বর ২০২৬</p>
+                <p>নিজস্ব প্রতিবেদক || রাইজিংবিডি.কম</p>
+                <p>ফাইল ছবি</p>
+                <p><a href="https://news.google.com/publications/CAAq123"><img src="https://cdn.risingbd.com/google-news-follow.png" alt="Follow Google News" /></a></p>
+                <p>রাজশাহী বিভাগে গত এক বছরে ৮৬ হাজার ১৫ জনের এইচআইভি পরীক্ষা করে ১২৭ জনের শরীরে ভাইরাসটি শনাক্ত হয়েছে।</p>
+                <p>মঙ্গলবার ১ ডিসেম্বর বিশ্ব এইডস দিবস। রাজশাহী বিভাগের এইচআইভি সংক্রমণের পরিসংখ্যান বিশ্লেষণে দেখা যায়, আক্রান্ত শনাক্তের সংখ্যায় রাজশাহী জেলা অন্য জেলাগুলোর তুলনায় অনেক এগিয়ে।</p>
+                <div class="inline-related">
+                    <h3>আরো পড়ুন</h3>
+                    <a href="https://www.risingbd.com/health/1"><img src="https://cdn.risingbd.com/thumb1.jpg" /><span>বিষণ্নতা নিয়ে নতুন তথ্য দিলেন বিজ্ঞানীরা</span></a>
+                    <a href="https://www.risingbd.com/health/2"><img src="https://cdn.risingbd.com/thumb2.jpg" /><span>নোবিপ্রবিতে ১৩১ প্রজাতি বন্যপ্রাণী শনাক্ত</span></a>
+                </div>
+                <p>চিকিৎসকরা বলছেন, নিয়মিত পরীক্ষা ও সচেতনতা বাড়ালে সংক্রমণ অনেকটাই নিয়ন্ত্রণে আনা সম্ভব।</p>
+                <h3><a href="/popular">জনপ্রিয় খবর</a></h3>
+                <div><a href="/news/1"><img src="https://cdn.risingbd.com/pop1.jpg" />ঝিনাইদহে বিএনপি কর্মীকে মামলা</a></div>
+                <h3><a href="/latest">সর্বশেষ</a></h3>
+                <div><a href="/news/2"><img src="https://cdn.risingbd.com/lat1.jpg" />আ. লীগ নেতাকে ছাড়াতে গিয়ে বিপাকে</a></div>
+                <p>Source: <a href="https://www.risingbd.com/bangladesh/news/673574">https://www.risingbd.com/bangladesh/news/673574</a></p>
+                <p>সম্পর্কিত বিষয়:</p>
+                <ul>
+                    <li><a href="/tag/1">শনাক্ত</a></li>
+                    <li><a href="/tag/2">রাজশাহী</a></li>
+                </ul>
+            </div>
+        `;
+
+        const cleaned = cleanArticleDom(clutteredHtml);
+
+        // Real article paragraphs must remain intact (including paragraph AFTER inline Read More!)
+        expect(cleaned).toContain('রাজশাহী বিভাগে গত এক বছরে ৮৬ হাজার ১৫ জনের');
+        expect(cleaned).toContain('মঙ্গলবার ১ ডিসেম্বর বিশ্ব এইডস দিবস');
+        expect(cleaned).toContain('নিয়মিত পরীক্ষা ও সচেতনতা বাড়ালে');
+
+        // Unnecessary elements must all be stripped
+        expect(cleaned).not.toContain('প্রকাশিত:');
+        expect(cleaned).not.toContain('নিজস্ব প্রতিবেদক || রাইজিংবিডি.কম');
+        expect(cleaned).not.toContain('ফাইল ছবি');
+        expect(cleaned).not.toContain('news.google.com');
+        expect(cleaned).not.toContain('google-news-follow.png');
+        expect(cleaned).not.toContain('আরো পড়ুন');
+        expect(cleaned).not.toContain('বিষণ্নতা নিয়ে নতুন তথ্য');
+        expect(cleaned).not.toContain('জনপ্রিয় খবর');
+        expect(cleaned).not.toContain('সর্বশেষ');
+        expect(cleaned).not.toContain('Source:');
+        expect(cleaned).not.toContain('সম্পর্কিত বিষয়');
+        expect(cleaned).not.toContain('href="/tag/1"');
+    });
+
+    it('rejects site footer boilerplate and falls back to rendered HTML (JagoNews24 Next.js case)', async () => {
+        const footerOnlyShell = `
+        <html>
+          <body>
+            <div id="root">Loading...</div>
+            <footer>
+              <h3>Jagonews24: বস্তুনিষ্ঠ সংবাদের অনলাইন ঠিকানা</h3>
+              <p>জাগোনিউজ২৪ বাংলাদেশের শীর্ষস্থানীয় অনলাইন নিউজ পোর্টাল। রাজনীতি, অর্থনীতি, খেলাধুলা ও বিনোদনসহ দেশ-বিদেশের সর্বশেষ ব্রেকিং নিউজ ও নির্ভরযোগ্য সংবাদের জন্য সাথেই থাকুন জাগোনিউজ২৪-এর।</p>
+              <h4>অ্যাপ ডাউনলোড করুন</h4>
+              <p>সম্পাদক: কে. এম. জিয়াউল হক</p>
+              <p>© ২০২৬ সর্বস্বত্ব সংরক্ষিত | জাগোনিউজ২৪.কম</p>
+              <p>একেসি প্রাইভেট লিমিটেডের একটি প্রতিষ্ঠান</p>
+            </footer>
+          </body>
+        </html>`;
+
+        const renderedHtml = `
+        <html>
+          <head><meta property="og:image" content="https://cdn.jagonews24.com/dru.jpg" /></head>
+          <body>
+            <div class="dp2-body">
+              <p>ঢাকা রিপোর্টার্স ইউনিটির (ডিআরইউ) কার্যনির্বাহী সদস্য নির্বাচিত হয়েছেন জাগো নিউজের জ্যেষ্ঠ প্রতিবেদক নাজমুল।</p>
+              <p>রোববার রাজধানীর সেগুনবাগিচায় ডিআরইউ প্রাঙ্গণে দিনব্যাপী উৎসবমুখর পরিবেশে ভোটগ্রহণ অনুষ্ঠিত হয় এবং সন্ধ্যায় ফলাফল ঘোষণা করা হয়।</p>
+            </div>
+          </body>
+        </html>`;
+
+        const extractedPrimary = await extractArticleFromHtml(footerOnlyShell, 'https://www.jagonews24.com/national/news/1185500', 'jago-news');
+        expect(extractedPrimary.best).toBeNull();
+
+        const result = await scrapeArticle('https://www.jagonews24.com/national/news/1185500', 'jago-news', {
+            fetcher: async () => footerOnlyShell,
+            renderedFetcher: async () => renderedHtml,
+        });
+        expect(result).toBeTruthy();
+        expect(result.content).toContain('ঢাকা রিপোর্টার্স ইউনিটির');
+        expect(result.content).not.toContain('সর্বস্বত্ব সংরক্ষিত');
+        expect(result.image).toBe('https://cdn.jagonews24.com/dru.jpg');
+    });
+
+    it('extracts article body from Next.js App Router self.__next_f.push RSC payloads', async () => {
+        const bodyHtml = '<p>সিরাজগঞ্জ শহরে দুর্বৃত্তের ছুরিকাঘাতে এক তরুণ নিহত হয়েছেন বলে জানিয়েছে পুলিশ।</p><p>পরে স্থানীয়রা গুরুতর আহত অবস্থায় তাকে উদ্ধার করে সিরাজগঞ্জ সদর হাসপাতালে নিয়ে গেলে চিকিৎসক মৃত ঘোষণা করেন।</p>';
+        const payloadChunk = JSON.stringify(`5:["$","div",null,{"details":${JSON.stringify(bodyHtml)}}]`);
+        const rscHtml = `
+        <html>
+          <head>
+            <script>self.__next_f.push([1,${payloadChunk}])</script>
+          </head>
+          <body><div id="__next"></div></body>
+        </html>`;
+
+        const extracted = await extractArticleFromHtml(rscHtml, 'https://www.jagonews24.com/country/news/1185553', 'jago-news');
+        expect(extracted?.best).toBeTruthy();
+        expect(extracted.best.strategy).toBe('embedded-json');
+        expect(extracted.best.content).toContain('সিরাজগঞ্জ শহরে দুর্বৃত্তের ছুরিকাঘাতে');
     });
 });
 

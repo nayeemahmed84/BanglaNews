@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, lazy } from 'react';
 import { X, ExternalLink, Clock, Share2, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff } from 'lucide-react';
-import { scrapeArticle } from '../services/articleScraper';
+import { scrapeArticle, cleanArticleDom, isFooterOrBoilerplate } from '../services/articleScraper';
 import { estimateReadingTime } from '../utils/readingTime';
 import { saveForOffline, removeOfflineArticle, isArticleSaved } from '../services/offlineStorage';
 import {
@@ -157,16 +157,20 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                     try {
                         const cached = await getArticleById(news.id);
                         if (!cancelled && cached?.contentHtml) {
-                            setFullContentHtml(cached.contentHtml);
-                            if (cached.content && cached.content.length > (content?.length || 0)) {
-                                setFullContent(cached.content);
+                            const cleanedCached = cleanArticleDom(cached.contentHtml);
+                            const plainCached = cleanedCached.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+                            if (plainCached.length >= 100 && !isFooterOrBoilerplate(plainCached)) {
+                                setFullContentHtml(cleanedCached);
+                                if (cached.content && cached.content.length > (content?.length || 0)) {
+                                    setFullContent(cached.content);
+                                }
+                                if (cached.image) {
+                                    setFullImage(cached.image);
+                                }
+                                setScraped(true);
+                                setLoading(false);
+                                return;
                             }
-                            if (cached.image) {
-                                setFullImage(cached.image);
-                            }
-                            setScraped(true);
-                            setLoading(false);
-                            return;
                         }
                     } catch {
                         // Continue to live scrape if cache check fails
