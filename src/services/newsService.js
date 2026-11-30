@@ -1,4 +1,10 @@
 import { analyzeSentiment, getSmartCategory } from '../utils/textAnalysis';
+import {
+  parsePublicationDate,
+  isWithinDateRange,
+  compareByPubDateDesc,
+  mergePublicationDate
+} from '../utils/dateUtils';
 
 // Multiple CORS proxies as fallback
 const CORS_PROXIES = [
@@ -9,6 +15,16 @@ const CORS_PROXIES = [
 
 const RATE_LIMIT_DELAY = 800;
 const MAX_AGE_DAYS = 3;
+export const SOURCE_CONCURRENCY_LIMIT = 3;
+const REQUEST_TIMEOUT_MS = 8000;
+
+const createAbortError = () => {
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+};
+
+const isAbortError = (err) => Boolean(err && err.name === 'AbortError');
 
 export const DEFAULT_SOURCES = [
   {
@@ -113,7 +129,7 @@ export const discoverSource = async (initialUrl) => {
             rssUrl = testUrl;
             break;
           }
-        } catch (e) { continue; }
+        } catch { continue; }
       }
     }
 
@@ -135,53 +151,25 @@ export const discoverSource = async (initialUrl) => {
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-const isWithinDateRange = (date) => {
-  const now = new Date();
-  const maxAge = new Date(now.getTime() - (MAX_AGE_DAYS * 24 * 60 * 60 * 1000));
-  return date >= maxAge;
-};
-
-const BANGLA_DIGITS = { '০': 0, '১': 1, '২': 2, '৩': 3, '৪': 4, '৫': 5, '৬': 6, '৭': 7, '৮': 8, '৯': 9 };
-const BANGLA_MONTHS = {
-  'জানুয়ারি': 'Jan', 'ফেব্রুয়ারি': 'Feb', 'মার্চ': 'Mar', 'এপ্রিল': 'Apr',
-  'মে': 'May', 'জুন': 'Jun', 'জুলাই': 'Jul', 'আগস্ট': 'Aug',
-  'সেপ্টেম্বর': 'Sep', 'অক্টোবর': 'Oct', 'নভেম্বর': 'Nov', 'ডিসেম্বর': 'Dec',
-  'জানু': 'Jan', 'ফেব্রু': 'Feb', 'সেপ্টে': 'Sep', 'অক্টো': 'Oct', 'নভে': 'Nov', 'ডিসে': 'Dec'
-};
-
-const parseCustomDate = (dateStr) => {
-  if (!dateStr) return null;
-
-  try {
-    let s = String(dateStr).trim();
-
-    // 1. Replace Bangla numerals
-    s = s.replace(/[০-৯]/g, m => BANGLA_DIGITS[m]);
-
-    // 2. Replace Bangla months
-    for (const [bn, en] of Object.entries(BANGLA_MONTHS)) {
-      s = s.replace(new RegExp(bn, 'gi'), en);
-    }
-
-    // 3. Remove common extraneous text (time zones, 'at', etc if needed, though Date parses many)
-    // Clean up "Time:" prefix often found in scrapes
-    s = s.replace(/^Time:\s*/i, '').replace(/ প্রকাশিত:?/i, '').replace(/ আপডেট:?/i, '');
-
-    const d = new Date(s);
-    if (!isNaN(d.getTime())) return d;
-  } catch (e) {
-    return null;
+const fetchWithProxy = async (url, { signal, timeoutMs = REQUEST_TIMEOUT_MS } = {}) => {
+  if (signal?.aborted) {
+    throw createAbortError();
   }
-  return null;
-};
 
-const fetchWithProxy = async (url) => {
   // Try Tauri native fetch first if available
-  if (window.__TAURI_INTERNALS__) {
+  if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+    const controller = new AbortController();
+    let timeoutId = null;
+    const onParentAbort = () => controller.abort();
+    if (signal) {
+      signal.addEventListener('abort', onParentAbort, { once: true });
+    }
     try {
+      timeoutId = setTimeout(() => controller.abort(), timeoutMs);
       const { fetch } = await import('@tauri-apps/plugin-http');
       const response = await fetch(url, {
         method: 'GET',
+        signal: controller.signal,
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
           'Accept': 'application/rss+xml, application/xml, text/xml, */*'
@@ -192,29 +180,54 @@ const fetchWithProxy = async (url) => {
         return await response.text();
       }
     } catch (e) {
+      if (signal?.aborted) throw createAbortError();
       console.warn(`Tauri fetch failed for ${url}:`, e);
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      if (signal) signal.removeEventListener('abort', onParentAbort);
     }
   }
 
   // Fallback: Cycle through proxies
+  const fetchFn = (typeof window !== 'undefined' && typeof window.fetch === 'function')
+    ? window.fetch.bind(window)
+    : globalThis.fetch;
+
   for (const proxy of CORS_PROXIES) {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
+    const controller = new AbortController();
+    let timeoutId = null;
+    const onParentAbort = () => controller.abort();
+    if (signal) {
+      signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
       const fullUrl = proxy + encodeURIComponent(url);
-      const response = await window.fetch(fullUrl, {
+      const response = await fetchFn(fullUrl, {
         signal: controller.signal,
         headers: { 'Accept': 'application/rss+xml, application/xml, text/xml, */*' }
       });
-      clearTimeout(timeoutId);
 
       if (response.ok) {
         const text = await response.text();
         if (text && text.length > 50) return text;
       }
     } catch (e) {
-      continue;
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      if (!isAbortError(e)) {
+        // continue to next proxy
+      }
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      if (signal) signal.removeEventListener('abort', onParentAbort);
     }
   }
   return null;
@@ -328,13 +341,14 @@ const extractContent = (item) => {
 // Categorization moved to textAnalysis.js
 
 // Scrape homepage for headlines
-const scrapeHomepage = async (source) => {
+const scrapeHomepage = async (source, options = {}) => {
   if (!source.homepage) return [];
+  if (options.signal?.aborted) throw createAbortError();
 
   console.log(`Trying homepage scraping for ${source.name}: ${source.homepage}`);
 
   try {
-    const html = await fetchWithProxy(source.homepage);
+    const html = await fetchWithProxy(source.homepage, options);
     if (!html) return [];
 
     const parser = new DOMParser();
@@ -366,30 +380,32 @@ const scrapeHomepage = async (source) => {
       });
     }
 
-    elements.forEach(el => {
+    for (const el of elements) {
       // Basic validation
       const title = el.textContent.trim();
       let link = el.getAttribute('href');
 
       // Stricter title length check for fallback
-      if (!title || title.length < 15 || !link) return;
+      if (!title || title.length < 15 || !link) continue;
 
       // Fix relative links
       if (link.startsWith('/')) {
         const origin = new URL(source.homepage).origin;
         link = origin + link;
       } else if (!link.startsWith('http')) {
-        return; // Ignore weird links
+        continue; // Ignore weird links
       }
 
-      if (seenLinks.has(link)) return;
+      if (seenLinks.has(link)) continue;
 
       // Heuristic: URL should usually contain more than just domain (e.g. /article/...)
       // But some sites have query params. Just skip root paths.
       try {
         const linkUrl = new URL(link);
-        if (linkUrl.pathname === '/' || linkUrl.pathname.length < 2) return;
-      } catch (e) { }
+        if (linkUrl.pathname === '/' || linkUrl.pathname.length < 2) continue;
+      } catch {
+        // Ignore malformed URLs during homepage heuristic filtering
+      }
 
       seenLinks.add(link);
 
@@ -425,8 +441,7 @@ const scrapeHomepage = async (source) => {
 
       const snippet = parent ? (parent.textContent || '').trim().slice(0, 250) : title;
 
-      // Try to find a date
-      let pubDate = new Date();
+      // Try to find a publication date (never invent fetch time if unavailable)
       let extractedDate = null;
 
       if (parent) {
@@ -434,28 +449,25 @@ const scrapeHomepage = async (source) => {
         const timeEl = parent.querySelector('time');
         if (timeEl) {
           const dtResult = timeEl.getAttribute('datetime') || timeEl.textContent;
-          extractedDate = parseCustomDate(dtResult);
+          extractedDate = parsePublicationDate(dtResult);
         }
 
         // Fallback: look for common date classes
         if (!extractedDate) {
           const dateEl = parent.querySelector('.time, .date, .meta-time, .post-date, .published');
-          if (dateEl) extractedDate = parseCustomDate(dateEl.textContent);
+          if (dateEl) extractedDate = parsePublicationDate(dateEl.textContent);
         }
       }
 
-      if (extractedDate) {
-        pubDate = extractedDate;
-      } else if (newsItems.length > 0) {
-        // If no date found, stagger slightly backwards so they don't all look identical
-        pubDate = new Date(Date.now() - (newsItems.length * 1000));
-      }
+      const pubDate = extractedDate || null;
+      const isDateUnknown = !pubDate;
 
       newsItems.push({
         id: link,
         title: title,
         link: link,
         pubDate: pubDate,
+        isDateUnknown,
         content: 'বিস্তারিত দেখতে ক্লিক করুন...',
         shortContent: 'বিস্তারিত দেখতে ক্লিক করুন...',
         image: image,
@@ -463,23 +475,28 @@ const scrapeHomepage = async (source) => {
         sourceId: source.id,
         sourceColor: source.color,
         category: getSmartCategory(title + ' ' + snippet),
-        sentiment: analyzeSentiment(title + ' ' + snippet)
+        sentiment: analyzeSentiment(title + ' ' + snippet),
+        summary: null
       });
-    });
+    }
 
     // Limit to top 15 items
     console.log(`✓ Scraped homepage for ${source.name}: ${Math.min(newsItems.length, 15)} items`);
     return newsItems.slice(0, 15);
 
   } catch (err) {
+    if (isAbortError(err) || options.signal?.aborted) throw createAbortError();
     console.warn(`Homepage scrape failed for ${source.name}:`, err);
     return [];
   }
 };
 
 const fetchFromRSS = async (source, options = {}) => {
+  if (!source.url) return [];
+  if (options.signal?.aborted) throw createAbortError();
+
   try {
-    const text = await fetchWithProxy(source.url);
+    const text = await fetchWithProxy(source.url, options);
 
     if (!text || (!text.includes('<item') && !text.includes('<entry'))) {
       console.warn(`✗ ${source.name}: RSS invalid/empty`);
@@ -505,9 +522,9 @@ const fetchFromRSS = async (source, options = {}) => {
 
     const newsItems = [];
 
-    items.forEach((item) => {
+    for (const item of items) {
       const title = (item.querySelector('title')?.textContent || '').trim();
-      if (!title) return;
+      if (!title) continue;
 
       let link = item.querySelector('link')?.textContent?.trim() || '';
       if (!link) {
@@ -517,14 +534,12 @@ const fetchFromRSS = async (source, options = {}) => {
 
       const pubDateStr = item.querySelector('pubDate, published, updated')?.textContent || '';
 
-      let pubDate = parseCustomDate(pubDateStr);
-      if (!pubDate) {
-        pubDate = new Date(pubDateStr);
-        if (isNaN(pubDate.getTime())) pubDate = new Date();
-      }
+      const pubDate = parsePublicationDate(pubDateStr);
+      const isDateUnknown = !pubDate;
 
-      // Skip old items unless allowOld option is set (used for search)
-      if (!options.allowOld && !isWithinDateRange(pubDate)) return;
+      // Skip dated items older than MAX_AGE_DAYS unless allowOld is set (used for search).
+      // Undated items are kept explicitly with isDateUnknown=true and sorted after all dated items.
+      if (!options.allowOld && pubDate && !isWithinDateRange(pubDate)) continue;
 
       // Use enhanced extraction
       const image = extractImage(item, text);
@@ -535,6 +550,7 @@ const fetchFromRSS = async (source, options = {}) => {
         title,
         link,
         pubDate,
+        isDateUnknown,
         content,
         shortContent: content.substring(0, 150) + '...',
         image,
@@ -542,51 +558,61 @@ const fetchFromRSS = async (source, options = {}) => {
         sourceId: source.id,
         sourceColor: source.color,
         category: getSmartCategory(title + " " + content),
-        sentiment: analyzeSentiment(title + " " + content)
+        sentiment: analyzeSentiment(title + " " + content),
+        summary: null
       });
-    });
+    }
 
     console.log(`✓ ${source.name}: ${newsItems.length} news (RSS)`);
     return newsItems;
   } catch (error) {
+    if (isAbortError(error) || options.signal?.aborted) throw createAbortError();
     console.warn(`✗ ${source.name}: RSS failed (${error.message})`);
     return [];
   }
 };
 
-const fetchSource = async (source) => {
+const fetchSource = async (source, options = {}) => {
+  if (options.signal?.aborted) throw createAbortError();
   console.log(`Fetching ${source.name} from RSS and Homepage...`);
 
   // Parallel fetch
   const results = await Promise.allSettled([
-    fetchFromRSS(source),
-    scrapeHomepage(source)
+    fetchFromRSS(source, options),
+    scrapeHomepage(source, options)
   ]);
+
+  if (options.signal?.aborted) throw createAbortError();
 
   const rssItems = results[0].status === 'fulfilled' ? results[0].value : [];
   const homeItems = results[1].status === 'fulfilled' ? results[1].value : [];
 
-  // Merge and deduplicate
+  // Merge and deduplicate (preferring known publication dates when duplicates collide)
   const allItems = [...homeItems, ...rssItems];
   const uniqueItems = [];
-  const seenLinks = new Set();
+  const seenLinks = new Map();
 
   for (const item of allItems) {
-    // Normalize link for checking (remove query params, trailing slash)
+    let key = item.link;
     try {
       const url = new URL(item.link);
-      const cleanLink = url.origin + url.pathname;
-
-      if (!seenLinks.has(cleanLink)) {
-        seenLinks.add(cleanLink);
-        uniqueItems.push(item);
-      }
+      key = url.origin + url.pathname;
     } catch {
-      // If URL parsing fails, fallback to strict link check
-      if (!seenLinks.has(item.link)) {
-        seenLinks.add(item.link);
-        uniqueItems.push(item);
-      }
+      // fallback to strict link check
+    }
+
+    if (!seenLinks.has(key)) {
+      seenLinks.set(key, uniqueItems.length);
+      uniqueItems.push(item);
+    } else {
+      const existingIdx = seenLinks.get(key);
+      const existing = uniqueItems[existingIdx];
+      const mergedDate = mergePublicationDate(existing, item);
+      uniqueItems[existingIdx] = {
+        ...existing,
+        ...mergedDate,
+        image: existing.image || item.image
+      };
     }
   }
 
@@ -594,24 +620,106 @@ const fetchSource = async (source) => {
   return uniqueItems;
 };
 
-export const fetchNews = async (customSources = null, onProgress = null) => {
-  const sourcesToFetch = customSources || DEFAULT_SOURCES;
-  console.log(`🔄 Fetching news from ${sourcesToFetch.length} sources...`);
-  const allNews = [];
+export const fetchNewsWithStatus = async (customSources = null, onProgress = null, options = {}) => {
+  const {
+    signal,
+    concurrency = SOURCE_CONCURRENCY_LIMIT,
+    sourceFetcher = fetchSource,
+    timeoutMs = REQUEST_TIMEOUT_MS
+  } = options;
 
-  let completed = 0;
-  for (const source of sourcesToFetch) {
-    const items = await fetchSource(source);
-    allNews.push(...items);
-    completed++;
-    if (onProgress) {
-      onProgress(completed, sourcesToFetch.length);
-    }
-    await delay(RATE_LIMIT_DELAY);
+  if (signal?.aborted) {
+    throw createAbortError();
   }
 
-  console.log(`📰 Total news fetched: ${allNews.length}`);
-  return allNews.sort((a, b) => b.pubDate - a.pubDate);
+  const sourcesToFetch = Array.isArray(customSources) ? customSources : DEFAULT_SOURCES;
+  const total = sourcesToFetch.length;
+  console.log(`🔄 Fetching news from ${total} sources (concurrency=${concurrency})...`);
+
+  if (total === 0) {
+    return { items: [], sourceStatuses: [], failedSources: [] };
+  }
+
+  const itemsByIndex = new Array(total);
+  const sourceStatuses = new Array(total);
+  let nextIndex = 0;
+  let completed = 0;
+
+  const workerCount = Math.max(1, Math.min(concurrency, total));
+
+  const runWorker = async () => {
+    while (nextIndex < total) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+
+      const currentIndex = nextIndex++;
+      const source = sourcesToFetch[currentIndex];
+
+      try {
+        const items = await sourceFetcher(source, { signal, timeoutMs });
+        if (signal?.aborted) {
+          throw createAbortError();
+        }
+
+        const safeItems = Array.isArray(items) ? items : [];
+        itemsByIndex[currentIndex] = safeItems;
+        const ok = safeItems.length > 0;
+        sourceStatuses[currentIndex] = {
+          sourceId: source.id,
+          sourceName: source.name,
+          ok,
+          count: safeItems.length,
+          error: ok ? null : 'কোনো সংবাদ পাওয়া যায়নি'
+        };
+      } catch (err) {
+        if (isAbortError(err) || signal?.aborted) {
+          throw createAbortError();
+        }
+        itemsByIndex[currentIndex] = [];
+        sourceStatuses[currentIndex] = {
+          sourceId: source.id,
+          sourceName: source.name,
+          ok: false,
+          count: 0,
+          error: err?.message || 'উৎস লোড করা যায়নি'
+        };
+      }
+
+      completed++;
+      if (onProgress && !signal?.aborted) {
+        onProgress(completed, total, sourceStatuses[currentIndex]);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
+  const allNews = [];
+  for (let i = 0; i < total; i++) {
+    if (Array.isArray(itemsByIndex[i])) {
+      allNews.push(...itemsByIndex[i]);
+    }
+  }
+
+  allNews.sort(compareByPubDateDesc);
+  const failedSources = sourceStatuses.filter((status) => status && !status.ok);
+
+  console.log(`📰 Total news fetched: ${allNews.length} (${failedSources.length} sources failed)`);
+  return {
+    items: allNews,
+    sourceStatuses,
+    failedSources
+  };
+};
+
+export const fetchNews = async (customSources = null, onProgress = null, options = {}) => {
+  const result = await fetchNewsWithStatus(customSources, onProgress, options);
+  return options.includeStatus ? result : result.items;
 };
 
 // Search across all sources (no date limit) and return items matching `query` in title or content
@@ -676,9 +784,11 @@ export const searchAllSources = async (query, customSources = null) => {
       const inSourceNames = allNews.filter(it => (it.source || '').toLowerCase().includes(q)).slice(0, 5).map(it => it.source);
       console.debug('[searchAllSources] query found in links (sample):', inLinks);
       console.debug('[searchAllSources] query found in source names (sample):', inSourceNames);
-    } catch (e) { }
+    } catch {
+      // Ignore debug logging errors
+    }
   }
 
-  unique.sort((a, b) => new Date(b.pubDate) - new Date(a.pubDate));
+  unique.sort(compareByPubDateDesc);
   return unique;
 };

@@ -1,23 +1,25 @@
-import React, { useState, useEffect } from 'react';
-import { X, ExternalLink, Clock, Share2, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff, ShieldCheck } from 'lucide-react';
-import { formatDistanceToNow } from 'date-fns';
-import { bn } from 'date-fns/locale';
+import React, { useState, useEffect, useMemo, useRef, lazy } from 'react';
+import { X, ExternalLink, Clock, Share2, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff } from 'lucide-react';
 import { scrapeArticle } from '../services/articleScraper';
 import { estimateReadingTime } from '../utils/readingTime';
 import { saveForOffline, removeOfflineArticle, isArticleSaved } from '../services/offlineStorage';
-import ShareCard from './ShareCard';
+import {
+    getPreference,
+    setPreference,
+    PREFERENCE_KEYS,
+} from '../services/database/repositories/preferencesRepository';
+import {
+    getArticleById,
+    updateArticleFullContent,
+} from '../services/database/repositories/articlesRepository';
+import { sanitizeArticleHtmlResult } from '../utils/sanitizeHtml';
+import { formatPublicationDate } from '../utils/dateUtils';
+import { useModalFocusTrap } from '../utils/useModalFocusTrap';
+import LazyFeatureBoundary from './LazyFeatureBoundary';
 import RelatedNews from './RelatedNews';
 import './NewsModal.css';
 
-const formatDate = (pubDate) => {
-    try {
-        const date = new Date(pubDate);
-        if (isNaN(date.getTime())) return 'সম্প্রতি';
-        return formatDistanceToNow(date, { addSuffix: true, locale: bn });
-    } catch {
-        return 'সম্প্রতি';
-    }
-};
+const ShareCard = lazy(() => import('./ShareCard'));
 
 const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = [], onArticleClick, onPrev, onNext, hasPrev, hasNext }) => {
     const [fullContent, setFullContent] = useState(null);
@@ -25,16 +27,36 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     const [fullImage, setFullImage] = useState(null);
     const [touchStart, setTouchStart] = useState(null);
     const [touchEnd, setTouchEnd] = useState(null);
-    const [fontSize, setFontSize] = useState(() => {
-        try {
-            const saved = localStorage.getItem('news_font_size');
-            const parsed = saved ? parseInt(saved, 10) : NaN;
-            return Number.isFinite(parsed) ? parsed : 16;
-        } catch (e) {
-            return 16;
-        }
-    });
+    const [fontSize, setFontSize] = useState(16);
     const [loading, setLoading] = useState(false);
+
+    useEffect(() => {
+        let cancelled = false;
+        (async () => {
+            try {
+                const saved = await getPreference(PREFERENCE_KEYS.NEWS_FONT_SIZE, 16);
+                if (!cancelled && Number.isFinite(Number(saved))) {
+                    setFontSize(Math.min(28, Math.max(12, Number(saved))));
+                }
+            } catch (err) {
+                console.error('Failed to load article font size preference:', err);
+            }
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, []);
+
+    const handleFontSizeChange = async (delta) => {
+        const nextSize = Math.min(28, Math.max(12, fontSize + delta));
+        if (nextSize === fontSize) return;
+        try {
+            await setPreference(PREFERENCE_KEYS.NEWS_FONT_SIZE, nextSize);
+            setFontSize(nextSize);
+        } catch (err) {
+            console.error('Failed to persist article font size:', err);
+        }
+    };
     const [scraped, setScraped] = useState(false);
     const [showShareCard, setShowShareCard] = useState(false);
     const [savedOffline, setSavedOffline] = useState(false);
@@ -42,13 +64,21 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
     // Check offline status on mount
     useEffect(() => {
+        let cancelled = false;
         const checkStatus = async () => {
             if (news.id) {
-                const saved = await isArticleSaved(news.id);
-                setSavedOffline(saved);
+                try {
+                    const saved = await isArticleSaved(news.id);
+                    if (!cancelled) setSavedOffline(saved);
+                } catch (err) {
+                    console.error('Failed to check offline saved status:', err);
+                }
             }
         };
         checkStatus();
+        return () => {
+            cancelled = true;
+        };
     }, [news.id]);
 
     const toggleOffline = async () => {
@@ -73,6 +103,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
             }
         } catch (err) {
             console.error('Offline toggle failed:', err);
+            alert('অফলাইন আর্টিকেল সংরক্ষণ/অপসারণ ব্যর্থ হয়েছে: ' + (err?.message || 'অজানা ত্রুটি'));
         } finally {
             setLoading(false);
         }
@@ -98,7 +129,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
 
 
-    // Reset state when news changes
+    // Reset state and load full article (instant from SQLite cache if available, otherwise scrape with abort support)
     useEffect(() => {
         setFullContent(null);
         setFullContentHtml(null);
@@ -106,43 +137,93 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         setScraped(false);
         setLoading(false);
         setShowShareCard(false);
-        // scrollTo top of modal content
         const modalContent = document.querySelector('.modal-content');
         if (modalContent) modalContent.scrollTop = 0;
-    }, [link]);
 
-    // Scrape full article on mount
-    useEffect(() => {
+        if (news.contentHtml) {
+            setScraped(true);
+            return;
+        }
+        if (!link) return;
+
+        let cancelled = false;
+        const controller = new AbortController();
+
         const loadFullArticle = async () => {
-            if (!link || scraped) return;
-
             setLoading(true);
             try {
-                const result = await scrapeArticle(link, sourceId);
+                // 1. Check SQLite cache first for previously scraped full content (instant 0ms)
+                if (news.id) {
+                    try {
+                        const cached = await getArticleById(news.id);
+                        if (!cancelled && cached?.contentHtml) {
+                            setFullContentHtml(cached.contentHtml);
+                            if (cached.content && cached.content.length > (content?.length || 0)) {
+                                setFullContent(cached.content);
+                            }
+                            if (cached.image) {
+                                setFullImage(cached.image);
+                            }
+                            setScraped(true);
+                            setLoading(false);
+                            return;
+                        }
+                    } catch {
+                        // Continue to live scrape if cache check fails
+                    }
+                }
+
+                // 2. Scrape directly (Tauri native HTTP or concurrent proxy race)
+                const result = await scrapeArticle(link, sourceId, { signal: controller.signal });
+                if (cancelled) return;
+
                 if (result) {
+                    let sanitizedHtml = null;
                     if (result.contentHtml) {
+                        const sanitized = sanitizeArticleHtmlResult(result.contentHtml);
+                        sanitizedHtml = sanitized.ok ? sanitized.html : null;
                         setFullContentHtml(result.contentHtml);
                         setFullContent(result.content || content);
                     } else if (result.content && result.content.length > (content?.length || 0)) {
                         setFullContent(result.content);
                     }
 
-                    if (result.images && result.images.length > 0) {
-                        setFullImage(result.images[0].src);
-                    } else if (result.image) {
-                        setFullImage(result.image);
+                    const foundImage =
+                        result.images && result.images.length > 0
+                            ? result.images[0].src
+                            : result.image || null;
+                    if (foundImage) {
+                        setFullImage(foundImage);
+                    }
+
+                    // 3. Persist sanitized full content back to SQLite so reopening is instant
+                    if (news.id && (sanitizedHtml || result.content)) {
+                        updateArticleFullContent(news.id, {
+                            content: result.content || content,
+                            contentHtml: sanitizedHtml,
+                            image: foundImage,
+                        }).catch(() => {});
                     }
                 }
             } catch (err) {
-                console.error('Failed to scrape article:', err);
+                if (!cancelled && err?.name !== 'AbortError') {
+                    console.error('Failed to scrape article:', err);
+                }
             } finally {
-                setLoading(false);
-                setScraped(true);
+                if (!cancelled) {
+                    setLoading(false);
+                    setScraped(true);
+                }
             }
         };
 
         loadFullArticle();
-    }, [link, sourceId, content, image, scraped]);
+
+        return () => {
+            cancelled = true;
+            controller.abort();
+        };
+    }, [link, news.id, news.contentHtml, sourceId, content]);
 
     const handleBackdropClick = (e) => {
         if (e.target === e.currentTarget) {
@@ -154,7 +235,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         if (navigator.share) {
             try {
                 await navigator.share({ title, url: link });
-            } catch (err) {
+            } catch {
                 console.log('Share cancelled');
             }
         } else {
@@ -209,15 +290,9 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         if (isRightSwipe && hasPrev) onPrev();
     };
 
-    // Modal navigation keys
-    useEffect(() => {
-        const handleKeys = (e) => {
-            if (e.key === 'ArrowLeft' && hasPrev) onPrev();
-            if (e.key === 'ArrowRight' && hasNext) onNext();
-        };
-        window.addEventListener('keydown', handleKeys);
-        return () => window.removeEventListener('keydown', handleKeys);
-    }, [hasPrev, hasNext, onPrev, onNext]);
+    // Focus management & Escape handling (ArrowLeft/ArrowRight navigation is owned solely by App.jsx)
+    const modalContentRef = useRef(null);
+    useModalFocusTrap(true, modalContentRef, onClose);
 
 
 
@@ -263,36 +338,27 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     };
 
     const descriptionStyle = { fontSize: fontSize + 'px', lineHeight: 1.9 };
-    useEffect(() => {
-        try {
-            localStorage.setItem('news_font_size', String(fontSize));
-        } catch (e) { }
-    }, [fontSize]);
     const displayContentHtml = fullContentHtml || news.contentHtml || null;
 
-    const [sanitizedHtml, setSanitizedHtml] = useState(null);
+    const sanitizedMainResult = useMemo(
+        () => sanitizeArticleHtmlResult(displayContentHtml),
+        [displayContentHtml]
+    );
 
-    useEffect(() => {
-        let mounted = true;
-        if (!displayContentHtml) {
-            setSanitizedHtml(null);
-            return;
-        }
+    const sanitizedRevisions = useMemo(
+        () =>
+            (news.revisions || []).map((rev) => ({
+                ...rev,
+                sanitizedResult: sanitizeArticleHtmlResult(rev?.content || '')
+            })),
+        [news.revisions]
+    );
 
-        // dynamic import to avoid Vite static import resolution issues
-        (async () => {
-            try {
-                const mod = await import('dompurify');
-                const purify = mod.default || mod;
-                const clean = purify.sanitize(displayContentHtml, { ADD_ATTR: ['loading', 'decoding'] });
-                if (mounted) setSanitizedHtml(clean);
-            } catch (e) {
-                if (mounted) setSanitizedHtml(displayContentHtml);
-            }
-        })();
-
-        return () => { mounted = false; };
-    }, [displayContentHtml]);
+    const currentRevisionSource = fullContentHtml || news.contentHtml || news.content || '';
+    const sanitizedCurrentRevisionResult = useMemo(
+        () => sanitizeArticleHtmlResult(currentRevisionSource),
+        [currentRevisionSource]
+    );
 
     return (
         <>
@@ -315,8 +381,15 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                     </button>
                 )}
 
-                <div className="modal-content">
-                    <button className="modal-close" onClick={onClose}>
+                <div
+                    ref={modalContentRef}
+                    className="modal-content"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label={title}
+                    tabIndex={-1}
+                >
+                    <button type="button" className="modal-close" onClick={onClose} aria-label="সংবাদ বন্ধ করুন">
                         <X size={24} />
                     </button>
 
@@ -348,12 +421,18 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                                     {sentimentEmojis[sentiment]}
                                 </span>
                             )}
-                            {news.isReliable && (
+                            {(news.showCoverageBadge ?? (news.coverageCount > 1)) && news.coverageCount > 1 && (
                                 <>
                                     <span className="dot">•</span>
-                                    <span className="reliability-badge verified" title="নির্ভরযোগ্য সূত্র">
-                                        <ShieldCheck size={12} />
-                                        ভেরিফাইড
+                                    <span
+                                        className="reliability-badge top"
+                                        title={
+                                            news.coverageSources?.length
+                                                ? `উৎসসমূহ: ${news.coverageSources.join(', ')}`
+                                                : `${news.coverageCount}টি উৎস কাভার করেছে`
+                                        }
+                                    >
+                                        {news.coverageCount}টি উৎস কাভার করেছে
                                     </span>
                                 </>
                             )}
@@ -367,16 +446,16 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                                 </>
                             )}
                             <div className="font-controls">
-                                <button className="font-btn" onClick={() => setFontSize(s => Math.max(12, s - 1))} title="ছোট টেক্সট">
+                                <button className="font-btn" onClick={() => handleFontSizeChange(-1)} title="ছোট টেক্সট">
                                     <Minus size={14} />
                                 </button>
-                                <button className="font-btn" onClick={() => setFontSize(s => Math.min(28, s + 1))} title="বড় টেক্সট">
+                                <button className="font-btn" onClick={() => handleFontSizeChange(1)} title="বড় টেক্সট">
                                     <Plus size={14} />
                                 </button>
                             </div>
                             <span className="modal-date">
                                 <Clock size={14} />
-                                {formatDate(pubDate)}
+                                {formatPublicationDate(pubDate, news.isDateUnknown)}
                             </span>
                             {(() => {
                                 const rt = estimateReadingTime(displayContent || content || title);
@@ -395,12 +474,22 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                             <div className="modal-description" style={descriptionStyle}>
                                 {/* Article Content */}
                                 {!showRevisions ? (
-                                    <div className="modal-article-body" style={{ fontSize: `${fontSize}px` }}> {/* Assuming fontFamily is defined elsewhere or removed */}
-                                        {sanitizedHtml ? (
-                                            <div dangerouslySetInnerHTML={{ __html: sanitizedHtml }} />
-                                        ) : displayContentHtml ? (
-                                            // show raw HTML if sanitizer not ready
-                                            <div dangerouslySetInnerHTML={{ __html: displayContentHtml }} />
+                                    <div className="modal-article-body" style={{ fontSize: `${fontSize}px` }}>
+                                        {displayContentHtml ? (
+                                            sanitizedMainResult.ok && sanitizedMainResult.html ? (
+                                                <div dangerouslySetInnerHTML={{ __html: sanitizedMainResult.html }} />
+                                            ) : !sanitizedMainResult.ok ? (
+                                                <div className="modal-sanitization-error" role="alert">
+                                                    <p>সংবাদের ফরম্যাট করা অংশ নিরাপদভাবে প্রদর্শন করা যায়নি।</p>
+                                                    {formatTextToParagraphs(displayContent).map((paragraph, index) => (
+                                                        paragraph && <p key={index}>{paragraph}</p>
+                                                    ))}
+                                                </div>
+                                            ) : (
+                                                formatTextToParagraphs(displayContent).map((paragraph, index) => (
+                                                    paragraph && <p key={index}>{paragraph}</p>
+                                                ))
+                                            )
                                         ) : (
                                             formatTextToParagraphs(displayContent).map((paragraph, index) => (
                                                 paragraph && <p key={index}>{paragraph}</p>
@@ -410,14 +499,20 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                                 ) : (
                                     <div className="revisions-view fade-in">
                                         <h3>সংবাদের ইতিহাস</h3>
-                                        {news.revisions.map((rev, i) => (
+                                        {sanitizedRevisions.map((rev, i) => (
                                             <div key={i} className="revision-item">
                                                 <div className="rev-header">
                                                     <span className="rev-date">{new Date(rev.updatedAt).toLocaleString('bn-BD')}</span>
-                                                    <span className="rev-label">সংস্করণ #{news.revisions.length - i}</span>
+                                                    <span className="rev-label">সংস্করণ #{sanitizedRevisions.length - i}</span>
                                                 </div>
                                                 <h4 className="rev-title">{rev.title}</h4>
-                                                <div className="rev-body" dangerouslySetInnerHTML={{ __html: rev.content }} />
+                                                {rev.sanitizedResult.ok ? (
+                                                    <div className="rev-body" dangerouslySetInnerHTML={{ __html: rev.sanitizedResult.html }} />
+                                                ) : (
+                                                    <div className="rev-body" role="alert">
+                                                        পূর্ববর্তী সংস্করণের কন্টেন্ট নিরাপদভাবে প্রদর্শন করা যায়নি।
+                                                    </div>
+                                                )}
                                             </div>
                                         ))}
                                         <div className="revision-item current">
@@ -425,7 +520,13 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                                                 <span className="rev-date">বর্তমান সংস্করণ</span>
                                             </div>
                                             <h4 className="rev-title">{news.title}</h4>
-                                            <div className="rev-body" dangerouslySetInnerHTML={{ __html: fullContentHtml || news.content }} />
+                                            {sanitizedCurrentRevisionResult.ok ? (
+                                                <div className="rev-body" dangerouslySetInnerHTML={{ __html: sanitizedCurrentRevisionResult.html }} />
+                                            ) : (
+                                                <div className="rev-body" role="alert">
+                                                    বর্তমান সংস্করণের কন্টেন্ট নিরাপদভাবে প্রদর্শন করা যায়নি।
+                                                </div>
+                                            )}
                                         </div>
                                     </div>
                                 )}
@@ -493,7 +594,9 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
             </div>
 
             {showShareCard && (
-                <ShareCard news={newsWithImage} onClose={() => setShowShareCard(false)} />
+                <LazyFeatureBoundary onClose={() => setShowShareCard(false)} loadingLabel="ফটো কার্ড লোড হচ্ছে...">
+                    <ShareCard news={newsWithImage} onClose={() => setShowShareCard(false)} />
+                </LazyFeatureBoundary>
             )}
         </>
     );

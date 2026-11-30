@@ -1,6 +1,16 @@
 import React, { useState, useEffect } from 'react';
 import { X, Check, RotateCcw, Trash2, Download, Upload, AlertCircle, Plus, Search, Globe, Rss } from 'lucide-react';
 import { discoverSource, DEFAULT_SOURCES } from '../services/newsService';
+import { clearReadingHistoryAsync } from '../services/readingHistory';
+import { clearNewsCache } from '../services/database/repositories/articlesRepository.js';
+import { clearImageCache } from '../services/imageScraper.js';
+import { clearSummaryCache } from '../utils/textAnalysis.js';
+import {
+    createBackupPayload,
+    restoreBackupAtomically,
+    LARGE_BACKUP_THRESHOLD_BYTES
+} from '../services/backupService';
+import { DEFAULT_CATEGORY_OPTIONS, normalizeCategoryId } from '../utils/categories';
 import './Settings.css';
 
 const DEFAULT_SETTINGS = {
@@ -21,7 +31,7 @@ const DEFAULT_SETTINGS = {
     fontFamily: 'Inter'
 };
 
-const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange }) => {
+const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange, onClearHistory }) => {
     const [activeTab, setActiveTab] = useState('sources');
     const [settings, setSettings] = useState(currentSettings || DEFAULT_SETTINGS);
     const [showResetConfirm, setShowResetConfirm] = useState(false);
@@ -148,69 +158,116 @@ const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange }) => {
         });
     };
 
-    const handleClearCache = () => {
-        localStorage.removeItem('news_cache');
-        alert('ক্যাশ সফলভাবে মুছে ফেলা হয়েছে');
+    const handleClearCache = async () => {
+        try {
+            await clearNewsCache();
+            alert('সংরক্ষিত সংবাদ ক্যাশ সফলভাবে মুছে ফেলা হয়েছে');
+        } catch (err) {
+            alert('ক্যাশ মুছতে ব্যর্থ হয়েছে: ' + (err?.message || 'অজানা ত্রুটি'));
+        }
     };
 
-    const handleClearHistory = () => {
-        localStorage.removeItem('read_news_ids');
-        alert('পঠিত ইতিহাস সফলভাবে মুছে ফেলা হয়েছে');
+    const handleClearDerivedCaches = async () => {
+        try {
+            await Promise.all([clearImageCache(), clearSummaryCache()]);
+            alert('ছবি ও সারসংক্ষেপ ক্যাশ সফলভাবে মুছে ফেলা হয়েছে');
+        } catch (err) {
+            alert('ছবি ও সারসংক্ষেপ ক্যাশ মুছতে ব্যর্থ হয়েছে: ' + (err?.message || 'অজানা ত্রুটি'));
+        }
     };
 
-    const handleExportBackup = () => {
-        const backup = {
-            settings: settings,
-            readIds: JSON.parse(localStorage.getItem('read_news_ids') || '[]'),
-            bookmarks: JSON.parse(localStorage.getItem('bookmarked_news_ids') || '[]'),
-            followedTopics: JSON.parse(localStorage.getItem('followed_topics') || '[]'),
-            version: 1,
-            timestamp: new Date().toISOString()
-        };
+    const handleClearHistory = async () => {
+        try {
+            if (typeof onClearHistory === 'function') {
+                await onClearHistory();
+            } else {
+                await clearReadingHistoryAsync();
+            }
+            alert('পঠিত ইতিহাস সফলভাবে মুছে ফেলা হয়েছে');
+        } catch (err) {
+            alert('পঠিত ইতিহাস মুছতে ব্যর্থ হয়েছে: ' + (err?.message || 'অজানা ত্রুটি'));
+        }
+    };
 
-        const dataStr = JSON.stringify(backup, null, 2);
-        const dataBlob = new Blob([dataStr], { type: 'application/json' });
-        const url = URL.createObjectURL(dataBlob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = `banglanews-backup-${new Date().toISOString().slice(0, 10)}.json`;
-        link.click();
-        URL.revokeObjectURL(url);
+    const handleExportBackup = async () => {
+        try {
+            const { serialized, byteSize, isLarge } = await createBackupPayload({ settings });
+            if (isLarge) {
+                const sizeMb = (byteSize / (1024 * 1024)).toFixed(2);
+                const proceed = window.confirm(
+                    `অফলাইন আর্টিকেলসহ এই ব্যাকআপ ফাইলটি বড় (${sizeMb} MB)। রিমোট ছবিগুলোর জন্য নেটওয়ার্ক সংযোগ প্রয়োজন হবে। আপনি কি এক্সপোর্ট চালিয়ে যেতে চান?`
+                );
+                if (!proceed) return;
+            }
+
+            const filename = `banglanews-backup-${new Date().toISOString().slice(0, 10)}.json`;
+
+            if (window.__TAURI_INTERNALS__) {
+                try {
+                    const { save } = await import('@tauri-apps/plugin-dialog');
+                    const { writeFile } = await import('@tauri-apps/plugin-fs');
+                    const filePath = await save({
+                        defaultPath: filename,
+                        filters: [{ name: 'JSON Backup', extensions: ['json'] }]
+                    });
+                    if (!filePath) return;
+                    const encoded = new TextEncoder().encode(serialized);
+                    await writeFile(filePath, encoded);
+                    alert('ব্যাকআপ সফলভাবে সংরক্ষণ করা হয়েছে।');
+                    return;
+                } catch (tauriErr) {
+                    console.warn('Tauri backup save failed, falling back to browser download:', tauriErr);
+                }
+            }
+
+            const dataBlob = new Blob([serialized], { type: 'application/json' });
+            const url = URL.createObjectURL(dataBlob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = filename;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            // Defer revoke so the browser reliably starts the download
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch (err) {
+            alert('ব্যাকআপ তৈরি করতে ব্যর্থ হয়েছে: ' + (err?.message || 'অজানা ত্রুটি'));
+        }
     };
 
     const handleImportBackup = (e) => {
-        const file = e.target.files[0];
+        const file = e.target.files?.[0];
         if (!file) return;
 
+        if (file.size >= LARGE_BACKUP_THRESHOLD_BYTES) {
+            const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+            const proceed = window.confirm(
+                `এই ব্যাকআপ ফাইলটি বড় (${sizeMb} MB) এবং এতে অফলাইন আর্টিকেল থাকতে পারে। আপনি কি ইম্পোর্ট চালিয়ে যেতে চান?`
+            );
+            if (!proceed) {
+                e.target.value = '';
+                return;
+            }
+        }
+
         const reader = new FileReader();
-        reader.onload = (event) => {
-            try {
-                const imported = JSON.parse(event.target.result);
+        reader.onload = async (event) => {
+            const result = await restoreBackupAtomically(event.target.result);
+            e.target.value = '';
 
-                // Check if it's a full backup (v1) or legacy settings only
-                if (imported.version && imported.settings) {
-                    // Full Restore
-                    localStorage.setItem('app_settings', JSON.stringify(imported.settings));
+            if (!result.ok) {
+                alert('ফাইল ইম্পোর্ট করতে ব্যর্থ হয়েছে: ' + result.error);
+                return;
+            }
 
-                    if (imported.readIds) localStorage.setItem('read_news_ids', JSON.stringify(imported.readIds));
-                    if (imported.bookmarks) localStorage.setItem('bookmarked_news_ids', JSON.stringify(imported.bookmarks));
-                    if (imported.followedTopics) localStorage.setItem('followed_topics', JSON.stringify(imported.followedTopics));
+            setSettings(result.settings);
+            if (onSettingsChange) onSettingsChange(result.settings);
 
-                    setSettings(imported.settings);
-                    if (onSettingsChange) onSettingsChange(imported.settings);
-
-                    alert('ব্যাকআপ সফলভাবে রিস্টোর করা হয়েছে। অ্যাপ রিলোড হচ্ছে...');
-                    window.location.reload();
-                } else if (imported.sources || imported.enabledSources) {
-                    // Legacy Settings Import
-                    setSettings(imported);
-                    if (onSettingsChange) onSettingsChange(imported);
-                    alert('সেটিংস সফলভাবে আমদানি করা হয়েছে');
-                } else {
-                    throw new Error("Invalid Format");
-                }
-            } catch (err) {
-                alert('ফাইল ইম্পোর্ট করতে ব্যর্থ হয়েছে: ' + err.message);
+            if (result.isLegacySettingsOnly) {
+                alert('সেটিংস সফলভাবে আমদানি করা হয়েছে');
+            } else {
+                alert('ব্যাকআপ সফলভাবে রিস্টোর করা হয়েছে। অ্যাপ রিলোড হচ্ছে...');
+                window.location.reload();
             }
         };
         reader.readAsText(file);
@@ -499,17 +556,13 @@ const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange }) => {
                             <div className="setting-item">
                                 <label>ডিফল্ট ক্যাটাগরি</label>
                                 <select
-                                    value={settings.defaultCategory}
+                                    value={normalizeCategoryId(settings.defaultCategory)}
                                     onChange={(e) => updateSetting('defaultCategory', e.target.value)}
                                     className="select"
                                 >
-                                    <option value="All">সব</option>
-                                    <option value="Politics">রাজনীতি</option>
-                                    <option value="Sports">খেলা</option>
-                                    <option value="Entertainment">বিনোদন</option>
-                                    <option value="Business">ব্যবসা</option>
-                                    <option value="Technology">প্রযুক্তি</option>
-                                    <option value="World">বিশ্ব</option>
+                                    {DEFAULT_CATEGORY_OPTIONS.map(({ id, label }) => (
+                                        <option key={id} value={id}>{label}</option>
+                                    ))}
                                 </select>
                             </div>
 
@@ -539,8 +592,8 @@ const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange }) => {
                             </div>
 
                             <div className="setting-item">
-                                <label className="toggle-label">
-                                    <span>উৎস নির্ভরযোগ্যতা নির্দেশক</span>
+                                <label className="toggle-label" title="একই খবর একাধিক সংবাদমাধ্যম কাভার করলে উৎস সংখ্যা দেখায়">
+                                    <span>একাধিক উৎস কাভারেজ নির্দেশক</span>
                                     <input
                                         type="checkbox"
                                         className="toggle"
@@ -557,11 +610,17 @@ const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange }) => {
                         <div className="settings-section">
                             <div className="setting-item">
                                 <h4>ক্যাশ ম্যানেজমেন্ট</h4>
-                                <button className="action-btn danger" onClick={handleClearCache}>
-                                    <Trash2 size={18} />
-                                    ক্যাশ মুছে ফেলুন
-                                </button>
-                                <p className="help-text">সংরক্ষিত সংবাদ ক্যাশ মুছে ফেলুন</p>
+                                <div className="button-group">
+                                    <button className="action-btn danger" onClick={handleClearCache}>
+                                        <Trash2 size={18} />
+                                        সংবাদ ক্যাশ মুছে ফেলুন
+                                    </button>
+                                    <button className="action-btn danger" onClick={handleClearDerivedCaches}>
+                                        <Trash2 size={18} />
+                                        ছবি ও সারসংক্ষেপ ক্যাশ মুছে ফেলুন
+                                    </button>
+                                </div>
+                                <p className="help-text">ক্যাশ মুছলে আপনার বুকমার্ক, পঠিত ইতিহাস বা অফলাইন আর্টিকেল মুছে যাবে না</p>
                             </div>
 
                             <div className="setting-item">

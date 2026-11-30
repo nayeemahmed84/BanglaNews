@@ -5,7 +5,8 @@ import reactRefresh from 'eslint-plugin-react-refresh'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
-  globalIgnores(['dist']),
+  // Exclude build output and third-party minified Avro vendor bundles from first-party lint rules
+  globalIgnores(['dist', 'public/vendor/**', 'src/vendor/**']),
   {
     files: ['**/*.{js,jsx}'],
     extends: [

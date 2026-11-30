@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { X, Keyboard } from 'lucide-react';
+import { useModalFocusTrap } from '../utils/useModalFocusTrap';
 import './KeyboardShortcuts.css';
 
 const SHORTCUTS = [
@@ -10,7 +11,6 @@ const SHORTCUTS = [
     { keys: ['Esc'], label: 'বন্ধ করুন' },
     { section: 'একশন' },
     { keys: ['B'], label: 'বুকমার্ক করুন' },
-    { keys: ['S'], label: 'শেয়ার করুন' },
     { keys: ['R'], label: 'রিফ্রেশ করুন' },
     { section: 'পপআপ নেভিগেশন' },
     { keys: ['←'], label: 'আগের খবর' },
@@ -20,12 +20,28 @@ const SHORTCUTS = [
 ];
 
 const KeyboardShortcuts = ({ onClose }) => {
+    const modalRef = useRef(null);
+    useModalFocusTrap(true, modalRef, onClose);
+
     return (
         <div className="shortcuts-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
-            <div className="shortcuts-modal">
+            <div
+                ref={modalRef}
+                className="shortcuts-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-label="কীবোর্ড শর্টকাট"
+                tabIndex={-1}
+            >
                 <div className="shortcuts-header">
                     <h2><Keyboard size={20} /> কীবোর্ড শর্টকাট</h2>
-                    <button className="modal-close" onClick={onClose} style={{ position: 'static' }}>
+                    <button
+                        type="button"
+                        className="modal-close"
+                        onClick={onClose}
+                        aria-label="শর্টকাট পপআপ বন্ধ করুন"
+                        style={{ position: 'static' }}
+                    >
                         <X size={20} />
                     </button>
                 </div>

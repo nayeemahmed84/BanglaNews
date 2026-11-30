@@ -1,7 +1,8 @@
-import React, { useRef, useState, useEffect } from 'react';
+import React, { useRef, useState, useEffect, useCallback } from 'react';
 import html2canvas from 'html2canvas';
 import { saveAs } from 'file-saver';
 import { Download, Share2, X, Image } from 'lucide-react';
+import { parsePublicationDate, UNKNOWN_DATE_LABEL } from '../utils/dateUtils';
 import './ShareCard.css';
 
 const ShareCard = ({ news, onClose }) => {
@@ -13,14 +14,19 @@ const ShareCard = ({ news, onClose }) => {
     const { title, image, source, sourceColor, category, pubDate } = news;
 
     const formatDate = (date) => {
-        return new Date(date).toLocaleDateString('bn-BD', {
+        if (news.isDateUnknown) return UNKNOWN_DATE_LABEL;
+        const parsed = parsePublicationDate(date);
+        if (!parsed) return UNKNOWN_DATE_LABEL;
+        return parsed.toLocaleDateString('bn-BD', {
             year: 'numeric',
             month: 'long',
             day: 'numeric'
         });
     };
 
-    const generateImage = async () => {
+    const previewUrlRef = useRef(null);
+
+    const generateImage = useCallback(async () => {
         if (!cardRef.current) {
             console.error('Canvas Ref is null');
             return;
@@ -54,8 +60,13 @@ const ShareCard = ({ news, onClose }) => {
             canvas.toBlob((blob) => {
                 if (blob) {
                     console.log('Blob created:', blob.size);
+                    if (previewUrlRef.current) {
+                        URL.revokeObjectURL(previewUrlRef.current);
+                    }
+                    const nextUrl = URL.createObjectURL(blob);
+                    previewUrlRef.current = nextUrl;
                     setGeneratedBlob(blob);
-                    setPreviewUrl(URL.createObjectURL(blob));
+                    setPreviewUrl(nextUrl);
                 } else {
                     console.error('Blob is null');
                 }
@@ -65,16 +76,19 @@ const ShareCard = ({ news, onClose }) => {
             console.error('Failed to generate image:', error);
             setGenerating(false);
         }
-    };
+    }, [title]);
 
     useEffect(() => {
         generateImage();
 
         // Cleanup
         return () => {
-            if (previewUrl) URL.revokeObjectURL(previewUrl);
+            if (previewUrlRef.current) {
+                URL.revokeObjectURL(previewUrlRef.current);
+                previewUrlRef.current = null;
+            }
         };
-    }, []);
+    }, [generateImage]);
 
     const downloadImage = async () => {
         if (!generatedBlob) return;

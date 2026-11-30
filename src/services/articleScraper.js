@@ -6,25 +6,92 @@ const CORS_PROXIES = [
     'https://thingproxy.freeboard.io/fetch/'
 ];
 
-const fetchWithProxy = async (url) => {
-    for (const proxy of CORS_PROXIES) {
-        try {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 10000);
+const BROWSER_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'bn-BD,bn;q=0.9,en-US;q=0.8,en;q=0.7',
+};
 
-            const response = await fetch(proxy + encodeURIComponent(url), {
-                signal: controller.signal
-            });
-            clearTimeout(timeoutId);
+const inFlightScrapes = new Map();
 
-            if (response.ok) {
-                return await response.text();
-            }
-        } catch (e) {
-            continue;
+const createLinkedController = (externalSignal, timeoutMs) => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+        if (externalSignal.aborted) {
+            controller.abort();
+        } else {
+            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
         }
     }
-    return null;
+    const cleanup = () => {
+        clearTimeout(timeoutId);
+        if (externalSignal) {
+            externalSignal.removeEventListener('abort', onExternalAbort);
+        }
+    };
+    return { controller, cleanup };
+};
+
+const fetchDirectTauri = async (url, signal) => {
+    const { fetch: tauriFetch } = await import('@tauri-apps/plugin-http');
+    const { controller, cleanup } = createLinkedController(signal, 8000);
+    try {
+        const response = await tauriFetch(url, {
+            method: 'GET',
+            headers: BROWSER_HEADERS,
+            signal: controller.signal,
+        });
+        if (!response.ok) return null;
+        const text = await response.text();
+        return text && text.length > 200 ? text : null;
+    } catch {
+        return null;
+    } finally {
+        cleanup();
+    }
+};
+
+const fetchViaProxyRace = async (url, signal) => {
+    const attempts = CORS_PROXIES.map(async (proxy) => {
+        const { controller, cleanup } = createLinkedController(signal, 6000);
+        try {
+            const response = await fetch(proxy + encodeURIComponent(url), {
+                signal: controller.signal,
+            });
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+            const text = await response.text();
+            if (!text || text.length < 200) {
+                throw new Error('Empty response');
+            }
+            return text;
+        } finally {
+            cleanup();
+        }
+    });
+
+    try {
+        return await Promise.any(attempts);
+    } catch {
+        return null;
+    }
+};
+
+const fetchArticleHtml = async (url, signal) => {
+    if (signal?.aborted) return null;
+
+    // In Tauri desktop, fetch directly with native HTTP first (fast, no CORS proxy limits)
+    if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+        const directHtml = await fetchDirectTauri(url, signal);
+        if (directHtml) return directHtml;
+        if (signal?.aborted) return null;
+    }
+
+    // In browser (or if direct fetch failed), race CORS proxies concurrently
+    return fetchViaProxyRace(url, signal);
 };
 
 // Site-specific selectors for article content
@@ -100,10 +167,10 @@ const postProcessContent = (html, sourceId) => {
         /বিবিসি বাংলার অন্যান্য খবর:?/gi,
         /[এ-য়]+\s*\/\s*[এ-য়]+/g, // JagoNews reporter/editor initials (pair like এসএনআর/এএসএম)
         /\b[এ-য়]{2,3}(?=।|\s*<|$|\s)/g, // JagoNews standalone initials (like এমআর)
-        /প্রকাশ:?\s*[০-৯০-৯\-\/:\s]+/gi, // bdnews24 published timestamp
-        /আপডেট:?\s*[০-৯০-৯\-\/:\s]+/gi, // bdnews24 updated timestamp
-        /Published:?\s*[0-9\-\/:\s]+/gi, // bdnews24 English published
-        /Updated:?\s*[0-9\-\/:\s]+/gi // bdnews24 English updated
+        /প্রকাশ:?\s*[০-৯০-৯\-/:\s]+/gi, // bdnews24 published timestamp
+        /আপডেট:?\s*[০-৯০-৯\-/:\s]+/gi, // bdnews24 updated timestamp
+        /Published:?\s*[0-9\-/:\s]+/gi, // bdnews24 English published
+        /Updated:?\s*[0-9\-/:\s]+/gi // bdnews24 English updated
     ];
 
     let clean = html;
@@ -328,7 +395,7 @@ const deduplicateImages = (html, leadImageUrl, sourceId) => {
         try {
             // Remove protocol and query parameters for fuzzy matching
             return url.split('?')[0].replace(/^https?:\/\//, '').replace(/\/$/, '');
-        } catch (e) {
+        } catch {
             return url;
         }
     };
@@ -383,50 +450,121 @@ const deduplicateImages = (html, leadImageUrl, sourceId) => {
     return modified ? doc.body.innerHTML : html;
 };
 
-export const scrapeArticle = async (url, sourceId) => {
+const extractJsonLdArticleBody = (html) => {
     try {
-        console.log(`📄 Scraping: ${url}`);
-        const html = await fetchWithProxy(url);
-        if (!html) return null;
-
-        // Try Readability for high-quality extraction
-        try {
-            const parser = new DOMParser();
-            const doc = parser.parseFromString(html, 'text/html');
-
-            // Pre-clean to help Readability
-            JUNK_SELECTORS.forEach(s => doc.querySelectorAll(s).forEach(el => el.remove()));
-
-            const { Readability } = await import('@mozilla/readability');
-            if (Readability) {
-                const reader = new Readability(doc);
-                const parsed = reader.parse();
-
-                if (parsed && parsed.content && parsed.content.length > 300) {
-                    const leadImage = parsed.lead_image_url || null;
-                    return {
-                        content: (parsed.textContent || '').trim(),
-                        contentHtml: deduplicateImages(postProcessContent(parsed.content, sourceId), leadImage, sourceId),
-                        image: leadImage,
-                        title: parsed.title,
-                        byline: parsed.byline
-                    };
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(html, 'text/html');
+        const scripts = doc.querySelectorAll('script[type="application/ld+json"]');
+        for (const script of scripts) {
+            try {
+                const raw = script.textContent?.trim();
+                if (!raw) continue;
+                const parsed = JSON.parse(raw);
+                const nodes = Array.isArray(parsed)
+                    ? parsed
+                    : Array.isArray(parsed['@graph'])
+                        ? parsed['@graph']
+                        : [parsed];
+                for (const node of nodes) {
+                    if (node && typeof node.articleBody === 'string' && node.articleBody.trim().length > 100) {
+                        const body = node.articleBody.trim();
+                        const paragraphs = body
+                            .split(/\n+/)
+                            .map((p) => p.trim())
+                            .filter(Boolean)
+                            .map((p) => `<p>${p}</p>`)
+                            .join('');
+                        const img =
+                            typeof node.image === 'string'
+                                ? node.image
+                                : Array.isArray(node.image)
+                                    ? (typeof node.image[0] === 'string' ? node.image[0] : node.image[0]?.url)
+                                    : node.image?.url || null;
+                        return {
+                            content: body,
+                            contentHtml: paragraphs,
+                            image: img || null,
+                        };
+                    }
                 }
+            } catch {
+                // ignore malformed JSON-LD block
             }
-        } catch (e) {
-            console.warn('Readability failed, using fallback heuristics', e);
         }
-
-        // Fallback: Custom heuristic extractor
-        const result = extractArticleContent(html, sourceId);
-        if (result && result.contentHtml && result.contentHtml.length > 300) {
-            result.contentHtml = deduplicateImages(result.contentHtml, result.image, sourceId);
-            return result;
-        }
-
-        return null;
-    } catch (error) {
-        console.error('Scrape error:', error);
-        return null;
+    } catch {
+        // ignore parse errors
     }
+    return null;
+};
+
+export const scrapeArticle = async (url, sourceId, options = {}) => {
+    if (!url) return null;
+    const { signal } = options;
+    const cacheKey = `${sourceId || ''}::${url}`;
+
+    if (inFlightScrapes.has(cacheKey)) {
+        return inFlightScrapes.get(cacheKey);
+    }
+
+    const work = (async () => {
+        try {
+            console.log(`📄 Scraping: ${url}`);
+            const html = await fetchArticleHtml(url, signal);
+            if (!html || signal?.aborted) return null;
+
+            // Try Readability for high-quality extraction
+            try {
+                const parser = new DOMParser();
+                const doc = parser.parseFromString(html, 'text/html');
+
+                // Pre-clean to help Readability
+                JUNK_SELECTORS.forEach(s => doc.querySelectorAll(s).forEach(el => el.remove()));
+
+                const { Readability } = await import('@mozilla/readability');
+                if (Readability) {
+                    const reader = new Readability(doc);
+                    const parsed = reader.parse();
+
+                    if (parsed && parsed.content && parsed.content.length > 120) {
+                        const leadImage = parsed.lead_image_url || null;
+                        return {
+                            content: (parsed.textContent || '').trim(),
+                            contentHtml: deduplicateImages(postProcessContent(parsed.content, sourceId), leadImage, sourceId),
+                            image: leadImage,
+                            title: parsed.title,
+                            byline: parsed.byline
+                        };
+                    }
+                }
+            } catch (e) {
+                console.warn('Readability failed, using fallback heuristics', e);
+            }
+
+            // Fallback 1: Custom site-specific & heuristic DOM extractor
+            const result = extractArticleContent(html, sourceId);
+            if (result && result.contentHtml && result.contentHtml.length > 120) {
+                result.contentHtml = deduplicateImages(result.contentHtml, result.image, sourceId);
+                return result;
+            }
+
+            // Fallback 2: Structured JSON-LD articleBody (reliable for Prothom Alo & SSR portals)
+            const jsonLd = extractJsonLdArticleBody(html);
+            if (jsonLd) {
+                jsonLd.contentHtml = postProcessContent(jsonLd.contentHtml, sourceId);
+                return jsonLd;
+            }
+
+            return null;
+        } catch (error) {
+            if (error?.name !== 'AbortError') {
+                console.error('Scrape error:', error);
+            }
+            return null;
+        } finally {
+            inFlightScrapes.delete(cacheKey);
+        }
+    })();
+
+    inFlightScrapes.set(cacheKey, work);
+    return work;
 };

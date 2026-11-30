@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import NewsCard from './NewsCard';
 import { ChevronDown, ChevronUp, Layers } from 'lucide-react';
+import { formatPublicationTime } from '../utils/dateUtils';
 import './StoryCluster.css';
 
 const StoryCluster = ({ cluster, isRead, isBookmarked, onToggleBookmark, onArticleClick }) => {
@@ -9,7 +10,12 @@ const StoryCluster = ({ cluster, isRead, isBookmarked, onToggleBookmark, onArtic
 
     return (
         <div className={`story-cluster ${isExpanded ? 'expanded' : ''}`}>
-            <div className="cluster-header" onClick={() => setIsExpanded(!isExpanded)}>
+            <button
+                type="button"
+                className="cluster-header"
+                onClick={() => setIsExpanded(!isExpanded)}
+                aria-expanded={isExpanded}
+            >
                 <div className="cluster-badge">
                     <Layers size={14} />
                     <span>{primary.source} এবং আরও {count - 1}টি উৎস</span>
@@ -17,10 +23,10 @@ const StoryCluster = ({ cluster, isRead, isBookmarked, onToggleBookmark, onArtic
                 <div className="cluster-sources">
                     অন্যান্য: {sources.filter(s => s !== primary.source).join(', ')}
                 </div>
-                <button className="expand-btn">
+                <span className="expand-btn" aria-hidden="true">
                     {isExpanded ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
-                </button>
-            </div>
+                </span>
+            </button>
 
             <div className="primary-article">
                 <NewsCard
@@ -35,7 +41,8 @@ const StoryCluster = ({ cluster, isRead, isBookmarked, onToggleBookmark, onArtic
             {isExpanded && (
                 <div className="related-articles fade-in">
                     {related.map((item, idx) => (
-                        <div
+                        <button
+                            type="button"
                             key={item.id + '-' + idx}
                             className="related-item"
                             onClick={() => onArticleClick(item)}
@@ -45,10 +52,10 @@ const StoryCluster = ({ cluster, isRead, isBookmarked, onToggleBookmark, onArtic
                                     {item.source}
                                 </span>
                                 <span className="related-dot">•</span>
-                                <span className="related-time">{new Date(item.pubDate).toLocaleTimeString('bn-BD', { hour: '2-digit', minute: '2-digit' })}</span>
+                                <span className="related-time">{formatPublicationTime(item.pubDate, item.isDateUnknown, 'bn-BD')}</span>
                             </div>
                             <h4 className="related-title">{item.title}</h4>
-                        </div>
+                        </button>
                     ))}
                 </div>
             )}

@@ -18,6 +18,8 @@ function getSimilarity(s1, s2) {
     return intersection.size / union.size;
 }
 
+import { compareByPubDateDesc } from './dateUtils';
+
 /**
  * Cluster articles based on title similarity.
  * @param {Array} articles 
@@ -27,8 +29,8 @@ export function clusterArticles(articles, threshold = 0.25) {
     const clusters = [];
     const processedIndices = new Set();
 
-    // Sort by date descending to prioritize newest
-    const sorted = [...articles].sort((a, b) => new Date(b.pubDate) - new Date(a.pubDate));
+    // Sort by date descending to prioritize newest (unknown dates last)
+    const sorted = [...articles].sort(compareByPubDateDesc);
 
     for (let i = 0; i < sorted.length; i++) {
         if (processedIndices.has(i)) continue;

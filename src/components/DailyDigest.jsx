@@ -1,8 +1,15 @@
-import React from 'react';
-import { X, Printer, Share2, BookOpen } from 'lucide-react';
+import React, { useState, useRef } from 'react';
+import { X, Printer, Share2 } from 'lucide-react';
+import { useModalFocusTrap } from '../utils/useModalFocusTrap';
+import { getCategoryLabel } from '../utils/categories';
+import { buildDigestSharePayload } from '../utils/digestShare';
 import './DailyDigest.css';
 
-const DailyDigest = ({ isOpen, onClose, news, categories }) => {
+const DailyDigest = ({ isOpen, onClose, news = [], categories = [] }) => {
+    const [shareStatus, setShareStatus] = useState(null);
+    const modalRef = useRef(null);
+    useModalFocusTrap(isOpen, modalRef, onClose);
+
     if (!isOpen) return null;
 
     // Grouping news by category for the digest
@@ -18,12 +25,57 @@ const DailyDigest = ({ isOpen, onClose, news, categories }) => {
         day: 'numeric'
     });
 
+    const handleShare = async () => {
+        const payload = buildDigestSharePayload(digestData, today);
+        setShareStatus(null);
+
+        if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+            try {
+                await navigator.share({ title: payload.title, text: payload.text });
+                setShareStatus({ type: 'success', message: 'ডেইলি ডাইজেস্ট শেয়ার করা হয়েছে।' });
+                return;
+            } catch (err) {
+                // User canceling the native share dialog is not an error
+                if (err?.name === 'AbortError') {
+                    return;
+                }
+                // Otherwise fall through to clipboard fallback
+            }
+        }
+
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            try {
+                await navigator.clipboard.writeText(payload.text);
+                setShareStatus({ type: 'success', message: 'ডেইলি ডাইজেস্ট ক্লিপবোর্ডে কপি করা হয়েছে।' });
+                return;
+            } catch {
+                setShareStatus({
+                    type: 'error',
+                    message: 'ক্লিপবোর্ডে কপি করার অনুমতি পাওয়া যায়নি। অনুগ্রহ করে ব্রাউজারের অনুমতি যাচাই করুন।'
+                });
+                return;
+            }
+        }
+
+        setShareStatus({
+            type: 'error',
+            message: 'এই পরিবেশে শেয়ার বা ক্লিপবোর্ড কপি সমর্থিত নয়।'
+        });
+    };
+
     return (
-        <div className="digest-overlay">
-            <button className="digest-close-btn" onClick={onClose} title="বন্ধ করুন">
+        <div className="digest-overlay" onClick={(e) => e.target === e.currentTarget && onClose()}>
+            <button type="button" className="digest-close-btn" onClick={onClose} title="বন্ধ করুন" aria-label="ডেইলি ডাইজেস্ট বন্ধ করুন">
                 <X size={24} />
             </button>
-            <div className="digest-paper">
+            <div
+                ref={modalRef}
+                className="digest-paper"
+                role="dialog"
+                aria-modal="true"
+                aria-label="আজকের বিশেষ সংস্করণ"
+                tabIndex={-1}
+            >
                 <div className="digest-header">
                     <div className="header-top">
                         <span className="volume">বর্ষ ১ | সংখ্যা ৪২</span>
@@ -33,22 +85,30 @@ const DailyDigest = ({ isOpen, onClose, news, categories }) => {
                     <div className="header-bottom">
                         <span className="date">{today}</span>
                         <div className="header-actions">
-                            <button onClick={() => window.print()} title="প্রিন্ট করুন">
+                            <button type="button" onClick={() => window.print()} title="প্রিন্ট করুন">
                                 <Printer size={18} />
                                 <span className="action-text">প্রিন্ট</span>
                             </button>
-                            <button title="শেয়ার করুন">
+                            <button type="button" onClick={handleShare} title="শেয়ার করুন">
                                 <Share2 size={18} />
-                                <span className="action-text">শেয়ার</span>
+                                <span className="action-text">শেয়ার</span>
                             </button>
                         </div>
                     </div>
+                    {shareStatus && (
+                        <div
+                            className={`digest-share-status ${shareStatus.type}`}
+                            role={shareStatus.type === 'error' ? 'alert' : 'status'}
+                        >
+                            {shareStatus.message}
+                        </div>
+                    )}
                 </div>
 
                 <div className="digest-content">
                     {digestData.map((group, gIdx) => (
                         <div key={gIdx} className="digest-section">
-                            <h2 className="section-title">{group.category}</h2>
+                            <h2 className="section-title">{getCategoryLabel(group.category)}</h2>
                             <div className="section-grid">
                                 {group.articles.map((article, aIdx) => (
                                     <div key={aIdx} className={`digest-article ${aIdx === 0 ? 'lead' : ''}`}>

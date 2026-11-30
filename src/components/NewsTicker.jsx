@@ -17,27 +17,29 @@ const NewsTicker = ({ news = [], onNewsClick }) => {
             <div className="ticker-wrapper">
                 <div className="ticker-content">
                     {tickerNews.map((item, index) => (
-                        <div
+                        <button
+                            type="button"
                             key={`ticker-${item.id}-${index}`}
                             className="ticker-item"
                             onClick={() => onNewsClick(item)}
                         >
                             <span className="ticker-source">[{item.source}]</span>
                             <span className="ticker-title">{item.title}</span>
-                            <span className="ticker-separator">•</span>
-                        </div>
+                            <span className="ticker-separator" aria-hidden="true">•</span>
+                        </button>
                     ))}
-                    {/* Duplicate for seamless scrolling */}
+                    {/* Duplicate for seamless visual scrolling (hidden from keyboard & screen readers) */}
                     {tickerNews.map((item, index) => (
-                        <div
+                        <span
                             key={`ticker-dup-${item.id}-${index}`}
                             className="ticker-item"
+                            aria-hidden="true"
                             onClick={() => onNewsClick(item)}
                         >
                             <span className="ticker-source">[{item.source}]</span>
                             <span className="ticker-title">{item.title}</span>
                             <span className="ticker-separator">•</span>
-                        </div>
+                        </span>
                     ))}
                 </div>
             </div>

@@ -1,24 +1,63 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, lazy } from 'react';
 import Header from './components/Header';
 import FilterBar from './components/FilterBar';
 import NewsCard from './components/NewsCard';
-import NewsModal from './components/NewsModal';
-import Settings from './components/Settings';
 import TrendingBar from './components/TrendingBar';
-import StatsModal from './components/StatsModal';
-import TopicManager from './components/TopicManager';
-import KeyboardShortcuts from './components/KeyboardShortcuts';
-import { fetchNews, searchAllSources, DEFAULT_SOURCES } from './services/newsService';
+import LazyFeatureBoundary from './components/LazyFeatureBoundary';
+import { fetchNewsWithStatus, searchAllSources, DEFAULT_SOURCES } from './services/newsService';
+import { getValidTimestamp } from './utils/dateUtils';
+import { applyDocumentTheme } from './utils/themeUtils';
+import { DIGEST_CATEGORY_IDS, normalizeCategoryId } from './utils/categories';
+import {
+  createEmptyHistory,
+  loadReadingHistoryAsync,
+  recordArticleReadAsync,
+  clearReadingHistoryAsync,
+  getReadIdsSet
+} from './services/readingHistory';
+import { getDatabase } from './services/database/index.js';
+import { runLegacyStorageCutover } from './services/database/legacyCutover.js';
+import {
+  PREFERENCE_KEYS,
+  getPreference,
+  setPreference,
+  getSettings,
+  saveSettings,
+} from './services/database/repositories/preferencesRepository.js';
+import {
+  getBookmarks,
+  toggleBookmark as toggleBookmarkInDb,
+} from './services/database/repositories/bookmarksRepository.js';
+import {
+  getFollowedTopics,
+  addFollowedTopic,
+  removeFollowedTopic,
+} from './services/database/repositories/followedTopicsRepository.js';
+import {
+  getFreshCachedArticles,
+  upsertArticles,
+  updateArticleImage,
+  markArticleOpened,
+  mergeFetchedArticles,
+  scheduleGradualArticlePruning,
+} from './services/database/repositories/articlesRepository.js';
 import ProgressBar from './components/ProgressBar';
 import { scrapeImagesForArticles } from './services/imageScraper';
 import { getOfflineArticles } from './services/offlineStorage';
 import { clusterArticles } from './utils/storyClustering';
 import StoryCluster from './components/StoryCluster';
-import DailyDigest from './components/DailyDigest';
 import { getTrendingTopics } from './utils/textAnalysis';
 import NewsTicker from './components/NewsTicker';
 import { RefreshCw, LayoutGrid, Wifi, WifiOff, Loader, Image, ChevronUp, Layers, BookOpen } from 'lucide-react';
 import './App.css';
+
+// Lazy-loaded user-triggered features (keeps Recharts, html2canvas, Readability, etc. out of the initial bundle)
+const NewsModal = lazy(() => import('./components/NewsModal'));
+const Settings = lazy(() => import('./components/Settings'));
+const StatsModal = lazy(() => import('./components/StatsModal'));
+const TopicManager = lazy(() => import('./components/TopicManager'));
+const KeyboardShortcuts = lazy(() => import('./components/KeyboardShortcuts'));
+const DailyDigest = lazy(() => import('./components/DailyDigest'));
 
 const AUTO_REFRESH_INTERVAL = 300000; // 5 minutes
 const ITEMS_PER_PAGE = 20;
@@ -40,36 +79,21 @@ const DEFAULT_SETTINGS = {
 };
 
 function App() {
-  // Settings state
-  const [settings, setSettings] = useState(() => {
-    try {
-      const saved = localStorage.getItem('app_settings');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (!parsed.sources) {
-          parsed.sources = DEFAULT_SOURCES;
-        }
-        return { ...DEFAULT_SETTINGS, ...parsed };
-      }
-      return DEFAULT_SETTINGS;
-    } catch {
-      return DEFAULT_SETTINGS;
-    }
-  });
+  // Async SQLite hydration gating
+  const [storageReady, setStorageReady] = useState(false);
+  const [storageError, setStorageError] = useState(null);
+  const [storageWriteError, setStorageWriteError] = useState(null);
+  const [hydrationAttempt, setHydrationAttempt] = useState(0);
+
+  // Settings state (single source of truth for theme and all preferences; hydrated from SQLite)
+  const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [showSettings, setShowSettings] = useState(false);
   const [showStats, setShowStats] = useState(false);
   const [showTopicManager, setShowTopicManager] = useState(false);
   const [showDigest, setShowDigest] = useState(false);
 
-  // Followed Topics state
-  const [followedTopics, setFollowedTopics] = useState(() => {
-    try {
-      const saved = localStorage.getItem('followed_topics');
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  // Followed Topics state (hydrated from SQLite)
+  const [followedTopics, setFollowedTopics] = useState([]);
 
   const [allNews, setAllNews] = useState([]);
   const [filteredNews, setFilteredNews] = useState([]);
@@ -79,117 +103,121 @@ function App() {
   const [loadingImages, setLoadingImages] = useState(false);
   const [backgroundRefreshing, setBackgroundRefreshing] = useState(false);
   const [error, setError] = useState(null);
+  const [failedSources, setFailedSources] = useState([]);
+  const refreshAbortRef = useRef(null);
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState(settings.defaultCategory);
+  const [selectedCategory, setSelectedCategory] = useState(() => normalizeCategoryId(DEFAULT_SETTINGS.defaultCategory));
   const [selectedNews, setSelectedNews] = useState(null);
-  const [autoRefresh, setAutoRefresh] = useState(settings.autoRefresh);
+  const [autoRefresh, setAutoRefresh] = useState(DEFAULT_SETTINGS.autoRefresh);
   const [lastUpdated, setLastUpdated] = useState(null);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(true);
   const [remoteSearching, setRemoteSearching] = useState(false);
-  const [remoteResults, setRemoteResults] = useState(null);
-  const [lastRemoteQuery, setLastRemoteQuery] = useState('');
   const [progress, setProgress] = useState({ current: 0, total: 0 });
   const [showScrollTop, setShowScrollTop] = useState(false);
   const [focusedIndex, setFocusedIndex] = useState(-1);
   const [showShortcuts, setShowShortcuts] = useState(false);
-  const [lastVisitTime, setLastVisitTime] = useState(() => {
-    const saved = localStorage.getItem('last_visit_time');
-    return saved ? parseInt(saved, 10) : Date.now();
-  });
+  const [lastVisitTime, setLastVisitTime] = useState(() => Date.now());
   const [offlineNews, setOfflineNews] = useState([]);
 
-  // View mode state (grid vs list)
-  const [viewMode, setViewMode] = useState(() => {
-    return localStorage.getItem('view_mode') || 'grid';
-  });
+  // View mode state (grid vs list; hydrated from SQLite)
+  const [viewMode, setViewMode] = useState('grid');
 
-  const toggleViewMode = useCallback(() => {
-    setViewMode(prev => {
-      const next = prev === 'grid' ? 'list' : 'grid';
-      localStorage.setItem('view_mode', next);
-      return next;
-    });
-  }, []);
-
-  const [readIds, setReadIds] = useState(() => {
+  const toggleViewMode = useCallback(async () => {
+    const next = viewMode === 'grid' ? 'list' : 'grid';
     try {
-      const saved = localStorage.getItem('read_news_ids');
-      return new Set(saved ? JSON.parse(saved) : []);
-    } catch {
-      return new Set();
+      await setPreference(PREFERENCE_KEYS.VIEW_MODE, next);
+      setViewMode(next);
+      setStorageWriteError(null);
+    } catch (err) {
+      console.error('Failed to persist view mode:', err);
+      setStorageWriteError('ভিউ মোড সংরক্ষণ করা যায়নি। দয়া করে আবার চেষ্টা করুন।');
     }
-  });
+  }, [viewMode]);
 
-  // Bookmarks state
-  const [bookmarks, setBookmarks] = useState(() => {
+  const [readingHistoryState, setReadingHistoryState] = useState(() => ({
+    history: createEmptyHistory(),
+    corrupted: false,
+    migrated: false
+  }));
+  const readingHistory = readingHistoryState.history;
+  const historyCorrupted = readingHistoryState.corrupted;
+  const readIds = useMemo(() => getReadIdsSet(readingHistory), [readingHistory]);
+
+  const handleClearHistory = useCallback(async () => {
     try {
-      const saved = localStorage.getItem('bookmarked_news_ids');
-      return new Set(saved ? JSON.parse(saved) : []);
-    } catch {
-      return new Set();
-    }
-  });
-
-  const logReadActivity = useCallback((id) => {
-    try {
-      const savedLog = localStorage.getItem('read_activity_log');
-      const log = savedLog ? JSON.parse(savedLog) : {};
-      const today = new Date().toISOString().split('T')[0];
-
-      if (!log[today]) log[today] = [];
-      if (!log[today].includes(id)) {
-        log[today].push(id);
-        localStorage.setItem('read_activity_log', JSON.stringify(log));
+      const empty = await clearReadingHistoryAsync();
+      // Clear corrupted flag on migration marker if present
+      const marker = await getPreference(PREFERENCE_KEYS.LEGACY_USER_DATA_MIGRATED, null);
+      if (marker && marker.historyCorrupted) {
+        await setPreference(PREFERENCE_KEYS.LEGACY_USER_DATA_MIGRATED, {
+          ...marker,
+          historyCorrupted: false,
+        });
       }
-    } catch (e) { console.error('Failed to log activity', e); }
+      setReadingHistoryState({ history: empty, corrupted: false, migrated: false });
+      setStorageWriteError(null);
+    } catch (err) {
+      console.error('Failed to clear reading history:', err);
+      setStorageWriteError('পঠিত ইতিহাস মুছতে ব্যর্থ হয়েছে।');
+      throw err;
+    }
   }, []);
+
+  // Bookmarks state (hydrated from SQLite)
+  const [bookmarks, setBookmarks] = useState(() => new Set());
 
   // Calculate trending topics from allNews
   const trendingTopics = useMemo(() => {
     return getTrendingTopics(allNews);
   }, [allNews]);
 
-  const toggleBookmark = useCallback((newsId) => {
-    setBookmarks(prev => {
-      const newBookmarks = new Set(prev);
-      if (newBookmarks.has(newsId)) {
-        newBookmarks.delete(newsId);
-      } else {
-        newBookmarks.add(newsId);
-      }
-      localStorage.setItem('bookmarked_news_ids', JSON.stringify([...newBookmarks]));
-      return newBookmarks;
-    });
+  const toggleBookmark = useCallback(async (newsId) => {
+    try {
+      const result = await toggleBookmarkInDb(newsId);
+      setBookmarks(new Set(result.bookmarks));
+      setStorageWriteError(null);
+    } catch (err) {
+      console.error('Failed to toggle bookmark:', err);
+      setStorageWriteError('বুকমার্ক সংরক্ষণ করা যায়নি। দয়া করে আবার চেষ্টা করুন।');
+    }
   }, []);
 
-  // Handle settings changes
-  const handleSettingsChange = useCallback((newSettings) => {
-    setSettings(prev => {
-      const merged = { ...prev, ...newSettings };
-      localStorage.setItem('app_settings', JSON.stringify(merged));
+  // Handle settings changes (persists to SQLite before updating durable UI state)
+  const handleSettingsChange = useCallback(async (newSettings) => {
+    const merged = { ...settings, ...newSettings };
+    try {
+      await saveSettings(merged);
+      setSettings(merged);
 
       // Apply settings immediately
       if (newSettings.autoRefresh !== undefined) setAutoRefresh(newSettings.autoRefresh);
-      if (newSettings.defaultCategory) setSelectedCategory(newSettings.defaultCategory);
+      if (newSettings.defaultCategory) setSelectedCategory(normalizeCategoryId(newSettings.defaultCategory));
 
-      // Apply theme (check merged theme to be safe)
-      if (merged.theme === 'dark') {
-        document.documentElement.setAttribute('data-theme', 'dark');
-        localStorage.setItem('theme', 'dark');
-      } else {
-        document.documentElement.removeAttribute('data-theme');
-        localStorage.setItem('theme', 'light');
-      }
+      // Apply theme from authoritative settings state
+      applyDocumentTheme(merged.theme);
 
       // Apply font family
       if (merged.fontFamily) {
         document.body.style.fontFamily = merged.fontFamily;
       }
+      setStorageWriteError(null);
+      return true;
+    } catch (err) {
+      console.error('Failed to save settings:', err);
+      setStorageWriteError('সেটিংস সংরক্ষণ করা যায়নি। পূর্বের সেটিংস অপরিবর্তিত রয়েছে।');
+      return false;
+    }
+  }, [settings]);
 
-      return merged;
-    });
-  }, []);
+  const handleToggleTheme = useCallback(() => {
+    void handleSettingsChange({ theme: settings.theme === 'dark' ? 'light' : 'dark' });
+  }, [handleSettingsChange, settings.theme]);
+
+  // Apply authoritative theme on startup and whenever settings.theme changes
+  useEffect(() => {
+    applyDocumentTheme(settings.theme);
+  }, [settings.theme]);
 
   // Apply font family on mount and whenever settings change
   useEffect(() => {
@@ -198,19 +226,112 @@ function App() {
     }
   }, [settings.fontFamily]);
 
-  const handleAddTopic = (topic) => {
-    if (!followedTopics.includes(topic)) {
-      const updated = [...followedTopics, topic];
+  const handleAddTopic = useCallback(async (topic) => {
+    const trimmed = String(topic || '').trim();
+    if (!trimmed || followedTopics.includes(trimmed)) return;
+    try {
+      const updated = await addFollowedTopic(trimmed);
       setFollowedTopics(updated);
-      localStorage.setItem('followed_topics', JSON.stringify(updated));
+      setStorageWriteError(null);
+    } catch (err) {
+      console.error('Failed to add followed topic:', err);
+      setStorageWriteError('টপিক সংরক্ষণ করা যায়নি।');
     }
-  };
+  }, [followedTopics]);
 
-  const handleRemoveTopic = (topic) => {
-    const updated = followedTopics.filter(t => t !== topic);
-    setFollowedTopics(updated);
-    localStorage.setItem('followed_topics', JSON.stringify(updated));
-  };
+  const handleRemoveTopic = useCallback(async (topic) => {
+    try {
+      const updated = await removeFollowedTopic(topic);
+      setFollowedTopics(updated);
+      setStorageWriteError(null);
+    } catch (err) {
+      console.error('Failed to remove followed topic:', err);
+      setStorageWriteError('টপিক মুছতে ব্যর্থ হয়েছে।');
+    }
+  }, []);
+
+  // Hydrate persistent user data from SQLite once on startup (with one-time legacy migration)
+  useEffect(() => {
+    let cancelled = false;
+
+    const hydrateStorage = async () => {
+      setStorageError(null);
+      try {
+        await getDatabase();
+        let migration = { migrated: false, historyCorrupted: false, corruptedKeys: [] };
+        try {
+          migration = await runLegacyStorageCutover({ defaultSettings: DEFAULT_SETTINGS });
+          if (migration.corruptedKeys?.length > 0 && !cancelled) {
+            setStorageWriteError(
+              `পূর্বের কিছু ত্রুটিপূর্ণ ডেটা স্থানান্তর করা যায়নি (${migration.corruptedKeys.join(', ')})। ডিফল্ট মান ব্যবহার করা হচ্ছে।`
+            );
+          }
+        } catch (cutoverErr) {
+          console.error('Legacy storage cutover failed:', cutoverErr);
+          if (!cancelled) {
+            setStorageWriteError('পূর্বের ডেটা স্থানান্তর সম্পূর্ণ হয়নি। পূর্বের ডেটা অক্ষত রাখা হয়েছে।');
+          }
+        }
+
+        const [
+          hydratedSettings,
+          hydratedTopics,
+          hydratedBookmarks,
+          hydratedViewMode,
+          hydratedLastVisit,
+          hydratedHistory,
+        ] = await Promise.all([
+          getSettings(DEFAULT_SETTINGS),
+          getFollowedTopics(),
+          getBookmarks(),
+          getPreference(PREFERENCE_KEYS.VIEW_MODE, 'grid'),
+          getPreference(PREFERENCE_KEYS.LAST_VISIT_TIME, null),
+          loadReadingHistoryAsync(),
+        ]);
+
+        if (cancelled) return;
+
+        setSettings(hydratedSettings);
+        setSelectedCategory(normalizeCategoryId(hydratedSettings.defaultCategory));
+        setAutoRefresh(hydratedSettings.autoRefresh);
+        applyDocumentTheme(hydratedSettings.theme);
+        if (hydratedSettings.fontFamily) {
+          document.body.style.fontFamily = hydratedSettings.fontFamily;
+        }
+        setFollowedTopics(hydratedTopics);
+        setBookmarks(new Set(hydratedBookmarks));
+        setViewMode(hydratedViewMode === 'list' ? 'list' : 'grid');
+        setLastVisitTime(
+          Number.isFinite(Number(hydratedLastVisit)) && Number(hydratedLastVisit) > 0
+            ? Number(hydratedLastVisit)
+            : Date.now()
+        );
+        setReadingHistoryState({
+          history: hydratedHistory.history,
+          corrupted: Boolean(migration.historyCorrupted),
+          migrated: Boolean(migration.migrated),
+        });
+
+        // Persist current visit timestamp for next session
+        await setPreference(PREFERENCE_KEYS.LAST_VISIT_TIME, Date.now());
+
+        if (!cancelled) {
+          setStorageReady(true);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        console.error('SQLite initialization/hydration failed:', err);
+        setStorageError(
+          err?.message || 'স্থানীয় ডেটাবেস চালু করা যায়নি। দয়া করে আবার চেষ্টা করুন।'
+        );
+      }
+    };
+
+    hydrateStorage();
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrationAttempt]);
 
   const loadMoreRef = useCallback(node => {
     if (loading || loadingMore) return;
@@ -232,14 +353,15 @@ function App() {
     };
   }, [loading, loadingMore, hasMore]);
 
-  // Update a single article's image
+  // Update a single article's image in SQLite and runtime state
   const handleImageFound = useCallback((articleId, imageUrl) => {
-    setAllNews(prev => {
-      const updated = prev.map(article =>
+    setAllNews(prev =>
+      prev.map(article =>
         article.id === articleId ? { ...article, image: imageUrl } : article
-      );
-      localStorage.setItem('news_cache', JSON.stringify(updated));
-      return updated;
+      )
+    );
+    updateArticleImage(articleId, imageUrl).catch((err) => {
+      console.error('Failed to persist scraped image URL:', err);
     });
   }, []);
 
@@ -253,138 +375,143 @@ function App() {
     setLoadingImages(false);
   }, [handleImageFound]);
 
+  // Stable ref for accessing latest state in callbacks without re-creating them
+  const stateRef = React.useRef({ readIds, settings, allNews, readingHistory });
+  useEffect(() => {
+    stateRef.current = { readIds, settings, allNews, readingHistory };
+  }, [readIds, settings, allNews, readingHistory]);
+
   const loadNews = useCallback(async (showLoading = true, isAutoRefresh = false) => {
+    if (refreshAbortRef.current) {
+      refreshAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    refreshAbortRef.current = controller;
+
+    let hasCachedRows = stateRef.current.allNews.length > 0;
+    let baseNewsForMerge = stateRef.current.allNews;
+
     if (showLoading) {
       try {
-        const cached = localStorage.getItem('news_cache');
-        if (cached) {
-          const parsed = JSON.parse(cached);
-          // Filter items older than 24 hours
-          const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-          const freshCache = parsed.filter(item => {
-            try {
-              return new Date(item.pubDate) > oneDayAgo;
-            } catch {
-              return false;
-            }
-          });
+        const freshCache = await getFreshCachedArticles();
+        if (controller.signal.aborted || refreshAbortRef.current !== controller) {
+          return;
+        }
 
-          if (freshCache.length > 0) {
-            const marked = freshCache.map(item => ({ ...item, isCached: true, isNew: false }));
-            marked.sort((a, b) => new Date(b.pubDate) - new Date(a.pubDate));
-            setAllNews(marked);
-            setLoading(false);
-            setBackgroundRefreshing(true);
-          } else {
-            localStorage.removeItem('news_cache');
-            setLoading(true);
-          }
+        if (freshCache.length > 0) {
+          hasCachedRows = true;
+          baseNewsForMerge = freshCache;
+          setAllNews(freshCache);
+          setLoading(false);
+          setBackgroundRefreshing(true);
         } else {
+          hasCachedRows = false;
           setLoading(true);
         }
-      } catch (e) {
-        console.error('Cache error:', e);
-        setLoading(true);
+      } catch (dbErr) {
+        // Distinguish DB failure from empty cache: never destructively clear the cache on DB error
+        console.error('SQLite feed cache read error:', dbErr);
+        setStorageWriteError('সংরক্ষিত সংবাদ ক্যাশ পড়তে সমস্যা হয়েছে।');
+        if (!hasCachedRows) {
+          setLoading(true);
+        }
       }
     }
 
-    try {
-      setProgress({ current: 0, total: settings.sources.length });
+    const enabledSourcesList = settings.sources.filter(source =>
+      settings.enabledSources.includes(source.id)
+    );
 
-      const data = await fetchNews(settings.sources, (current, total) => {
-        setProgress({ current, total });
-      });
+    try {
+      setProgress({ current: 0, total: enabledSourcesList.length });
+      setFailedSources([]);
+
+      const { items: data, failedSources: failed } = await fetchNewsWithStatus(
+        enabledSourcesList,
+        (current, total) => {
+          if (!controller.signal.aborted && refreshAbortRef.current === controller) {
+            setProgress({ current, total });
+          }
+        },
+        { signal: controller.signal }
+      );
+
+      if (controller.signal.aborted || refreshAbortRef.current !== controller) {
+        return;
+      }
 
       const filteredBySource = data.filter(item =>
         settings.enabledSources.includes(item.sourceId)
       );
 
-      setAllNews(prevNews => {
-        const prevMap = new Map();
-        if (Array.isArray(prevNews)) {
-          prevNews.forEach(item => prevMap.set(item.id, item));
-        }
+      setFailedSources(failed);
 
-        const mergedData = filteredBySource.map(item => {
-          const existing = prevMap.get(item.id);
-          const wasRead = readIds.has(item.id);
-
-          // During auto-refresh: keep existing isNew, mark truly new articles as new
-          // During manual refresh / app load: clear isNew for existing, mark new articles based on read status
-          let itemIsNew;
-          let isUpdated = false;
-          let revisions = existing?.revisions || [];
-
-          if (existing) {
-            // Check for updates
-            const contentChanged = item.content !== existing.content;
-            const titleChanged = item.title !== existing.title;
-
-            if (contentChanged || titleChanged) {
-              isUpdated = true;
-              // Only store a new revision if content is significantly different
-              const lastRevision = revisions[revisions.length - 1];
-              if (!lastRevision || lastRevision.content !== item.content) {
-                revisions.push({
-                  title: existing.title,
-                  content: existing.content,
-                  updatedAt: Date.now()
-                });
-              }
-            }
-          }
-
-          if (isAutoRefresh) {
-            itemIsNew = existing ? existing.isNew : true;
-          } else {
-            itemIsNew = existing ? (existing.isNew && !wasRead) : (!wasRead);
-          }
-
-          return {
-            ...item,
-            image: existing?.image || item.image,
-            pubDate: existing ? existing.pubDate : item.pubDate,
-            isNew: itemIsNew,
-            isCached: !!existing,
-            isUpdated,
-            revisions,
-            isRead: wasRead
-          };
+      if (filteredBySource.length === 0 && failed.length > 0 && !hasCachedRows) {
+        setError('কোনো সংবাদ উৎস থেকে খবর লোড করা যায়নি। দয়া করে আবার চেষ্টা করুন।');
+      } else if (filteredBySource.length > 0 || !hasCachedRows) {
+        const { readIds: latestReadIds, allNews: latestAllNews } = stateRef.current;
+        const prevNews = latestAllNews.length > 0 ? latestAllNews : baseNewsForMerge;
+        const mergedData = mergeFetchedArticles(prevNews, filteredBySource, {
+          readIds: latestReadIds,
+          isAutoRefresh,
         });
 
-        mergedData.sort((a, b) => new Date(b.pubDate) - new Date(a.pubDate));
-        localStorage.setItem('news_cache', JSON.stringify(mergedData));
-
-        setTimeout(() => scrapeImages(mergedData), 1000);
-
-        return mergedData;
-      });
-
-      setError(null);
-      setLastUpdated(new Date());
-      setPage(1);
+        try {
+          await upsertArticles(mergedData);
+          if (controller.signal.aborted || refreshAbortRef.current !== controller) {
+            return;
+          }
+          setAllNews(mergedData);
+          setStorageWriteError(null);
+          setError(null);
+          setLastUpdated(new Date());
+          if (!isAutoRefresh) {
+            setPage(1);
+          }
+          setTimeout(() => scrapeImages(mergedData), 1000);
+        } catch (dbWriteErr) {
+          console.error('SQLite feed upsert failed:', dbWriteErr);
+          setStorageWriteError('নতুন সংবাদ ডেটাবেসে সংরক্ষণ করা যায়নি।');
+        }
+      } else {
+        // Feeds returned empty/failed while valid cached rows exist: keep showing cached rows
+        setError(null);
+      }
     } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) {
+        return;
+      }
       console.error('Fetch error:', err);
-      if (!localStorage.getItem('news_cache')) {
+      if (!hasCachedRows) {
         setError('খবর লোড করতে সমস্যা হয়েছে। দয়া করে আবার চেষ্টা করুন।');
       }
     } finally {
-      if (showLoading) setLoading(false);
-      setBackgroundRefreshing(false);
-      setProgress({ current: 0, total: 0 });
+      if (refreshAbortRef.current === controller) {
+        if (showLoading) setLoading(false);
+        setBackgroundRefreshing(false);
+        setProgress({ current: 0, total: 0 });
+      }
     }
-  }, [scrapeImages, readIds, settings.sources, settings.enabledSources]);
+  }, [scrapeImages, settings.sources, settings.enabledSources]);
 
-  // Initial load
+  // Initial load (gated on SQLite hydration completing)
   useEffect(() => {
+    if (!storageReady) return;
     loadNews();
-    // Update last visit for next time
-    localStorage.setItem('last_visit_time', Date.now().toString());
-  }, [loadNews]);
+    return () => {
+      refreshAbortRef.current?.abort();
+    };
+  }, [storageReady, loadNews]);
+
+  // Gradually prune old (>15 days) unreferenced news rows after launch so SQLite stays compact
+  useEffect(() => {
+    if (!storageReady) return;
+    return scheduleGradualArticlePruning();
+  }, [storageReady]);
 
   // Auto-refresh with jitter
   useEffect(() => {
-    if (!autoRefresh) return;
+    if (!storageReady || !autoRefresh) return;
 
     let timeoutId;
     const scheduleRefresh = () => {
@@ -400,20 +527,35 @@ function App() {
     };
     scheduleRefresh();
     return () => clearTimeout(timeoutId);
-  }, [autoRefresh, loadNews, settings.refreshInterval]);
+  }, [storageReady, autoRefresh, loadNews, settings.refreshInterval]);
 
   // Fetch offline articles when category changes to 'Offline'
   useEffect(() => {
+    if (!storageReady) return;
     if (selectedCategory === 'Offline') {
+      let cancelled = false;
       const fetchOffline = async () => {
-        const articles = await getOfflineArticles();
-        setOfflineNews(articles);
+        try {
+          const articles = await getOfflineArticles();
+          if (!cancelled) {
+            setOfflineNews(articles);
+            setStorageWriteError(null);
+          }
+        } catch (err) {
+          console.error('Failed to load offline articles from SQLite:', err);
+          if (!cancelled) {
+            setStorageWriteError('অফলাইন আর্টিকেল লোড করতে ব্যর্থ হয়েছে।');
+          }
+        }
       };
       fetchOffline();
+      return () => {
+        cancelled = true;
+      };
     } else {
       setOfflineNews([]); // Clear offline news if not in offline category
     }
-  }, [selectedCategory]);
+  }, [selectedCategory, storageReady]);
 
   // Filter news when category or search changes
   useEffect(() => {
@@ -445,7 +587,7 @@ function App() {
     }
 
     setFilteredNews(result);
-  }, [searchQuery, selectedCategory, allNews, bookmarks, offlineNews]);
+  }, [searchQuery, selectedCategory, allNews, bookmarks, offlineNews, followedTopics]);
 
   // Handle pagination reset on filter change
   useEffect(() => {
@@ -466,15 +608,22 @@ function App() {
       result = clusterArticles(filteredNews);
     }
 
-    // Inject coverage data into primary items
-    return result.map(cluster => ({
-      ...cluster,
-      primary: {
-        ...cluster.primary,
-        coverageCount: cluster.count,
-        isReliable: settings.showSourceReliability && (cluster.count > 2 || ['Prothom Alo', 'BBC Bangla'].includes(cluster.primary.source))
-      }
-    }));
+    // Inject truthful multi-source coverage metadata (no hard-coded publisher verification)
+    return result.map(cluster => {
+      const distinctSources = Array.from(
+        new Set([cluster.primary?.source, ...(cluster.related || []).map(r => r.source)].filter(Boolean))
+      );
+      return {
+        ...cluster,
+        sources: distinctSources,
+        primary: {
+          ...cluster.primary,
+          coverageCount: distinctSources.length,
+          coverageSources: distinctSources,
+          showCoverageBadge: Boolean(settings.showSourceReliability && distinctSources.length > 1)
+        }
+      };
+    });
   }, [filteredNews, settings.enableClustering, selectedCategory, searchQuery, settings.showSourceReliability]);
 
   // Paginate displayed news
@@ -497,37 +646,43 @@ function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // Stable ref for accessing latest state in callbacks without re-creating them
-  const stateRef = React.useRef({ readIds, settings, allNews });
-  useEffect(() => {
-    stateRef.current = { readIds, settings, allNews };
-  }, [readIds, settings, allNews]);
 
   const handleCardClick = useCallback((newsItem) => {
     setSelectedNews(newsItem);
 
-    const { readIds, settings } = stateRef.current; // Access latest state via ref
+    const { readIds, settings, readingHistory: currentHistory } = stateRef.current;
 
     if (settings.trackReadArticles && !readIds.has(newsItem.id)) {
-      const newReadIds = new Set(readIds).add(newsItem.id);
-      setReadIds(newReadIds);
-      localStorage.setItem('read_news_ids', JSON.stringify([...newReadIds]));
-      logReadActivity(newsItem.id);
+      recordArticleReadAsync(currentHistory, newsItem)
+        .then((nextHistory) => {
+          setReadingHistoryState(prev => ({
+            ...prev,
+            corrupted: false,
+            history: nextHistory
+          }));
+          setStorageWriteError(null);
+        })
+        .catch((err) => {
+          console.error('Failed to record article read in SQLite:', err);
+          setStorageWriteError('পঠিত ইতিহাস সংরক্ষণ করা যায়নি।');
+        });
     }
 
-    setAllNews(prev => {
-      const updated = prev.map(a => a.id === newsItem.id ? { ...a, isNew: false, isCached: true } : a);
-      try { localStorage.setItem('news_cache', JSON.stringify(updated)); } catch { }
-      return updated;
+    setAllNews(prev =>
+      prev.map(a => a.id === newsItem.id ? { ...a, isNew: false, isCached: true } : a)
+    );
+    markArticleOpened(newsItem.id).catch((err) => {
+      console.error('Failed to update article read state in SQLite cache:', err);
     });
-  }, [logReadActivity]); // Added logReadActivity to deps
+  }, []);
 
   // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e) => {
-      // Skip if typing in an input
+      // Skip if typing in an input or using modifier keys
       const tag = e.target.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target.isContentEditable) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       const key = e.key.toLowerCase();
 
@@ -590,10 +745,10 @@ function App() {
         });
       }
 
-      // O or Enter — open focused card
-      if ((key === 'o' || key === 'enter') && focusedIndex >= 0 && focusedIndex < displayedNews.length) {
+      // O or Enter — open focused card (do not intercept Enter on native buttons/links)
+      if ((key === 'o' || (key === 'enter' && tag !== 'BUTTON' && tag !== 'A')) && focusedIndex >= 0 && focusedIndex < displayedNews.length) {
         e.preventDefault();
-        handleCardClick(displayedNews[focusedIndex]);
+        handleCardClick(displayedNews[focusedIndex].primary || displayedNews[focusedIndex]);
       }
 
       // B — bookmark focused card
@@ -613,8 +768,6 @@ function App() {
   }, [selectedNews, displayedNews, focusedIndex, showShortcuts, loading, handleCardClick, toggleBookmark, loadNews]); // Empty dependency array = stable function reference!
 
   const handleClearSearch = useCallback(() => {
-    setRemoteResults(null);
-    setLastRemoteQuery('');
     setRemoteSearching(false);
     setSearchQuery('');
     setFilteredNews(allNews);
@@ -625,11 +778,8 @@ function App() {
   const handleSearchSubmit = async (query) => {
     if (!query || String(query).trim().length === 0) return;
     setRemoteSearching(true);
-    setRemoteResults(null);
-    setLastRemoteQuery(query);
     try {
       const results = await searchAllSources(query, settings.sources);
-      setRemoteResults(results);
       setFilteredNews(results);
       setPage(1);
       setHasMore(results.length > settings.itemsPerPage);
@@ -642,8 +792,6 @@ function App() {
 
   const handleGoHome = useCallback(() => {
     try {
-      setRemoteResults(null);
-      setLastRemoteQuery('');
       setRemoteSearching(false);
       setSearchQuery('');
       setSelectedCategory('All');
@@ -655,6 +803,39 @@ function App() {
     }
   }, [loadNews]);
 
+  if (storageError) {
+    return (
+      <div className="app">
+        <main className="container main-content">
+          <div className="error-state" role="alert">
+            <h2>ডেটাবেস চালু করা যায়নি</h2>
+            <p>{storageError}</p>
+            <button
+              type="button"
+              onClick={() => setHydrationAttempt(n => n + 1)}
+              className="retry-btn"
+            >
+              আবার চেষ্টা করুন
+            </button>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  if (!storageReady) {
+    return (
+      <div className="app">
+        <main className="container main-content">
+          <div className="loading-state">
+            <div className="loader"></div>
+            <p>ডেটাবেস প্রস্তুত হচ্ছে...</p>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div className="app">
       <Header
@@ -665,12 +846,9 @@ function App() {
         onClearSearch={handleClearSearch}
         onSettingsClick={() => setShowSettings(true)}
         onStatsClick={() => setShowStats(true)}
-        loading={loading || backgroundRefreshing}
-        error={error}
         onHomeClick={handleGoHome}
-        onRefresh={() => loadNews()}
-        viewMode={viewMode}
-        onViewModeToggle={toggleViewMode}
+        theme={settings.theme}
+        onToggleTheme={handleToggleTheme}
       />
 
 
@@ -752,6 +930,36 @@ function App() {
           </div>
         </div>
 
+        {storageWriteError && (
+          <div className="partial-failure-banner" role="alert">
+            <span>{storageWriteError}</span>
+            <button
+              type="button"
+              className="partial-failure-dismiss"
+              onClick={() => setStorageWriteError(null)}
+              aria-label="বিজ্ঞপ্তি বন্ধ করুন"
+            >
+              ×
+            </button>
+          </div>
+        )}
+
+        {failedSources.length > 0 && !loading && !error && (
+          <div className="partial-failure-banner" role="status">
+            <span>
+              কিছু উৎস লোড করা যায়নি ({failedSources.map(s => s.sourceName).join(', ')})। বাকি উৎসগুলোর সংবাদ দেখানো হচ্ছে।
+            </span>
+            <button
+              type="button"
+              className="partial-failure-dismiss"
+              onClick={() => setFailedSources([])}
+              aria-label="বিজ্ঞপ্তি বন্ধ করুন"
+            >
+              ×
+            </button>
+          </div>
+        )}
+
         {loading ? (
           <div className="loading-state">
             <div className="loader"></div>
@@ -766,8 +974,10 @@ function App() {
           <>
             <div className={`news-grid view-density-${settings.viewDensity} ${viewMode}-view`}>
               {displayedNews.map((item, index) => {
-                const isItemOlderThanVisit = new Date(item.pubDate).getTime() < lastVisitTime;
-                const prevItemOlder = index > 0 && new Date(displayedNews[index - 1].pubDate).getTime() < lastVisitTime;
+                const itemTs = getValidTimestamp(item);
+                const prevTs = index > 0 ? getValidTimestamp(displayedNews[index - 1]) : null;
+                const isItemOlderThanVisit = itemTs !== null && itemTs < lastVisitTime;
+                const prevItemOlder = prevTs !== null && prevTs < lastVisitTime;
                 const showSeparator = index > 0 && isItemOlderThanVisit && !prevItemOlder;
 
                 return (
@@ -849,52 +1059,62 @@ function App() {
       </footer>
 
       {selectedNews && (
-        <NewsModal
-          news={selectedNews}
-          onClose={() => setSelectedNews(null)}
-          isBookmarked={bookmarks.has(selectedNews.id)}
-          onToggleBookmark={() => toggleBookmark(selectedNews.id)}
-          allNews={allNews}
-          onArticleClick={handleCardClick}
-          onPrev={() => {
-            const idx = displayedNews.findIndex(n => n.id === selectedNews.id);
-            if (idx > 0) handleCardClick(displayedNews[idx - 1].primary);
-          }}
-          onNext={() => {
-            const idx = displayedNews.findIndex(n => n.id === selectedNews.id);
-            if (idx < displayedNews.length - 1) handleCardClick(displayedNews[idx + 1].primary);
-          }}
-          hasPrev={displayedNews.findIndex(n => n.id === selectedNews.id) > 0}
-          hasNext={displayedNews.findIndex(n => n.id === selectedNews.id) < displayedNews.length - 1}
-        />
+        <LazyFeatureBoundary onClose={() => setSelectedNews(null)} loadingLabel="সংবাদ লোড হচ্ছে...">
+          <NewsModal
+            news={selectedNews}
+            onClose={() => setSelectedNews(null)}
+            isBookmarked={bookmarks.has(selectedNews.id)}
+            onToggleBookmark={() => toggleBookmark(selectedNews.id)}
+            allNews={allNews}
+            onArticleClick={handleCardClick}
+            onPrev={() => {
+              const idx = displayedNews.findIndex(n => n.id === selectedNews.id);
+              if (idx > 0) handleCardClick(displayedNews[idx - 1].primary);
+            }}
+            onNext={() => {
+              const idx = displayedNews.findIndex(n => n.id === selectedNews.id);
+              if (idx < displayedNews.length - 1) handleCardClick(displayedNews[idx + 1].primary);
+            }}
+            hasPrev={displayedNews.findIndex(n => n.id === selectedNews.id) > 0}
+            hasNext={displayedNews.findIndex(n => n.id === selectedNews.id) < displayedNews.length - 1}
+          />
+        </LazyFeatureBoundary>
       )}
 
       {showSettings && (
-        <Settings
-          isOpen={showSettings}
-          onClose={() => setShowSettings(false)}
-          currentSettings={settings}
-          onSettingsChange={handleSettingsChange}
-        />
+        <LazyFeatureBoundary onClose={() => setShowSettings(false)} loadingLabel="সেটিংস লোড হচ্ছে...">
+          <Settings
+            isOpen={showSettings}
+            onClose={() => setShowSettings(false)}
+            currentSettings={settings}
+            onSettingsChange={handleSettingsChange}
+            onClearHistory={handleClearHistory}
+          />
+        </LazyFeatureBoundary>
       )}
 
       {showStats && (
-        <StatsModal
-          isOpen={showStats}
-          onClose={() => setShowStats(false)}
-          readIds={readIds}
-          allNews={allNews}
-        />
+        <LazyFeatureBoundary onClose={() => setShowStats(false)} loadingLabel="পরিসংখ্যান লোড হচ্ছে...">
+          <StatsModal
+            isOpen={showStats}
+            onClose={() => setShowStats(false)}
+            readingHistory={readingHistory}
+            historyCorrupted={historyCorrupted}
+            onRecoverHistory={handleClearHistory}
+          />
+        </LazyFeatureBoundary>
       )}
 
       {showTopicManager && (
-        <TopicManager
-          isOpen={showTopicManager}
-          onClose={() => setShowTopicManager(false)}
-          topics={followedTopics}
-          onAddTopic={handleAddTopic}
-          onRemoveTopic={handleRemoveTopic}
-        />
+        <LazyFeatureBoundary onClose={() => setShowTopicManager(false)} loadingLabel="টপিক ম্যানেজার লোড হচ্ছে...">
+          <TopicManager
+            isOpen={showTopicManager}
+            onClose={() => setShowTopicManager(false)}
+            topics={followedTopics}
+            onAddTopic={handleAddTopic}
+            onRemoveTopic={handleRemoveTopic}
+          />
+        </LazyFeatureBoundary>
       )}
 
       {showScrollTop && (
@@ -908,14 +1128,21 @@ function App() {
       )}
 
       {showShortcuts && (
-        <KeyboardShortcuts onClose={() => setShowShortcuts(false)} />
+        <LazyFeatureBoundary onClose={() => setShowShortcuts(false)} loadingLabel="শর্টকাট লোড হচ্ছে...">
+          <KeyboardShortcuts onClose={() => setShowShortcuts(false)} />
+        </LazyFeatureBoundary>
       )}
-      <DailyDigest
-        isOpen={showDigest}
-        onClose={() => setShowDigest(false)}
-        news={allNews}
-        categories={['All', 'Politics', 'Sports', 'Entertainment', 'Business', 'Technology', 'General']}
-      />
+
+      {showDigest && (
+        <LazyFeatureBoundary onClose={() => setShowDigest(false)} loadingLabel="ডেইলি ডাইজেস্ট লোড হচ্ছে...">
+          <DailyDigest
+            isOpen={showDigest}
+            onClose={() => setShowDigest(false)}
+            news={allNews}
+            categories={DIGEST_CATEGORY_IDS}
+          />
+        </LazyFeatureBoundary>
+      )}
     </div>
   );
 }

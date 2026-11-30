@@ -3,91 +3,56 @@ import { Search, Moon, Sun, Newspaper, Loader, X, Languages, Settings as Setting
 import WeatherWidget from './WeatherWidget';
 import './Header.css';
 
-const Header = ({ onSearch, searchQuery, onSearchSubmit, remoteSearching, onClearSearch, onHomeClick, onSettingsClick, onStatsClick }) => {
-    const [isDark, setIsDark] = useState(() => {
-        const savedTheme = localStorage.getItem('theme');
-        return savedTheme === 'dark';
-    });
-
-    useEffect(() => {
-        if (isDark) {
-            document.documentElement.setAttribute('data-theme', 'dark');
-            localStorage.setItem('theme', 'dark');
-        } else {
-            document.documentElement.removeAttribute('data-theme');
-            localStorage.setItem('theme', 'light');
-        }
-    }, [isDark]);
+const Header = ({
+    onSearch,
+    searchQuery,
+    onSearchSubmit,
+    remoteSearching,
+    onClearSearch,
+    onHomeClick,
+    onSettingsClick,
+    onStatsClick,
+    theme = 'light',
+    onToggleTheme
+}) => {
+    const isDark = theme === 'dark';
 
     const [phoneticMode, setPhoneticMode] = useState(true);
     const rawBufferRef = React.useRef('');
     const translitFnRef = React.useRef(null);
 
-    // Try to dynamically load a robust Avro transliteration library when component mounts
+    // Load the bundled local Avro transliteration library (no remote CDN scripts)
     useEffect(() => {
         let mounted = true;
-        const tryLoad = async () => {
-            try {
-                const candidates = ['avrojs', 'avro-transliteration', 'avro-phonetic'];
-                for (const name of candidates) {
-                    try {
-                        const mod = await import(/* @vite-ignore */ name);
-                        if (!mounted) return;
-                        // try common export names
-                        const fn = mod.default || mod.transliterate || mod.avro || mod.avroTransliterate || mod.convert;
-                        if (typeof fn === 'function') {
-                            translitFnRef.current = fn;
-                            console.debug('[Header] loaded translit lib', name);
-                            return;
-                        }
-                    } catch (e) {
-                        continue;
-                    }
-                }
-            } catch (e) {
-                // ignore
+        const loadLocalTransliterator = async () => {
+            if (window.OmicronLab?.Avro?.Phonetic?.parse) {
+                translitFnRef.current = (latin) => window.OmicronLab.Avro.Phonetic.parse(latin);
+                return;
             }
-            // Fallback: try local vendor file first, then CDN
-            if (!translitFnRef.current && mounted) {
-                const tryLoadScript = async (src) => {
-                    return new Promise((resolve, reject) => {
-                        const s = document.createElement('script');
-                        s.src = src;
-                        s.async = true;
-                        s.onload = () => resolve(true);
-                        s.onerror = (e) => reject(e);
-                        document.head.appendChild(s);
-                    });
-                };
 
-                try {
-                    // local vendor copy (served from public/vendor)
-                    const local = '/vendor/avro-lib-v1.1.4.min.js';
-                    try {
-                        await tryLoadScript(local);
-                        if (window.OmicronLab && window.OmicronLab.Avro && window.OmicronLab.Avro.Phonetic && typeof window.OmicronLab.Avro.Phonetic.parse === 'function') {
-                            translitFnRef.current = (latin) => window.OmicronLab.Avro.Phonetic.parse(latin);
-                            console.debug('[Header] loaded OmicronLab Avro from local /vendor');
-                            return;
-                        }
-                    } catch (e) {
-                        // local not available; fall through to CDN
-                    }
+            const existingScript = document.querySelector('script[data-avro-vendor="true"]');
+            if (existingScript) return;
 
-                    const cdn = 'https://cdn.jsdelivr.net/gh/torifat/jsAvroPhonetic@master/dist/avro-latest.js';
-                    await tryLoadScript(cdn);
-                    if (window.OmicronLab && window.OmicronLab.Avro && window.OmicronLab.Avro.Phonetic && typeof window.OmicronLab.Avro.Phonetic.parse === 'function') {
-                        translitFnRef.current = (latin) => window.OmicronLab.Avro.Phonetic.parse(latin);
-                        console.debug('[Header] loaded OmicronLab Avro from jsDelivr');
-                        return;
-                    }
-                } catch (e) {
-                    // failed to load vendor/CDN; leave fallback transliterator
+            try {
+                await new Promise((resolve, reject) => {
+                    const s = document.createElement('script');
+                    s.src = '/vendor/avro-lib-v1.1.4.min.js';
+                    s.async = true;
+                    s.dataset.avroVendor = 'true';
+                    s.onload = () => resolve(true);
+                    s.onerror = (err) => reject(err);
+                    document.head.appendChild(s);
+                });
+
+                if (mounted && window.OmicronLab?.Avro?.Phonetic?.parse) {
+                    translitFnRef.current = (latin) => window.OmicronLab.Avro.Phonetic.parse(latin);
                 }
+            } catch {
+                // Local vendor script unavailable; built-in rule-based transliterator remains active
             }
         };
 
-        tryLoad();
+        loadLocalTransliterator();
         return () => { mounted = false; };
     }, []);
 
@@ -141,7 +106,7 @@ const Header = ({ onSearch, searchQuery, onSearchSubmit, remoteSearching, onClea
             if (typeof out === 'string') return out;
             if (out && out.output) return out.output;
             return String(out);
-        } catch (e) {
+        } catch {
             return transliterateLatinToBangla(latin);
         }
     }
@@ -211,8 +176,9 @@ const Header = ({ onSearch, searchQuery, onSearchSubmit, remoteSearching, onClea
                     <WeatherWidget />
                     <button
                         className="theme-toggle"
-                        onClick={() => setIsDark(!isDark)}
+                        onClick={() => { if (typeof onToggleTheme === 'function') onToggleTheme(); }}
                         aria-label="Toggle theme"
+                        aria-pressed={isDark}
                     >
                         {isDark ? <Sun size={24} /> : <Moon size={24} />}
                     </button>

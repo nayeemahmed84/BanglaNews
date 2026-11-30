@@ -86,3 +86,47 @@ button {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--text-muted);
 }
+
+/* Semantic button resets and visible keyboard focus indicators */
+.news-card {
+  position: relative;
+}
+
+.news-card-trigger {
+  all: unset;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+
+.ticker-item,
+.cluster-header,
+.related-item,
+.related-card {
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  background: transparent;
+  border: none;
+}
+
+.cluster-header {
+  width: 100%;
+}
+
+.news-card-trigger:focus-visible,
+.bookmark-btn:focus-visible,
+.ticker-item:focus-visible,
+.cluster-header:focus-visible,
+.related-item:focus-visible,
+.related-card:focus-visible,
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--primary-color, #2563eb);
+  outline-offset: 2px;
+}

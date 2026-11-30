@@ -1,23 +1,33 @@
-import React from 'react';
-import { Clock, Bookmark, ShieldCheck, TrendingUp, Info, RotateCcw } from 'lucide-react';
-import { formatDistanceToNow } from 'date-fns';
-import { bn } from 'date-fns/locale';
+import React, { useState, useEffect } from 'react';
+import { Clock, Bookmark, TrendingUp, RotateCcw } from 'lucide-react';
 import { estimateReadingTime } from '../utils/readingTime';
+import { formatPublicationDate } from '../utils/dateUtils';
+import { requestArticleSummary } from '../utils/textAnalysis';
 import './NewsCard.css';
 
-const formatDate = (pubDate) => {
-    try {
-        const date = new Date(pubDate);
-        if (isNaN(date.getTime())) return 'সম্প্রতি';
-        return formatDistanceToNow(date, { addSuffix: true, locale: bn });
-    } catch {
-        return 'সম্প্রতি';
-    }
-};
-
 const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onClick }) => {
-    const { title, pubDate, image, source, sourceColor, category, isNew, isCached, sentiment, content } = news;
+    const { title, pubDate, isDateUnknown, image, source, sourceColor, category, isNew, isCached, sentiment, content } = news;
+    const [lazySummary, setLazySummary] = useState('');
     const readTime = estimateReadingTime(content || title);
+
+    useEffect(() => {
+        if (news.summary) return undefined;
+        let cancelled = false;
+        requestArticleSummary(news)
+            .then((summary) => {
+                if (!cancelled && summary) {
+                    setLazySummary(summary);
+                }
+            })
+            .catch(() => {
+                // Summary failures never break card rendering
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [news]);
+
+    const displaySummary = news.summary || lazySummary;
 
     const sentimentEmojis = {
         positive: '😊',
@@ -31,22 +41,38 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onC
     if (isNew) classes.push('fresh');
     if (isFocused) classes.push('keyboard-focused');
 
+    const handleBookmarkClick = (e) => {
+        e.stopPropagation();
+        if (typeof onToggleBookmark === 'function') {
+            onToggleBookmark(e);
+        }
+    };
+
     return (
-        <div className={classes.join(' ')} onClick={onClick}>
+        <article className={classes.join(' ')}>
+            <button
+                type="button"
+                className={`bookmark-btn ${isBookmarked ? 'active' : ''}`}
+                onClick={handleBookmarkClick}
+                title={isBookmarked ? "বুকমার্ক সরান" : "বুকমার্ক করুন"}
+                aria-label={isBookmarked ? "বুকমার্ক সরান" : "বুকমার্ক করুন"}
+                aria-pressed={Boolean(isBookmarked)}
+            >
+                <Bookmark size={18} fill={isBookmarked ? "currentColor" : "none"} />
+            </button>
+
+            <button
+                type="button"
+                className="news-card-trigger"
+                onClick={onClick}
+                aria-label={title}
+            >
             <div className="card-image">
                 {(isRead && !isBookmarked) ? (
                     <div className="left-badge read">পড়া হয়েছে</div>
                 ) : (isNew && !isRead && !isBookmarked ? (
                     <div className="left-badge new">নতুন</div>
                 ) : null)}
-
-                <button
-                    className={`bookmark-btn ${isBookmarked ? 'active' : ''}`}
-                    onClick={onToggleBookmark}
-                    title={isBookmarked ? "বুকমার্ক সরান" : "বুকমার্ক করুন"}
-                >
-                    <Bookmark size={18} fill={isBookmarked ? "currentColor" : "none"} />
-                </button>
 
                 <img
                     src={image || '/placeholder-news.jpg'}
@@ -76,7 +102,7 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onC
                     <span className="dot">•</span>
                     <span className="pub-date">
                         <Clock size={12} />
-                        {formatDate(pubDate)}
+                        {formatPublicationDate(pubDate, isDateUnknown)}
                     </span>
                     {readTime.label && (
                         <>
@@ -84,21 +110,19 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onC
                             <span className="reading-time">{readTime.label}</span>
                         </>
                     )}
-                    {news.coverageCount > 1 && (
+                    {(news.showCoverageBadge ?? (news.coverageCount > 1)) && news.coverageCount > 1 && (
                         <>
                             <span className="dot">•</span>
-                            <span className="reliability-badge top" title={`${news.coverageCount}টি উৎস হতে কাভার করা হয়েছে`}>
+                            <span
+                                className="reliability-badge top"
+                                title={
+                                    news.coverageSources?.length
+                                        ? `উৎসসমূহ: ${news.coverageSources.join(', ')}`
+                                        : `${news.coverageCount}টি উৎস কাভার করেছে`
+                                }
+                            >
                                 <TrendingUp size={12} />
-                                টপ স্টোরি
-                            </span>
-                        </>
-                    )}
-                    {news.isReliable && (
-                        <>
-                            <span className="dot">•</span>
-                            <span className="reliability-badge verified" title="নির্ভরযোগ্য সূত্র">
-                                <ShieldCheck size={12} />
-                                ভেরিফাইড
+                                {news.coverageCount}টি উৎস কাভার করেছে
                             </span>
                         </>
                     )}
@@ -114,8 +138,10 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onC
                 </div>
 
                 <h3 className="card-title">{title}</h3>
+                {displaySummary && <p className="card-summary">{displaySummary}</p>}
             </div>
-        </div>
+            </button>
+        </article>
     );
 };
 

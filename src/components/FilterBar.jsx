@@ -1,27 +1,28 @@
 import React from 'react';
-import './FilterBar.css';
-
 import { Settings as SettingsIcon } from 'lucide-react';
-
-const CATEGORIES = ['All', 'Saved', 'Offline', 'Following', 'Politics', 'Sports', 'Entertainment', 'Business', 'Technology', 'General'];
+import { FEED_FILTER_ITEMS } from '../utils/categories';
+import './FilterBar.css';
 
 const FilterBar = ({ selectedCategory, onCategoryChange, onManageTopics }) => {
     return (
         <div className="filter-bar">
             <div className="container filter-content">
                 <div className="category-list">
-                    {CATEGORIES.map((category) => (
+                    {FEED_FILTER_ITEMS.map(({ id, label }) => (
                         <button
-                            key={category}
-                            className={`filter-btn ${selectedCategory === category ? 'active' : ''}`}
-                            onClick={() => onCategoryChange(category)}
+                            type="button"
+                            key={id}
+                            className={`filter-btn ${selectedCategory === id ? 'active' : ''}`}
+                            onClick={() => onCategoryChange(id)}
+                            aria-pressed={selectedCategory === id}
                         >
-                            {translateCategory(category)}
+                            {label}
                         </button>
                     ))}
 
                     {selectedCategory === 'Following' && (
                         <button
+                            type="button"
                             className="manage-topics-btn"
                             onClick={onManageTopics}
                             title="টপিক ম্যানেজ করুন"
@@ -34,22 +35,6 @@ const FilterBar = ({ selectedCategory, onCategoryChange, onManageTopics }) => {
             </div>
         </div>
     );
-};
-
-const translateCategory = (category) => {
-    const translations = {
-        'All': 'সব খবর',
-        'Saved': 'সংরক্ষিত',
-        'Offline': 'অফলাইন',
-        'Following': 'আপনার জন্য',
-        'Politics': 'রাজনীতি',
-        'Sports': 'খেলা',
-        'Entertainment': 'বিনোদন',
-        'Business': 'অর্থনীতি',
-        'Technology': 'প্রযুক্তি',
-        'General': 'অন্যান্য'
-    };
-    return translations[category] || category;
 };
 
 export default FilterBar;

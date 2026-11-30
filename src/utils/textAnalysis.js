@@ -1,4 +1,11 @@
 
+import {
+    SUMMARY_CACHE_MAX_ENTRIES,
+    getSummaryFromDb,
+    saveSummaryToDb,
+    clearSummaryCacheInDb,
+} from '../services/database/repositories/summaryCacheRepository.js';
+
 // Common Bengali stopwords to exclude from trending analysis
 const STOP_WORDS = new Set([
     'ও', 'এবং', 'কিন্তু', 'অথবা', 'তবে', 'জন্য', 'কারণে', 'দ্বারা', 'থেকে', 'চেয়ে',
@@ -26,7 +33,7 @@ export function getTrendingTopics(newsArray, limit = 8) {
 
         // Clean title: remove special chars, digits (except maybe years?), normalize spacing
         const cleanTitle = item.title
-            .replace(/[।\-,|!?"'`:;()\[\]{}]/g, ' ') // Remove punctuation
+            .replace(/[।\-,|!?"'`:;()[\]{}]/g, ' ') // Remove punctuation
             .replace(/\s+/g, ' ')
             .trim();
 
@@ -93,6 +100,18 @@ export function analyzeSentiment(text) {
     return 'neutral';
 }
 
+export const CLASSIFIER_CATEGORY_IDS = Object.freeze([
+    'Sports',
+    'Politics',
+    'Entertainment',
+    'Business',
+    'Technology',
+    'Health',
+    'World',
+    'Lifestyle',
+    'General'
+]);
+
 // Improved Categorization Logic
 export function getSmartCategory(text) {
     if (!text) return 'General';
@@ -100,7 +119,7 @@ export function getSmartCategory(text) {
     const normalize = (s) => {
         if (!s) return '';
         let out = s.replace(/<[^>]+>/g, ' ');
-        out = out.replace(/[.,\/#!$%\^&\*;:{}=\-_`~()"'·…—––]/g, ' ');
+        out = out.replace(/[.,/#!$%^&*;:{}=\-_`~()"'·…—––]/g, ' ');
         out = out.replace(/\s{2,}/g, ' ').trim();
         return out.toLowerCase();
     };
@@ -150,4 +169,293 @@ export function getSmartCategory(text) {
     const [bestCat, bestScore] = entries[0];
 
     return bestScore > 0 ? bestCat : 'General';
+}
+
+// Documented processing bounds for summary generation
+export const MAX_SUMMARY_INPUT_CHARS = 6000;
+export const MAX_SUMMARY_SENTENCES = 25;
+export const SUMMARY_CONCURRENCY_LIMIT = 2;
+
+const summaryCache = new Map();
+const inFlightSummaries = new Map();
+let activeSummaryWorkers = 0;
+const summaryTaskQueue = [];
+
+// Cached native summarizer capability state
+let cachedNativeCapability = null;
+
+const hashText = (str) => {
+    let hash = 5381;
+    const input = String(str || '');
+    for (let i = 0; i < input.length; i++) {
+        hash = ((hash << 5) + hash) ^ input.charCodeAt(i);
+    }
+    return (hash >>> 0).toString(36);
+};
+
+export const getSummaryContentHash = (content, title = '') => hashText(`${title || ''}::${content || ''}`);
+
+export const getSummaryCacheKey = (articleId, content, title = '') => {
+    const idPart = String(articleId || 'anon');
+    const contentPart = getSummaryContentHash(content, title);
+    return `${idPart}::${contentPart}`;
+};
+
+export const resetSummaryMemoryCache = () => {
+    summaryCache.clear();
+    inFlightSummaries.clear();
+    cachedNativeCapability = null;
+};
+
+export const clearSummaryCache = async () => {
+    resetSummaryMemoryCache();
+    await clearSummaryCacheInDb();
+};
+
+const setCachedSummary = (key, value) => {
+    if (summaryCache.size >= SUMMARY_CACHE_MAX_ENTRIES) {
+        const oldestKey = summaryCache.keys().next().value;
+        if (oldestKey !== undefined) summaryCache.delete(oldestKey);
+    }
+    summaryCache.set(key, value);
+};
+
+/**
+ * Deterministic, bounded TextRank-lite extractive summarizer.
+ * Caps input length at MAX_SUMMARY_INPUT_CHARS and candidate sentences at MAX_SUMMARY_SENTENCES.
+ */
+export function generateExtractiveSummary(content, title = '') {
+    if (!content || typeof content !== 'string') return '';
+    const trimmed = content.trim();
+    if (trimmed.length < 50) return trimmed;
+
+    const boundedContent = trimmed.slice(0, MAX_SUMMARY_INPUT_CHARS);
+
+    const sentences = boundedContent
+        .split(/[।.!?]/)
+        .map(s => s.trim())
+        .filter(s => s.length > 25 && s.length < 500)
+        .slice(0, MAX_SUMMARY_SENTENCES);
+
+    if (sentences.length <= 1) {
+        return sentences[0] || (boundedContent.length > 150 ? boundedContent.substring(0, 150).trim() + '...' : boundedContent);
+    }
+
+    const cleanWords = (text) => (text || '')
+        .replace(/[।\-,|!?"'`:;()[\]{}]/g, ' ')
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(w => w.length > 1 && !STOP_WORDS.has(w));
+
+    const sentenceWords = sentences.map(s => new Set(cleanWords(s)));
+    const titleWords = new Set(cleanWords(title));
+
+    const scores = new Array(sentences.length).fill(1.0);
+
+    for (let iter = 0; iter < 5; iter++) {
+        const nextScores = new Array(sentences.length).fill(0.15);
+
+        for (let i = 0; i < sentences.length; i++) {
+            for (let j = 0; j < sentences.length; j++) {
+                if (i === j) continue;
+
+                const setI = sentenceWords[i];
+                const setJ = sentenceWords[j];
+                let intersection = 0;
+                setI.forEach(w => { if (setJ.has(w)) intersection++; });
+
+                const union = setI.size + setJ.size - intersection;
+                const similarity = union > 0 ? intersection / union : 0;
+
+                if (similarity > 0) {
+                    nextScores[i] += similarity * scores[j];
+                }
+            }
+        }
+
+        const max = Math.max(...nextScores, 1e-6);
+        for (let i = 0; i < sentences.length; i++) scores[i] = nextScores[i] / max;
+    }
+
+    const finalRankings = sentences.map((s, idx) => {
+        let score = scores[idx];
+
+        let titleMatch = 0;
+        sentenceWords[idx].forEach(w => { if (titleWords.has(w)) titleMatch++; });
+        score += (titleMatch / Math.max(1, titleWords.size)) * 0.5;
+
+        if (idx < 3) score += (0.3 - (idx * 0.1));
+
+        const words = Array.from(sentenceWords[idx]);
+        const titleOverlapRatio = words.length > 0 ? titleMatch / words.length : 0;
+        if (titleOverlapRatio > 0.7) score -= 0.5;
+
+        return { text: s, score, index: idx };
+    });
+
+    const topCandidates = finalRankings.sort((a, b) => b.score - a.score);
+    const selected = [];
+    const seenWords = new Set();
+
+    for (const cand of topCandidates) {
+        if (selected.length >= 2) break;
+        if (cand.score < 0.1) continue;
+
+        let overlap = 0;
+        const words = Array.from(sentenceWords[cand.index]);
+        words.forEach(w => { if (seenWords.has(w)) overlap++; });
+
+        if (selected.length === 0 || (overlap / Math.max(1, words.length)) < 0.4) {
+            selected.push(cand);
+            words.forEach(w => seenWords.add(w));
+        }
+    }
+
+    if (selected.length === 0) {
+        return sentences[0] + '।';
+    }
+
+    return selected
+        .sort((a, b) => a.index - b.index)
+        .map(s => s.text)
+        .join('। ') + '।';
+}
+
+/**
+ * Generates an intelligent 1-2 sentence summary from content.
+ * Uses native browser AI (Gemini Nano) if available (releasing the summarizer in finally),
+ * otherwise falls back to the bounded deterministic extractive algorithm.
+ */
+export async function generateSummary(content, title = '') {
+    if (!content || typeof content !== 'string' || content.trim().length < 50) {
+        return String(content || '').trim();
+    }
+
+    const boundedInput = content.trim().slice(0, MAX_SUMMARY_INPUT_CHARS);
+
+    // 1. Try Native Browser AI (Gemini Nano) with cached capability check & guaranteed cleanup
+    if (typeof window !== 'undefined' && window.ai?.summarizer) {
+        let summarizer = null;
+        try {
+            if (cachedNativeCapability === null) {
+                const capabilities = await window.ai.summarizer.capabilities();
+                cachedNativeCapability = capabilities?.available !== 'no' ? 'available' : 'unavailable';
+            }
+
+            if (cachedNativeCapability === 'available') {
+                summarizer = await window.ai.summarizer.create({
+                    type: 'tl;dr',
+                    format: 'plain-text',
+                    length: 'short',
+                    sharedContext: title ? `The article title is: ${title}` : ''
+                });
+
+                const summary = await summarizer.summarize(boundedInput.substring(0, 4000));
+                if (summary && typeof summary === 'string' && summary.trim().length > 10) {
+                    return summary.trim();
+                }
+            }
+        } catch (e) {
+            console.warn('[Summarizer] Native AI failed, falling back to extractive:', e);
+        } finally {
+            try {
+                summarizer?.destroy?.();
+            } catch {
+                // ignore destroy errors
+            }
+        }
+    }
+
+    // 2. Deterministic bounded extractive fallback
+    return generateExtractiveSummary(boundedInput, title);
+}
+
+const drainSummaryQueue = (concurrencyLimit) => {
+    while (activeSummaryWorkers < concurrencyLimit && summaryTaskQueue.length > 0) {
+        const nextTask = summaryTaskQueue.shift();
+        activeSummaryWorkers++;
+        nextTask()
+            .catch(() => {})
+            .finally(() => {
+                activeSummaryWorkers--;
+                drainSummaryQueue(concurrencyLimit);
+            });
+    }
+};
+
+/**
+ * Lazily generates and caches a summary for an article using a bounded concurrency queue.
+ * Cache key includes stable article ID plus content/title version so refreshes reuse unchanged summaries.
+ */
+export function requestArticleSummary(article, options = {}) {
+    const {
+        concurrency = SUMMARY_CONCURRENCY_LIMIT,
+        summarizerFn = generateSummary
+    } = options;
+
+    if (!article) return Promise.resolve('');
+
+    const content = article.content || article.shortContent || '';
+    const title = article.title || '';
+    if (!content || content.trim().length < 50) {
+        return Promise.resolve('');
+    }
+
+    const articleId = article.id || article.link || 'anon';
+    const contentHash = getSummaryContentHash(content, title);
+    const cacheKey = getSummaryCacheKey(articleId, content, title);
+    if (summaryCache.has(cacheKey)) {
+        return Promise.resolve(summaryCache.get(cacheKey));
+    }
+
+    if (inFlightSummaries.has(cacheKey)) {
+        return inFlightSummaries.get(cacheKey);
+    }
+
+    const promise = (async () => {
+        try {
+            // Check persistent SQLite summary cache before queueing generation
+            try {
+                const persisted = await getSummaryFromDb(cacheKey);
+                if (persisted && persisted.length > 0) {
+                    setCachedSummary(cacheKey, persisted);
+                    return persisted;
+                }
+            } catch (dbErr) {
+                console.warn('Summary cache DB lookup failed:', dbErr);
+            }
+
+            return await new Promise((resolve) => {
+                summaryTaskQueue.push(async () => {
+                    try {
+                        const summary = await summarizerFn(content, title);
+                        const normalized = typeof summary === 'string' ? summary.trim() : '';
+                        if (normalized.length > 0) {
+                            setCachedSummary(cacheKey, normalized);
+                            try {
+                                await saveSummaryToDb({
+                                    cacheKey,
+                                    articleId,
+                                    contentHash,
+                                    summary: normalized,
+                                });
+                            } catch (saveErr) {
+                                console.warn('Failed to persist summary to SQLite:', saveErr);
+                            }
+                        }
+                        resolve(normalized);
+                    } catch {
+                        // Do not persist empty summaries for failed generation
+                        resolve('');
+                    }
+                });
+                drainSummaryQueue(Math.max(1, concurrency));
+            });
+        } finally {
+            inFlightSummaries.delete(cacheKey);
+        }
+    })();
+
+    inFlightSummaries.set(cacheKey, promise);
+    return promise;
 }

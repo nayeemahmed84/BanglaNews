@@ -1,0 +1,83 @@
+import { getDatabase } from '../index.js';
+
+export const SUMMARY_CACHE_MAX_ENTRIES = 300;
+
+export async function getSummaryFromDb(cacheKey, { now = Date.now() } = {}) {
+    if (!cacheKey) return null;
+    const db = await getDatabase();
+    const rows = await db.select(
+        'SELECT cache_key, summary FROM summary_cache WHERE cache_key = ?',
+        [cacheKey]
+    );
+    if (!rows.length) {
+        return null;
+    }
+
+    await db.execute(
+        'UPDATE summary_cache SET last_accessed = ? WHERE cache_key = ?',
+        [now, cacheKey]
+    );
+    return rows[0].summary;
+}
+
+export async function saveSummaryToDb({
+    cacheKey,
+    articleId = null,
+    contentHash,
+    summary,
+    now = Date.now(),
+    maxEntries = SUMMARY_CACHE_MAX_ENTRIES,
+}) {
+    if (!cacheKey || !summary || typeof summary !== 'string' || summary.trim().length === 0) {
+        return false;
+    }
+
+    const db = await getDatabase();
+    await db.transaction(async (tx) => {
+        await tx.execute(
+            `INSERT INTO summary_cache (cache_key, article_id, content_hash, summary, created_at, last_accessed)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(cache_key) DO UPDATE SET
+               article_id = excluded.article_id,
+               content_hash = excluded.content_hash,
+               summary = excluded.summary,
+               last_accessed = excluded.last_accessed`,
+            [
+                cacheKey,
+                articleId ? String(articleId) : null,
+                String(contentHash || ''),
+                summary.trim(),
+                now,
+                now,
+            ]
+        );
+
+        const countRows = await tx.select('SELECT COUNT(*) AS count FROM summary_cache');
+        const total = Number(countRows[0]?.count ?? 0);
+        if (total > maxEntries) {
+            const overflow = total - maxEntries;
+            await tx.execute(
+                `DELETE FROM summary_cache
+                 WHERE cache_key IN (
+                   SELECT cache_key FROM summary_cache
+                   ORDER BY last_accessed ASC, cache_key ASC
+                   LIMIT ?
+                 )`,
+                [overflow]
+            );
+        }
+    });
+
+    return true;
+}
+
+export async function clearSummaryCacheInDb() {
+    const db = await getDatabase();
+    await db.execute('DELETE FROM summary_cache');
+}
+
+export async function countSummaryCacheEntries() {
+    const db = await getDatabase();
+    const rows = await db.select('SELECT COUNT(*) AS count FROM summary_cache');
+    return Number(rows[0]?.count ?? 0);
+}

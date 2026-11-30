@@ -1,73 +1,52 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef } from 'react';
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
-import { Flame, Calendar, X, BookOpen, Award, Zap, PieChart as PieIcon } from 'lucide-react';
+import { X, BookOpen, Award, Zap, PieChart as PieIcon, AlertTriangle, RotateCcw } from 'lucide-react';
+import { computeReadingStats, createEmptyHistory } from '../services/readingHistory';
+import { useModalFocusTrap } from '../utils/useModalFocusTrap';
 import './StatsModal.css';
 
-const StatsModal = ({ isOpen, onClose, readIds, allNews }) => {
+const StatsModal = ({ isOpen, onClose, readingHistory, historyCorrupted = false, onRecoverHistory }) => {
+    const modalRef = useRef(null);
+    useModalFocusTrap(isOpen, modalRef, onClose);
+
+    const stats = useMemo(
+        () => computeReadingStats(readingHistory || createEmptyHistory()),
+        [readingHistory]
+    );
+
     if (!isOpen) return null;
-
-    // Calculate stats
-    const stats = useMemo(() => {
-        const totalRead = readIds.size;
-
-        // Find read articles details from allNews (if still available in feed)
-        // Note: readIds might include IDs not present in current allNews if feeds updated, 
-        // effectively we can only analyze what we have data for.
-        const readArticles = allNews.filter(item => readIds.has(item.id));
-
-        // Read activity log for heatmap
-        const savedLog = localStorage.getItem('read_activity_log');
-        const activityLog = savedLog ? JSON.parse(savedLog) : {};
-
-        // Category breakdown
-        const categoryCounts = {};
-        readArticles.forEach(item => {
-            const cat = item.category || 'Unknown';
-            categoryCounts[cat] = (categoryCounts[cat] || 0) + 1;
-        });
-
-        const categoryData = Object.entries(categoryCounts)
-            .map(([name, value]) => ({ name, value }))
-            .sort((a, b) => b.value - a.value)
-            .slice(0, 5); // Top 5 categories
-
-        // Source breakdown
-        const sourceCounts = {};
-        readArticles.forEach(item => {
-            const src = item.source || 'Unknown';
-            sourceCounts[src] = (sourceCounts[src] || 0) + 1;
-        });
-
-        // Favorite Source
-        let favoriteSource = { name: '-', count: 0 };
-        Object.entries(sourceCounts).forEach(([name, count]) => {
-            if (count > favoriteSource.count) favoriteSource = { name, count };
-        });
-
-        // Reading Level / Title (Fun element)
-        let level = 'Newcomer';
-        if (totalRead > 10) level = 'Regular Reader';
-        if (totalRead > 50) level = 'News Buff';
-        if (totalRead > 100) level = 'Knowledge Seeker';
-
-        return {
-            totalRead,
-            categoryData,
-            favoriteSource,
-            level,
-            activityLog
-        };
-    }, [readIds, allNews]);
 
     const COLORS = ['#0088FE', '#00C49F', '#FFBB28', '#FF8042', '#8884d8'];
 
     return (
         <div className="stats-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
-            <div className="stats-modal fade-in">
+            <div
+                ref={modalRef}
+                className="stats-modal fade-in"
+                role="dialog"
+                aria-modal="true"
+                aria-label="আপনার পড়ার পরিসংখ্যান"
+                tabIndex={-1}
+            >
                 <div className="stats-header">
                     <h2><PieIcon className="icon-gap" /> আপনার পড়ার পরিসংখ্যান</h2>
-                    <button className="close-btn" onClick={onClose}><X size={24} /></button>
+                    <button className="close-btn" onClick={onClose} aria-label="পরিসংখ্যান বন্ধ করুন"><X size={24} /></button>
                 </div>
+
+                {historyCorrupted && (
+                    <div className="history-recovery-banner" role="alert">
+                        <div className="history-recovery-text">
+                            <AlertTriangle size={18} />
+                            <span>সংরক্ষিত পড়ার ইতিহাসে ত্রুটি পাওয়া গেছে। পরিসংখ্যান ঠিক করতে ইতিহাস রিসেট করতে পারেন।</span>
+                        </div>
+                        {typeof onRecoverHistory === 'function' && (
+                            <button type="button" className="action-btn danger" onClick={onRecoverHistory}>
+                                <RotateCcw size={16} />
+                                ইতিহাস রিসেট করুন
+                            </button>
+                        )}
+                    </div>
+                )}
 
                 <div className="stats-grid">
                     {/* Key Metrics Cards */}
