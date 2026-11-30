@@ -5,26 +5,20 @@ import {
   compareByPubDateDesc,
   mergePublicationDate
 } from '../utils/dateUtils';
-
-// Multiple CORS proxies as fallback
-const CORS_PROXIES = [
-  'https://corsproxy.io/?',
-  'https://api.codetabs.com/v1/proxy?quest=',
-  'https://thingproxy.freeboard.io/fetch/'
-];
+import {
+  fetchResilientText,
+  isValidFeedPayload,
+  isValidHtmlPayload,
+  createAbortError,
+  isAbortError,
+  resolveUrl,
+  extractBestImgSrc,
+  isLikelyJunkImageUrl
+} from './scraperHttp';
 
 const RATE_LIMIT_DELAY = 800;
-const MAX_AGE_DAYS = 3;
 export const SOURCE_CONCURRENCY_LIMIT = 3;
 const REQUEST_TIMEOUT_MS = 8000;
-
-const createAbortError = () => {
-  const err = new Error('The operation was aborted.');
-  err.name = 'AbortError';
-  return err;
-};
-
-const isAbortError = (err) => Boolean(err && err.name === 'AbortError');
 
 export const DEFAULT_SOURCES = [
   {
@@ -92,58 +86,88 @@ export const DEFAULT_SOURCES = [
   }
 ];
 
+const fetchFeedText = (url, options = {}) =>
+  fetchResilientText(url, {
+    signal: options.signal,
+    timeoutMs: options.timeoutMs || REQUEST_TIMEOUT_MS,
+    accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
+    validate: isValidFeedPayload,
+    fetchImpl: options.fetchImpl,
+  });
+
+const fetchPageHtml = (url, options = {}) =>
+  fetchResilientText(url, {
+    signal: options.signal,
+    timeoutMs: options.timeoutMs || REQUEST_TIMEOUT_MS,
+    accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    validate: isValidHtmlPayload,
+    fetchImpl: options.fetchImpl,
+  });
+
 // Helper to discover RSS feed from a URL
-export const discoverSource = async (initialUrl) => {
-  let url = initialUrl;
-  if (!url.startsWith('http')) url = 'https://' + url;
+export const discoverSource = async (initialUrl, options = {}) => {
+  let url = String(initialUrl || '').trim();
+  if (!url.startsWith('http://') && !url.startsWith('https://')) {
+    url = 'https://' + url;
+  }
 
   try {
-    const html = await fetchWithProxy(url);
+    const html = await fetchPageHtml(url, options);
     if (!html) throw new Error('Could not access site');
 
-    // 1. Check for RSS link tags
+    // 1. Check for RSS / Atom link tags
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
-    const rssLink = doc.querySelector('link[type="application/rss+xml"], link[type="application/atom+xml"]');
+    const rssLink = doc.querySelector(
+      'link[type="application/rss+xml"], link[type="application/atom+xml"], link[rel="alternate"][href*="rss"], link[rel="alternate"][href*="feed"]'
+    );
 
     let rssUrl = null;
     if (rssLink) {
-      rssUrl = rssLink.getAttribute('href');
-      // Fix relative URL
-      if (rssUrl && !rssUrl.startsWith('http')) {
-        const origin = new URL(url).origin;
-        rssUrl = new URL(rssUrl, origin).href;
-      }
+      rssUrl = resolveUrl(rssLink.getAttribute('href'), url);
     }
 
-    // 2. If no tag, try common paths
+    // 2. If no link tag, probe common feed paths concurrently in small batches
     if (!rssUrl) {
-      const commonPaths = ['/rss', '/feed', '/rss.xml', '/feed.xml'];
       const origin = new URL(url).origin;
+      const commonPaths = [
+        '/rss/rss.xml',
+        '/feed/',
+        '/feed',
+        '/rss.xml',
+        '/rss',
+        '/feed.xml',
+        '/atom.xml',
+        '/feeds/posts/default'
+      ];
 
-      for (const path of commonPaths) {
-        try {
-          const testUrl = origin + path;
-          const testHtml = await fetchWithProxy(testUrl);
-          if (testHtml && (testHtml.includes('<rss') || testHtml.includes('<feed') || testHtml.includes('<channel'))) {
-            rssUrl = testUrl;
-            break;
-          }
-        } catch { continue; }
+      for (let i = 0; i < commonPaths.length && !rssUrl; i += 4) {
+        const batch = commonPaths.slice(i, i + 4);
+        const results = await Promise.allSettled(
+          batch.map(async (path) => {
+            const testUrl = origin + path;
+            const text = await fetchFeedText(testUrl, { ...options, timeoutMs: 4500 });
+            if (text && isValidFeedPayload(text)) return testUrl;
+            throw new Error('Not a feed');
+          })
+        );
+        const hit = results.find((r) => r.status === 'fulfilled');
+        if (hit) rssUrl = hit.value;
       }
     }
 
-    // Get site title
-    let name = doc.querySelector('title')?.textContent?.split(/[|-]/)[0]?.trim() || new URL(url).hostname;
+    const hostname = new URL(url).hostname;
+    const rawTitle = doc.querySelector('title')?.textContent?.split(/[|–—-]/)[0]?.trim();
+    const name = rawTitle && rawTitle.length >= 2 ? rawTitle : hostname;
+    const cleanId = hostname.replace(/^www\./, '').replace(/\.(com|org|net|tv|bd|info|co\.uk)$/i, '').replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').toLowerCase();
 
     return {
       name,
-      id: new URL(url).hostname.replace(/www\.|com|org|net/g, '').replace(/\./g, '-'),
-      url: rssUrl, // Might be null if no RSS found
+      id: cleanId || hostname,
+      url: rssUrl,
       homepage: url,
-      color: '#' + Math.floor(Math.random() * 16777215).toString(16) // Random color
+      color: '#' + Math.floor(Math.random() * 0xcccccc + 0x222222).toString(16).padStart(6, '0')
     };
-
   } catch (e) {
     throw new Error('Failed to analyze site: ' + e.message);
   }
@@ -151,194 +175,539 @@ export const discoverSource = async (initialUrl) => {
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-const fetchWithProxy = async (url, { signal, timeoutMs = REQUEST_TIMEOUT_MS } = {}) => {
-  if (signal?.aborted) {
-    throw createAbortError();
+// Sanitize common real-world XML issues before feeding to DOMParser
+export const sanitizeFeedXml = (rawText) => {
+  if (!rawText || typeof rawText !== 'string') return '';
+  let text = rawText.replace(/^\uFEFF/, '');
+
+  // Strip illegal XML 1.0 control characters
+  // eslint-disable-next-line no-control-regex
+  text = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+
+  // Trim any stray text/warnings before the XML root tag
+  const firstTagIdx = text.search(/<\?xml|<rss\b|<feed\b|<rdf:RDF\b/i);
+  if (firstTagIdx > 0) {
+    text = text.slice(firstTagIdx);
   }
 
-  // Try Tauri native fetch first if available
-  if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
-    const controller = new AbortController();
-    let timeoutId = null;
-    const onParentAbort = () => controller.abort();
-    if (signal) {
-      signal.addEventListener('abort', onParentAbort, { once: true });
-    }
-    try {
-      timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-      const { fetch } = await import('@tauri-apps/plugin-http');
-      const response = await fetch(url, {
-        method: 'GET',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          'Accept': 'application/rss+xml, application/xml, text/xml, */*'
-        }
-      });
+  // Escape bare unescaped ampersands outside CDATA sections
+  text = text.replace(/(<!\[CDATA\[[\s\S]*?\]\]>)|(&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);))/g, (match, cdata, amp) => {
+    if (cdata) return cdata;
+    return amp ? '&amp;' : match;
+  });
 
-      if (response.ok) {
-        return await response.text();
+  return text.trim();
+};
+
+const injectMissingXmlNamespaces = (xmlText) => {
+  const nsMap = {
+    media: 'http://search.yahoo.com/mrss/',
+    content: 'http://purl.org/rss/1.0/modules/content/',
+    dc: 'http://purl.org/dc/elements/1.1/',
+    atom: 'http://www.w3.org/2005/Atom',
+    slash: 'http://purl.org/rss/1.0/modules/slash/',
+  };
+
+  return xmlText.replace(/<(rss|feed|rdf:RDF)(\s[^>]*)?>/i, (full, tag, attrs = '') => {
+    let extra = '';
+    for (const [prefix, uri] of Object.entries(nsMap)) {
+      const hasPrefixUsage = new RegExp(`<${prefix}:`, 'i').test(xmlText);
+      const hasDeclaration = new RegExp(`xmlns:${prefix}\\s*=`, 'i').test(attrs);
+      if (hasPrefixUsage && !hasDeclaration) {
+        extra += ` xmlns:${prefix}="${uri}"`;
       }
-    } catch (e) {
-      if (signal?.aborted) throw createAbortError();
-      console.warn(`Tauri fetch failed for ${url}:`, e);
-    } finally {
-      if (timeoutId !== null) clearTimeout(timeoutId);
-      if (signal) signal.removeEventListener('abort', onParentAbort);
     }
-  }
+    return `<${tag}${attrs}${extra}>`;
+  });
+};
 
-  // Fallback: Cycle through proxies
-  const fetchFn = (typeof window !== 'undefined' && typeof window.fetch === 'function')
-    ? window.fetch.bind(window)
-    : globalThis.fetch;
-
-  for (const proxy of CORS_PROXIES) {
-    if (signal?.aborted) {
-      throw createAbortError();
-    }
-
-    const controller = new AbortController();
-    let timeoutId = null;
-    const onParentAbort = () => controller.abort();
-    if (signal) {
-      signal.addEventListener('abort', onParentAbort, { once: true });
-    }
-
-    try {
-      timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-      const fullUrl = proxy + encodeURIComponent(url);
-      const response = await fetchFn(fullUrl, {
-        signal: controller.signal,
-        headers: { 'Accept': 'application/rss+xml, application/xml, text/xml, */*' }
-      });
-
-      if (response.ok) {
-        const text = await response.text();
-        if (text && text.length > 50) return text;
-      }
-    } catch (e) {
-      if (signal?.aborted) {
-        throw createAbortError();
-      }
-      if (!isAbortError(e)) {
-        // continue to next proxy
-      }
-    } finally {
-      if (timeoutId !== null) clearTimeout(timeoutId);
-      if (signal) signal.removeEventListener('abort', onParentAbort);
+// Find child elements by local tag name (works reliably across XML namespaces and HTML fallback)
+const findChildByLocalNames = (parent, names) => {
+  const lowered = names.map((n) => n.toLowerCase());
+  const children = parent.children || [];
+  for (const child of children) {
+    const local = (child.localName || child.tagName || '').toLowerCase();
+    const tag = (child.tagName || '').toLowerCase();
+    if (lowered.includes(local) || lowered.includes(tag)) {
+      return child;
     }
   }
   return null;
 };
 
-// Enhanced image extraction
-const extractImage = (item, rawXml) => {
-  // Try enclosure first
-  const enclosure = item.querySelector('enclosure[url]');
-  if (enclosure) {
-    const url = enclosure.getAttribute('url');
-    if (url && url.match(/\.(jpg|jpeg|png|gif|webp)/i)) return url;
+const findAllByLocalNames = (parent, names) => {
+  const lowered = names.map((n) => n.toLowerCase());
+  const matches = [];
+  const all = parent.getElementsByTagName('*');
+  for (const el of all) {
+    const local = (el.localName || el.tagName || '').toLowerCase();
+    const tag = (el.tagName || '').toLowerCase();
+    if (lowered.includes(local) || lowered.includes(tag)) {
+      matches.push(el);
+    }
+  }
+  return matches;
+};
+
+const decodeBasicEntities = (str) =>
+  String(str || '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+
+// Enhanced image extraction scoped strictly to the individual feed item
+const extractImageFromFeedItem = (item, baseUrl) => {
+  // 1. Enclosure (prefer explicit image MIME type, then image file extension, then any non-audio/video enclosure)
+  const enclosures = findAllByLocalNames(item, ['enclosure']);
+  for (const enc of enclosures) {
+    const rawUrl = enc.getAttribute('url');
+    const type = (enc.getAttribute('type') || '').toLowerCase();
+    const resolved = resolveUrl(rawUrl, baseUrl);
+    if (!resolved || isLikelyJunkImageUrl(resolved)) continue;
+    if (type.startsWith('image/') || /\.(jpg|jpeg|png|gif|webp|avif)(\?|$)/i.test(resolved)) {
+      return resolved;
+    }
   }
 
-  // Try media:content
-  const mediaContent = item.querySelector('media\\:content[url]');
-  if (mediaContent) {
-    return mediaContent.getAttribute('url');
+  // 2. media:content / media:thumbnail (supports nested media:group too)
+  const mediaNodes = findAllByLocalNames(item, ['media:content', 'media:thumbnail', 'thumbnail', 'content']);
+  for (const node of mediaNodes) {
+    const medium = (node.getAttribute('medium') || '').toLowerCase();
+    const type = (node.getAttribute('type') || '').toLowerCase();
+    const rawUrl = node.getAttribute('url');
+    if (!rawUrl) continue;
+    if (medium && medium !== 'image') continue;
+    if (type && !type.startsWith('image/')) continue;
+    const resolved = resolveUrl(rawUrl, baseUrl);
+    if (resolved && !isLikelyJunkImageUrl(resolved)) {
+      return resolved;
+    }
   }
 
-  // Try media:thumbnail
-  const mediaThumbnail = item.querySelector('media\\:thumbnail[url]');
-  if (mediaThumbnail) {
-    return mediaThumbnail.getAttribute('url');
+  // 3. WordPress / custom RSS image tags (<image><url>, <featured-image>, <post-thumbnail>)
+  const customImageEl = findChildByLocalNames(item, ['image', 'featured-image', 'post-thumbnail', 'thumb']);
+  if (customImageEl) {
+    const urlChild = findChildByLocalNames(customImageEl, ['url']);
+    const candidate = urlChild?.textContent || customImageEl.getAttribute('url') || customImageEl.textContent;
+    const resolved = resolveUrl(candidate, baseUrl);
+    if (resolved && !isLikelyJunkImageUrl(resolved)) {
+      return resolved;
+    }
   }
 
-  // Try featured image (WordPress)
-  const featuredImage = item.querySelector('post-thumbnail url, featured-image url');
-  if (featuredImage) {
-    return featuredImage.textContent;
-  }
+  // 4. Search inside this item's description / content:encoded HTML for <img>
+  const description = findChildByLocalNames(item, ['description', 'summary'])?.textContent || '';
+  const encoded = findChildByLocalNames(item, ['content:encoded', 'encoded', 'content'])?.textContent || '';
+  const itemHtml = `${encoded}\n${description}`;
 
-  // Search in description and content for img tags
-  const description = item.querySelector('description')?.textContent || '';
-  const content = item.querySelector('content\\:encoded, encoded')?.textContent || '';
-  const allContent = description + content;
-
-  // Try to find img in content
   const imgPatterns = [
-    /<img[^>]+src=["']([^"']+)["']/i,
+    /<img[^>]+(?:data-src|data-lazy-src|data-original|src)=["']([^"']+)["']/i,
     /<img[^>]+src=([^\s>]+)/i,
-    /src=["'](https?:\/\/[^"']+\.(jpg|jpeg|png|gif|webp)[^"']*)["']/i,
-    /(https?:\/\/[^\s<>"]+\.(jpg|jpeg|png|gif|webp))/i
+    /["'](https?:\/\/[^"'\s]+\.(?:jpg|jpeg|png|gif|webp|avif)(?:\?[^"'\s]*)?)["']/i,
   ];
 
   for (const pattern of imgPatterns) {
-    const match = allContent.match(pattern);
+    const match = itemHtml.match(pattern);
     if (match && match[1]) {
-      return match[1].replace(/&amp;/g, '&');
+      const resolved = resolveUrl(match[1].replace(/&amp;/g, '&'), baseUrl);
+      if (resolved && !isLikelyJunkImageUrl(resolved)) {
+        return resolved;
+      }
     }
   }
-
-  // Try og:image pattern in raw XML
-  const ogMatch = rawXml.match(/og:image[^>]+content=["']([^"']+)["']/i);
-  if (ogMatch) return ogMatch[1];
 
   return null;
 };
 
-// Enhanced content extraction
-const extractContent = (item) => {
-  // Try content:encoded first (usually has full content)
+// Enhanced content extraction from an RSS/Atom item
+const extractContentFromFeedItem = (item) => {
+  const candidates = [
+    findChildByLocalNames(item, ['content:encoded', 'encoded']),
+    findChildByLocalNames(item, ['content']),
+    findChildByLocalNames(item, ['description']),
+    findChildByLocalNames(item, ['summary']),
+  ];
+
   let content = '';
-
-  const contentEncoded = item.querySelector('content\\:encoded, encoded');
-  if (contentEncoded?.textContent) {
-    content = contentEncoded.textContent;
-  }
-
-  // Fallback to content
-  if (!content) {
-    const contentEl = item.querySelector('content');
-    if (contentEl?.textContent) {
-      content = contentEl.textContent;
+  for (const node of candidates) {
+    const txt = node?.textContent?.trim();
+    if (txt && txt.length > content.length) {
+      content = txt;
     }
   }
 
-  // Fallback to description
-  if (!content) {
-    const description = item.querySelector('description');
-    if (description?.textContent) {
-      content = description.textContent;
-    }
-  }
-
-  // Fallback to summary
-  if (!content) {
-    const summary = item.querySelector('summary');
-    if (summary?.textContent) {
-      content = summary.textContent;
-    }
-  }
-
-  // Clean HTML tags but preserve paragraph breaks
-  content = content
-    .replace(/<\/p>/gi, '\n\n')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<[^>]*>/g, '')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
+  content = decodeBasicEntities(
+    content
+      .replace(/<\/p>/gi, '\n\n')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<[^>]*>/g, '')
+  )
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
   return content || 'বিস্তারিত পড়তে মূল সাইটে যান।';
 };
 
-// Categorization moved to textAnalysis.js
+// Extract link cleanly from RSS 2.0, Atom, or HTML-fallback item
+const extractLinkFromFeedItem = (item, baseUrl) => {
+  const links = findAllByLocalNames(item, ['link']);
+  // Prefer Atom rel="alternate"
+  for (const linkEl of links) {
+    const rel = (linkEl.getAttribute('rel') || '').toLowerCase();
+    const href = linkEl.getAttribute('href');
+    if (href && (!rel || rel === 'alternate')) {
+      const resolved = resolveUrl(href, baseUrl);
+      if (resolved) return resolved;
+    }
+  }
+
+  for (const linkEl of links) {
+    const textLink = (linkEl.textContent || '').trim();
+    const resolved = resolveUrl(textLink, baseUrl);
+    if (resolved) return resolved;
+
+    // In HTML-mode fallback, <link> is a void element so the URL sits in the next text node!
+    const nextSiblingText = linkEl.nextSibling?.nodeType === 3 ? linkEl.nextSibling.textContent.trim() : '';
+    const resolvedSibling = resolveUrl(nextSiblingText, baseUrl);
+    if (resolvedSibling) return resolvedSibling;
+  }
+
+  // Fallback to <guid> when it is a URL
+  const guidEl = findChildByLocalNames(item, ['guid', 'id']);
+  const guidText = (guidEl?.textContent || '').trim();
+  if (/^https?:\/\//i.test(guidText)) {
+    return guidText;
+  }
+
+  return '';
+};
+
+// Parse RSS/Atom XML with sanitization + namespace repair + HTML fallback
+export const parseFeedXml = (rawText, source, options = {}) => {
+  if (!rawText || (!rawText.includes('<item') && !rawText.includes('<entry'))) {
+    return [];
+  }
+
+  const sanitized = sanitizeFeedXml(rawText);
+  const parser = new DOMParser();
+
+  let doc = parser.parseFromString(sanitized, 'application/xml');
+  if (doc.querySelector('parsererror')) {
+    const repaired = injectMissingXmlNamespaces(sanitized);
+    doc = parser.parseFromString(repaired, 'application/xml');
+  }
+
+  // Final lenient fallback: HTML parser tolerates broken tags / unescaped entities
+  if (doc.querySelector('parsererror')) {
+    doc = parser.parseFromString(sanitized, 'text/html');
+  }
+
+  let items = Array.from(doc.querySelectorAll('item'));
+  if (items.length === 0) {
+    items = Array.from(doc.querySelectorAll('entry'));
+  }
+  if (items.length === 0) return [];
+
+  const baseUrl = source.homepage || source.url;
+  const newsItems = [];
+
+  for (const item of items) {
+    const rawTitle = findChildByLocalNames(item, ['title'])?.textContent || '';
+    const title = decodeBasicEntities(rawTitle.replace(/<[^>]*>/g, '')).replace(/\s+/g, ' ').trim();
+    if (!title) continue;
+
+    const link = extractLinkFromFeedItem(item, baseUrl);
+
+    const dateEl = findChildByLocalNames(item, ['pubDate', 'published', 'updated', 'dc:date', 'date']);
+    const pubDateStr = dateEl?.textContent?.trim() || '';
+    const pubDate = parsePublicationDate(pubDateStr);
+    const isDateUnknown = !pubDate;
+
+    // Skip dated items older than MAX_AGE_DAYS unless allowOld is set (used for search).
+    if (!options.allowOld && pubDate && !isWithinDateRange(pubDate)) continue;
+
+    const image = extractImageFromFeedItem(item, baseUrl);
+    const content = extractContentFromFeedItem(item);
+
+    newsItems.push({
+      id: link || `${source.id}-${title.slice(0, 32)}-${newsItems.length}`,
+      title,
+      link,
+      pubDate,
+      isDateUnknown,
+      content,
+      shortContent: content.substring(0, 150) + '...',
+      image,
+      source: source.name,
+      sourceId: source.id,
+      sourceColor: source.color,
+      category: getSmartCategory(title + ' ' + content),
+      sentiment: analyzeSentiment(title + ' ' + content),
+      summary: null
+    });
+  }
+
+  return newsItems;
+};
+
+// Extract headlines from JSON-LD (ItemList / NewsArticle) and Next.js __NEXT_DATA__
+const extractStructuredHomepageItems = (doc, source) => {
+  const items = [];
+  const baseUrl = source.homepage;
+
+  const pushCandidate = (rawTitle, rawLink, rawImage, rawDate, rawDesc) => {
+    const title = decodeBasicEntities(String(rawTitle || '').replace(/<[^>]*>/g, '')).replace(/\s+/g, ' ').trim();
+    const link = resolveUrl(rawLink, baseUrl);
+    if (!title || title.length < 15 || !link) return;
+
+    const image = resolveUrl(rawImage, baseUrl);
+    const cleanImage = image && !isLikelyJunkImageUrl(image) ? image : null;
+    const pubDate = rawDate ? parsePublicationDate(rawDate) : null;
+    const snippet = rawDesc ? String(rawDesc).trim().slice(0, 250) : title;
+
+    items.push({
+      id: link,
+      title,
+      link,
+      pubDate: pubDate || null,
+      isDateUnknown: !pubDate,
+      content: 'বিস্তারিত দেখতে ক্লিক করুন...',
+      shortContent: 'বিস্তারিত দেখতে ক্লিক করুন...',
+      image: cleanImage,
+      source: source.name,
+      sourceId: source.id,
+      sourceColor: source.color,
+      category: getSmartCategory(title + ' ' + snippet),
+      sentiment: analyzeSentiment(title + ' ' + snippet),
+      summary: null
+    });
+  };
+
+  // 1. JSON-LD ItemList / NewsArticle
+  doc.querySelectorAll('script[type="application/ld+json"]').forEach((script) => {
+    try {
+      const parsed = JSON.parse(script.textContent || '');
+      const stack = [parsed];
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (!node || typeof node !== 'object') continue;
+        if (Array.isArray(node)) {
+          node.forEach((child) => stack.push(child));
+          continue;
+        }
+        if (Array.isArray(node['@graph'])) {
+          stack.push(node['@graph']);
+        }
+        if (Array.isArray(node.itemListElement)) {
+          node.itemListElement.forEach((entry) => {
+            const target = entry?.item || entry;
+            if (target && typeof target === 'object') {
+              const img = typeof target.image === 'string'
+                ? target.image
+                : Array.isArray(target.image)
+                  ? (typeof target.image[0] === 'string' ? target.image[0] : target.image[0]?.url)
+                  : target.image?.url;
+              pushCandidate(
+                target.headline || target.name,
+                target.url || target['@id'],
+                img,
+                target.datePublished,
+                target.description
+              );
+            }
+          });
+        }
+        const type = String(node['@type'] || '');
+        if (/Article|NewsArticle|ReportageNewsArticle/i.test(type) && (node.headline || node.name) && node.url) {
+          const img = typeof node.image === 'string'
+            ? node.image
+            : Array.isArray(node.image)
+              ? (typeof node.image[0] === 'string' ? node.image[0] : node.image[0]?.url)
+              : node.image?.url;
+          pushCandidate(node.headline || node.name, node.url, img, node.datePublished, node.description);
+        }
+      }
+    } catch {
+      // ignore malformed JSON-LD
+    }
+  });
+
+  // 2. Next.js __NEXT_DATA__ story collections (common on modern Bangla portals)
+  const nextDataScript = doc.querySelector('script#__NEXT_DATA__');
+  if (nextDataScript?.textContent) {
+    try {
+      const nextData = JSON.parse(nextDataScript.textContent);
+      const visited = new Set();
+      const walk = (obj, depth = 0) => {
+        if (!obj || typeof obj !== 'object' || depth > 8 || items.length >= 30) return;
+        if (visited.has(obj)) return;
+        visited.add(obj);
+
+        if (Array.isArray(obj)) {
+          for (const entry of obj) walk(entry, depth + 1);
+          return;
+        }
+
+        const headline = obj.headline || obj.title || obj.news_title;
+        const rawUrl = obj.url || obj.canonical_url || obj.slug || obj.permalink;
+        if (typeof headline === 'string' && headline.length >= 15 && typeof rawUrl === 'string' && rawUrl.length > 3) {
+          const img = obj['hero-image-s3-key']
+            ? null
+            : (typeof obj.image === 'string' ? obj.image : obj.image?.url || obj.thumbnail || obj.cover_image || obj.featured_image);
+          const dt = obj.published_at || obj.datePublished || obj['published-at'] || obj.created_at;
+          pushCandidate(headline, rawUrl, img, dt, obj.summary || obj.subheadline || obj.excerpt);
+        }
+
+        for (const val of Object.values(obj)) {
+          if (val && typeof val === 'object') walk(val, depth + 1);
+        }
+      };
+      walk(nextData.props || nextData);
+    } catch {
+      // ignore malformed __NEXT_DATA__
+    }
+  }
+
+  return items;
+};
+
+const NON_ARTICLE_PATH_REGEX = /^\/(tag|tags|category|categories|author|authors|about|contact|privacy|terms|login|register|search|video|videos|epaper|archive|rss|feed|wp-admin|wp-content)\/?$/i;
+
+// Parse homepage HTML into normalized news items (exported for unit testing)
+export const parseHomepageHtml = (html, source) => {
+  if (!html || !source?.homepage) return [];
+
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(html, 'text/html');
+  const baseUrl = source.homepage;
+  const newsItems = [];
+  const seenLinks = new Set();
+
+  const addItem = (item) => {
+    if (!item || !item.link) return;
+    let normKey = item.link;
+    try {
+      const parsedUrl = new URL(item.link);
+      normKey = parsedUrl.origin + parsedUrl.pathname.replace(/\/$/, '');
+    } catch {
+      // keep raw link
+    }
+    if (seenLinks.has(normKey)) return;
+    seenLinks.add(normKey);
+    newsItems.push(item);
+  };
+
+  // 1. Structured homepage data (JSON-LD & __NEXT_DATA__)
+  for (const item of extractStructuredHomepageItems(doc, source)) {
+    addItem(item);
+  }
+
+  // 2. Strip navigation/footer/chrome before scanning DOM headlines
+  doc.querySelectorAll('nav, footer, aside, .navbar, .menu, .main-menu, .footer, .breadcrumb, .social-links, script, style, noscript').forEach((el) => el.remove());
+
+  // Support both "heading > a" and "a > heading" patterns
+  const selectors = [
+    'h1 a', 'h2 a', 'h3 a', 'h4 a', 'h5 a', 'h6 a',
+    'a h1', 'a h2', 'a h3', 'a h4',
+    '.news-title a', 'a .news-title',
+    '.card-title a', 'a .card-title',
+    '.title a', 'a .title',
+    '.lead-news a', '.top-news a', '.post-title a',
+    '.article-title a', '.entry-title a', '.headline a', 'a .headline',
+    '.news-item a', '.story-title a', 'a .story-title', '.heading a',
+    'article a'
+  ];
+
+  let candidates = Array.from(doc.querySelectorAll(selectors.join(',')))
+    .map((el) => (el.tagName === 'A' ? el : el.closest('a')))
+    .filter(Boolean);
+
+  if (candidates.length === 0) {
+    candidates = Array.from(doc.querySelectorAll('body a')).filter((el) => {
+      const text = (el.textContent || '').trim();
+      const href = el.getAttribute('href');
+      return text.length > 20 && href && !href.startsWith('javascript:') && !href.startsWith('#');
+    });
+  }
+
+  for (const anchor of candidates) {
+    const title = (anchor.textContent || '').replace(/\s+/g, ' ').trim();
+    const rawHref = anchor.getAttribute('href');
+    if (!title || title.length < 15 || title.length > 260 || !rawHref) continue;
+
+    const link = resolveUrl(rawHref, baseUrl);
+    if (!link) continue;
+
+    try {
+      const linkUrl = new URL(link);
+      if (linkUrl.pathname === '/' || linkUrl.pathname.length < 3) continue;
+      if (NON_ARTICLE_PATH_REGEX.test(linkUrl.pathname)) continue;
+    } catch {
+      continue;
+    }
+
+    // Find nearby image (inside anchor, card container, or previous sibling)
+    let image = null;
+    const anchorImg = anchor.querySelector('img');
+    if (anchorImg) {
+      image = extractBestImgSrc(anchorImg, baseUrl);
+    }
+
+    const parent = anchor.closest('article, li, .card, .news-item, .story-card, div') || anchor.parentElement;
+    if (!image && parent) {
+      const cardImg = parent.querySelector('img');
+      if (cardImg) {
+        image = extractBestImgSrc(cardImg, baseUrl);
+      } else {
+        const prev = parent.previousElementSibling;
+        const prevImg = prev?.querySelector?.('img');
+        if (prevImg) image = extractBestImgSrc(prevImg, baseUrl);
+      }
+    }
+
+    const snippet = parent ? (parent.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 250) : title;
+
+    let extractedDate = null;
+    if (parent) {
+      const timeEl = parent.querySelector('time');
+      if (timeEl) {
+        extractedDate = parsePublicationDate(timeEl.getAttribute('datetime') || timeEl.textContent);
+      }
+      if (!extractedDate) {
+        const dateEl = parent.querySelector('.time, .date, .meta-time, .post-date, .published, .publish-time');
+        if (dateEl) extractedDate = parsePublicationDate(dateEl.textContent);
+      }
+    }
+
+    const pubDate = extractedDate || null;
+
+    addItem({
+      id: link,
+      title,
+      link,
+      pubDate,
+      isDateUnknown: !pubDate,
+      content: 'বিস্তারিত দেখতে ক্লিক করুন...',
+      shortContent: 'বিস্তারিত দেখতে ক্লিক করুন...',
+      image,
+      source: source.name,
+      sourceId: source.id,
+      sourceColor: source.color,
+      category: getSmartCategory(title + ' ' + snippet),
+      sentiment: analyzeSentiment(title + ' ' + snippet),
+      summary: null
+    });
+
+    if (newsItems.length >= 25) break;
+  }
+
+  return newsItems.slice(0, 25);
+};
 
 // Scrape homepage for headlines
 const scrapeHomepage = async (source, options = {}) => {
@@ -348,142 +717,12 @@ const scrapeHomepage = async (source, options = {}) => {
   console.log(`Trying homepage scraping for ${source.name}: ${source.homepage}`);
 
   try {
-    const html = await fetchWithProxy(source.homepage, options);
+    const html = await fetchPageHtml(source.homepage, options);
     if (!html) return [];
 
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(html, 'text/html');
-    const newsItems = [];
-    const seenLinks = new Set();
-
-    // Selectors for headlines (using descendant selector instead of direct child for flexibility)
-    const selectors = [
-      'h1 a', 'h2 a', 'h3 a', 'h4 a', 'h5 a', 'h6 a',
-      '.news-title a', '.card-title a', '.title a',
-      '.lead-news a', '.top-news a', '.post-title a',
-      '.article-title a', '.entry-title a', '.headline a',
-      '.news-item a', '.story-title a', '.heading a'
-    ];
-
-    // Collect all potential links
-    let elements = Array.from(doc.querySelectorAll(selectors.join(',')));
-
-    // Fallback: If no items found with selectors, try finding ANY link with substantial text
-    if (elements.length === 0) {
-      console.log('Using fallback scraper strategy for', source.name);
-      const allLinks = Array.from(doc.querySelectorAll('body a'));
-      elements = allLinks.filter(el => {
-        const text = el.textContent.trim();
-        const href = el.getAttribute('href');
-        // Filter out short text, nav links, etc.
-        return text.length > 20 && href && !href.includes('javascript:') && !href.includes('#');
-      });
-    }
-
-    for (const el of elements) {
-      // Basic validation
-      const title = el.textContent.trim();
-      let link = el.getAttribute('href');
-
-      // Stricter title length check for fallback
-      if (!title || title.length < 15 || !link) continue;
-
-      // Fix relative links
-      if (link.startsWith('/')) {
-        const origin = new URL(source.homepage).origin;
-        link = origin + link;
-      } else if (!link.startsWith('http')) {
-        continue; // Ignore weird links
-      }
-
-      if (seenLinks.has(link)) continue;
-
-      // Heuristic: URL should usually contain more than just domain (e.g. /article/...)
-      // But some sites have query params. Just skip root paths.
-      try {
-        const linkUrl = new URL(link);
-        if (linkUrl.pathname === '/' || linkUrl.pathname.length < 2) continue;
-      } catch {
-        // Ignore malformed URLs during homepage heuristic filtering
-      }
-
-      seenLinks.add(link);
-
-      // Find image nearby (check parent/grandparent/siblings)
-      let image = null;
-      // Look up to 3 parents
-      let parent = el.closest('div, article, li, p');
-      if (!parent) parent = el.parentElement;
-
-      if (parent) {
-        // Try to find an image in the same card
-        const img = parent.querySelector('img');
-        if (img) {
-          image = img.getAttribute('src') || img.getAttribute('data-src') || img.getAttribute('data-original');
-        } else {
-          // Try previous sibling (common in lists: img then text)
-          const prev = parent.previousElementSibling;
-          if (prev && prev.querySelector('img')) {
-            const prevImg = prev.querySelector('img');
-            image = prevImg.getAttribute('src') || prevImg.getAttribute('data-src');
-          }
-        }
-      }
-
-      // Fix relative image URLs
-      if (image && image.startsWith('/')) {
-        if (image.startsWith('//')) {
-          image = 'https:' + image;
-        } else {
-          image = new URL(source.homepage).origin + image;
-        }
-      }
-
-      const snippet = parent ? (parent.textContent || '').trim().slice(0, 250) : title;
-
-      // Try to find a publication date (never invent fetch time if unavailable)
-      let extractedDate = null;
-
-      if (parent) {
-        // Look for time element
-        const timeEl = parent.querySelector('time');
-        if (timeEl) {
-          const dtResult = timeEl.getAttribute('datetime') || timeEl.textContent;
-          extractedDate = parsePublicationDate(dtResult);
-        }
-
-        // Fallback: look for common date classes
-        if (!extractedDate) {
-          const dateEl = parent.querySelector('.time, .date, .meta-time, .post-date, .published');
-          if (dateEl) extractedDate = parsePublicationDate(dateEl.textContent);
-        }
-      }
-
-      const pubDate = extractedDate || null;
-      const isDateUnknown = !pubDate;
-
-      newsItems.push({
-        id: link,
-        title: title,
-        link: link,
-        pubDate: pubDate,
-        isDateUnknown,
-        content: 'বিস্তারিত দেখতে ক্লিক করুন...',
-        shortContent: 'বিস্তারিত দেখতে ক্লিক করুন...',
-        image: image,
-        source: source.name,
-        sourceId: source.id,
-        sourceColor: source.color,
-        category: getSmartCategory(title + ' ' + snippet),
-        sentiment: analyzeSentiment(title + ' ' + snippet),
-        summary: null
-      });
-    }
-
-    // Limit to top 15 items
-    console.log(`✓ Scraped homepage for ${source.name}: ${Math.min(newsItems.length, 15)} items`);
-    return newsItems.slice(0, 15);
-
+    const newsItems = parseHomepageHtml(html, source);
+    console.log(`✓ Scraped homepage for ${source.name}: ${newsItems.length} items`);
+    return newsItems;
   } catch (err) {
     if (isAbortError(err) || options.signal?.aborted) throw createAbortError();
     console.warn(`Homepage scrape failed for ${source.name}:`, err);
@@ -496,71 +735,17 @@ const fetchFromRSS = async (source, options = {}) => {
   if (options.signal?.aborted) throw createAbortError();
 
   try {
-    const text = await fetchWithProxy(source.url, options);
+    const text = await fetchFeedText(source.url, options);
 
     if (!text || (!text.includes('<item') && !text.includes('<entry'))) {
       console.warn(`✗ ${source.name}: RSS invalid/empty`);
       return [];
     }
 
-    const parser = new DOMParser();
-    const xml = parser.parseFromString(text, 'application/xml');
-
-    const parseError = xml.querySelector('parsererror');
-    if (parseError) {
-      console.warn(`✗ ${source.name}: XML parse error`);
-      return [];
-    }
-
-    let items = xml.querySelectorAll('item');
-    if (items.length === 0) items = xml.querySelectorAll('entry');
-
-    if (items.length === 0) {
+    const newsItems = parseFeedXml(text, source, options);
+    if (newsItems.length === 0) {
       console.warn(`✗ ${source.name}: No RSS items`);
       return [];
-    }
-
-    const newsItems = [];
-
-    for (const item of items) {
-      const title = (item.querySelector('title')?.textContent || '').trim();
-      if (!title) continue;
-
-      let link = item.querySelector('link')?.textContent?.trim() || '';
-      if (!link) {
-        const linkEl = item.querySelector('link[href]');
-        if (linkEl) link = linkEl.getAttribute('href');
-      }
-
-      const pubDateStr = item.querySelector('pubDate, published, updated')?.textContent || '';
-
-      const pubDate = parsePublicationDate(pubDateStr);
-      const isDateUnknown = !pubDate;
-
-      // Skip dated items older than MAX_AGE_DAYS unless allowOld is set (used for search).
-      // Undated items are kept explicitly with isDateUnknown=true and sorted after all dated items.
-      if (!options.allowOld && pubDate && !isWithinDateRange(pubDate)) continue;
-
-      // Use enhanced extraction
-      const image = extractImage(item, text);
-      const content = extractContent(item);
-
-      newsItems.push({
-        id: link || Math.random().toString(36),
-        title,
-        link,
-        pubDate,
-        isDateUnknown,
-        content,
-        shortContent: content.substring(0, 150) + '...',
-        image,
-        source: source.name,
-        sourceId: source.id,
-        sourceColor: source.color,
-        category: getSmartCategory(title + " " + content),
-        sentiment: analyzeSentiment(title + " " + content),
-        summary: null
-      });
     }
 
     console.log(`✓ ${source.name}: ${newsItems.length} news (RSS)`);
@@ -576,7 +761,7 @@ const fetchSource = async (source, options = {}) => {
   if (options.signal?.aborted) throw createAbortError();
   console.log(`Fetching ${source.name} from RSS and Homepage...`);
 
-  // Parallel fetch
+  // Parallel fetch RSS + Homepage
   const results = await Promise.allSettled([
     fetchFromRSS(source, options),
     scrapeHomepage(source, options)
@@ -587,8 +772,8 @@ const fetchSource = async (source, options = {}) => {
   const rssItems = results[0].status === 'fulfilled' ? results[0].value : [];
   const homeItems = results[1].status === 'fulfilled' ? results[1].value : [];
 
-  // Merge and deduplicate (preferring known publication dates when duplicates collide)
-  const allItems = [...homeItems, ...rssItems];
+  // Prefer RSS items first when merging so richer RSS summaries/dates win cleanly
+  const allItems = [...rssItems, ...homeItems];
   const uniqueItems = [];
   const seenLinks = new Map();
 
@@ -596,7 +781,7 @@ const fetchSource = async (source, options = {}) => {
     let key = item.link;
     try {
       const url = new URL(item.link);
-      key = url.origin + url.pathname;
+      key = url.origin + url.pathname.replace(/\/$/, '');
     } catch {
       // fallback to strict link check
     }
@@ -608,9 +793,14 @@ const fetchSource = async (source, options = {}) => {
       const existingIdx = seenLinks.get(key);
       const existing = uniqueItems[existingIdx];
       const mergedDate = mergePublicationDate(existing, item);
+      const betterContent =
+        (item.content && item.content.length > (existing.content?.length || 0) && !item.content.includes('বিস্তারিত দেখতে ক্লিক করুন'))
+          ? item.content
+          : existing.content;
       uniqueItems[existingIdx] = {
         ...existing,
         ...mergedDate,
+        content: betterContent,
         image: existing.image || item.image
       };
     }
@@ -732,27 +922,20 @@ export const searchAllSources = async (query, customSources = null) => {
 
   for (const source of sourcesToFetch) {
     try {
-      // Fetch RSS with allowOld=true so older items are included
       const rssItems = await fetchFromRSS(source, { allowOld: true });
-      const rssCount = Array.isArray(rssItems) ? rssItems.length : 0;
       allNews.push(...(rssItems || []));
-      // Also include homepage-scraped items (they may contain headlines not in RSS)
-      let homeCount = 0;
       try {
         const homeItems = await scrapeHomepage(source);
-        homeCount = Array.isArray(homeItems) ? homeItems.length : 0;
         allNews.push(...(homeItems || []));
       } catch (e) {
         console.debug('[searchAllSources] homepage scrape failed for', source.id, e?.message || e);
       }
-      console.debug(`[searchAllSources] fetched ${rssCount} rss + ${homeCount} home items for`, source.id);
     } catch (e) {
       console.warn('Search fetch failed for', source.name, e);
     }
     await delay(RATE_LIMIT_DELAY);
   }
 
-  // Filter by query in title or content
   const filtered = allNews.filter(item => {
     try {
       const text = ((item.title || '') + ' ' + (item.content || '') + ' ' + (item.shortContent || '')).toLowerCase();
@@ -762,7 +945,6 @@ export const searchAllSources = async (query, customSources = null) => {
     }
   });
 
-  // Deduplicate by link
   const seen = new Set();
   const unique = [];
   for (const it of filtered) {
@@ -770,22 +952,6 @@ export const searchAllSources = async (query, customSources = null) => {
     if (!seen.has(key)) {
       seen.add(key);
       unique.push(it);
-    }
-  }
-
-  console.debug('[searchAllSources] total fetched', allNews.length, 'matched', unique.length, 'for query', q);
-  if (unique.length > 0) {
-    console.debug('[searchAllSources] sample matches', unique.slice(0, 5).map(it => ({ title: it.title, link: it.link, source: it.source })));
-  } else {
-    try {
-      const sample = allNews.slice(0, 10).map(it => ({ title: it.title, link: it.link, source: it.source, contentSnippet: (it.shortContent || '').slice(0, 120) }));
-      console.debug('[searchAllSources] NO MATCH - sample fetched items (first 10):', sample);
-      const inLinks = allNews.filter(it => (it.link || '').toLowerCase().includes(q)).slice(0, 5).map(it => ({ link: it.link, title: it.title }));
-      const inSourceNames = allNews.filter(it => (it.source || '').toLowerCase().includes(q)).slice(0, 5).map(it => it.source);
-      console.debug('[searchAllSources] query found in links (sample):', inLinks);
-      console.debug('[searchAllSources] query found in source names (sample):', inSourceNames);
-    } catch {
-      // Ignore debug logging errors
     }
   }
 

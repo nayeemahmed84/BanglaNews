@@ -11,12 +11,14 @@ import {
     clearImageCacheInDb,
     countImageCacheEntries,
 } from './database/repositories/imageCacheRepository.js';
-
-const CORS_PROXIES = [
-    'https://corsproxy.io/?',
-    'https://api.codetabs.com/v1/proxy?quest=',
-    'https://thingproxy.freeboard.io/fetch/'
-];
+import {
+    fetchResilientText,
+    isValidHtmlPayload,
+    resolveUrl,
+    extractBestImgSrc,
+    isLikelyJunkImageUrl,
+    pickBestSrcsetUrl,
+} from './scraperHttp.js';
 
 export const CACHE_KEY = 'bangla_news_image_cache';
 export { POSITIVE_TTL_MS, NEGATIVE_TTL_MS, MAX_CACHE_ENTRIES, MAX_CACHE_BYTES };
@@ -104,97 +106,116 @@ export const getImageCacheEntry = async (url, now = Date.now()) => {
 
 export const getImageCacheSize = async () => countImageCacheEntries();
 
-const fetchWithProxy = async (url) => {
-    // In Tauri desktop, fetch directly with native HTTP first (faster & no CORS proxy limits)
-    if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
-        let timeoutId = null;
+const fetchWithProxy = async (url) =>
+    fetchResilientText(url, {
+        timeoutMs: 6500,
+        proxyTimeoutMs: 5500,
+        validate: isValidHtmlPayload,
+        retries: 1,
+    });
+
+const extractJsonLdImage = (doc, baseUrl) => {
+    const scripts = doc.querySelectorAll('script[type="application/ld+json"]');
+    for (const script of scripts) {
         try {
-            const { fetch: tauriFetch } = await import('@tauri-apps/plugin-http');
-            const controller = new AbortController();
-            timeoutId = setTimeout(() => controller.abort(), 6000);
-            const response = await tauriFetch(url, {
-                method: 'GET',
-                headers: {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                },
-                signal: controller.signal,
-            });
-            if (response.ok) {
-                return await response.text();
+            const parsed = JSON.parse(script.textContent || '');
+            const stack = [parsed];
+            while (stack.length > 0) {
+                const node = stack.pop();
+                if (!node || typeof node !== 'object') continue;
+                if (Array.isArray(node)) {
+                    node.forEach((child) => stack.push(child));
+                    continue;
+                }
+                if (Array.isArray(node['@graph'])) {
+                    stack.push(node['@graph']);
+                }
+                if (node.image) {
+                    const raw = typeof node.image === 'string'
+                        ? node.image
+                        : Array.isArray(node.image)
+                            ? (typeof node.image[0] === 'string' ? node.image[0] : node.image[0]?.url)
+                            : node.image?.url;
+                    const resolved = resolveUrl(raw, baseUrl);
+                    if (resolved && !isLikelyJunkImageUrl(resolved)) {
+                        return resolved;
+                    }
+                }
             }
         } catch {
-            // fall through to proxy race
-        } finally {
-            if (timeoutId !== null) clearTimeout(timeoutId);
+            // ignore malformed JSON-LD
         }
     }
-
-    try {
-        return await Promise.any(
-            CORS_PROXIES.map(async (proxy) => {
-                let timeoutId = null;
-                try {
-                    const controller = new AbortController();
-                    timeoutId = setTimeout(() => controller.abort(), 5000);
-                    const response = await fetch(proxy + encodeURIComponent(url), {
-                        signal: controller.signal
-                    });
-                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                    return await response.text();
-                } finally {
-                    if (timeoutId !== null) clearTimeout(timeoutId);
-                }
-            })
-        );
-    } catch {
-        return null;
-    }
+    return null;
 };
 
-// Extract main image from article HTML
-const extractImageFromHtml = (html) => {
+// Extract main image from article HTML with relative URL resolution & lazy-image support
+export const extractImageFromHtml = (html, baseUrl = null) => {
+    if (!html) return null;
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
 
-    const imageSelectors = [
+    // 1. Meta & link tags
+    const metaSelectors = [
+        'meta[property="og:image:secure_url"]',
         'meta[property="og:image"]',
         'meta[name="og:image"]',
+        'meta[name="twitter:image:src"]',
         'meta[name="twitter:image"]',
         'meta[property="twitter:image"]',
+        'link[rel="image_src"]',
         'meta[itemprop="image"]',
+    ];
+
+    for (const selector of metaSelectors) {
+        const el = doc.querySelector(selector);
+        const raw = el?.getAttribute('content') || el?.getAttribute('href');
+        const resolved = resolveUrl(raw, baseUrl);
+        if (resolved && !isLikelyJunkImageUrl(resolved)) {
+            return resolved;
+        }
+    }
+
+    // 2. JSON-LD image
+    const jsonLdImg = extractJsonLdImage(doc, baseUrl);
+    if (jsonLdImg) return jsonLdImg;
+
+    // 3. Common featured & article image selectors (with lazy-load & srcset support)
+    const domSelectors = [
         '.featured-image img',
+        '.featured_image img',
         '.post-thumbnail img',
         '.article-image img',
+        '.article_image img',
         '.news-image img',
+        '.news_image img',
         '.entry-thumb img',
+        '.jeg_featured_img img',
+        'article figure img',
         'article img',
         '.article-content img',
         '.news-content img',
         '.story-content img',
         'main img',
-        '.content img'
+        '.content img',
+        'figure img',
     ];
 
-    for (const selector of imageSelectors) {
+    for (const selector of domSelectors) {
         const el = doc.querySelector(selector);
-        if (el) {
-            let imageUrl = el.getAttribute('content') || el.getAttribute('src') || el.getAttribute('data-src');
+        const src = extractBestImgSrc(el, baseUrl);
+        if (src) return src;
+    }
 
-            if (imageUrl) {
-                if (imageUrl.startsWith('//')) {
-                    imageUrl = 'https:' + imageUrl;
-                }
-
-                if (!imageUrl.includes('logo') &&
-                    !imageUrl.includes('icon') &&
-                    !imageUrl.includes('avatar') &&
-                    !imageUrl.includes('placeholder') &&
-                    !imageUrl.includes('1x1') &&
-                    !imageUrl.includes('blank')) {
-                    return imageUrl;
-                }
-            }
+    // 4. <picture><source srcset> fallback
+    const pictureSource = doc.querySelector('picture source[srcset], picture source[data-srcset]');
+    if (pictureSource) {
+        const best = pickBestSrcsetUrl(
+            pictureSource.getAttribute('data-srcset') || pictureSource.getAttribute('srcset'),
+            baseUrl
+        );
+        if (best && !isLikelyJunkImageUrl(best)) {
+            return best;
         }
     }
 
@@ -218,7 +239,7 @@ export const scrapeImage = async (url, options = {}) => {
 
     try {
         const html = await fetcher(url);
-        const image = html ? extractImageFromHtml(html) : null;
+        const image = html ? extractImageFromHtml(html, url) : null;
 
         await setImageCacheEntry(url, image, {
             now,

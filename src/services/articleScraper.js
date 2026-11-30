@@ -1,150 +1,159 @@
-// Article scraper service - fetches and extracts full article content from news URLs
+// Robust multi-strategy article scraper service
+// Extracts full article content from Bangladeshi and international news portals using:
+// 1. Resilient fetching (Tauri native HTTP + validated multi-proxy racing + AMP fallback)
+// 2. Multi-strategy extraction with candidate scoring:
+//    - JSON-LD (NewsArticle / Article / @graph)
+//    - Embedded SPA state (__NEXT_DATA__ / Quintype story-elements)
+//    - Site-specific selectors (matched by sourceId or hostname)
+//    - Mozilla Readability (with lazy-image hydration & URL resolution)
+//    - Density-based heuristic container & paragraph cluster extractor
 
-const CORS_PROXIES = [
-    'https://corsproxy.io/?',
-    'https://api.codetabs.com/v1/proxy?quest=',
-    'https://thingproxy.freeboard.io/fetch/'
-];
-
-const BROWSER_HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    'Accept-Language': 'bn-BD,bn;q=0.9,en-US;q=0.8,en;q=0.7',
-};
+import {
+    fetchResilientText,
+    isValidHtmlPayload,
+    resolveUrl,
+    extractBestImgSrc,
+    isLikelyJunkImageUrl,
+    normalizeDomUrlsAndImages,
+    pickBestSrcsetUrl,
+} from './scraperHttp';
 
 const inFlightScrapes = new Map();
 
-const createLinkedController = (externalSignal, timeoutMs) => {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    const onExternalAbort = () => controller.abort();
-    if (externalSignal) {
-        if (externalSignal.aborted) {
-            controller.abort();
-        } else {
-            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-        }
-    }
-    const cleanup = () => {
-        clearTimeout(timeoutId);
-        if (externalSignal) {
-            externalSignal.removeEventListener('abort', onExternalAbort);
-        }
-    };
-    return { controller, cleanup };
-};
-
-const fetchDirectTauri = async (url, signal) => {
-    const { fetch: tauriFetch } = await import('@tauri-apps/plugin-http');
-    const { controller, cleanup } = createLinkedController(signal, 8000);
-    try {
-        const response = await tauriFetch(url, {
-            method: 'GET',
-            headers: BROWSER_HEADERS,
-            signal: controller.signal,
-        });
-        if (!response.ok) return null;
-        const text = await response.text();
-        return text && text.length > 200 ? text : null;
-    } catch {
-        return null;
-    } finally {
-        cleanup();
-    }
-};
-
-const fetchViaProxyRace = async (url, signal) => {
-    const attempts = CORS_PROXIES.map(async (proxy) => {
-        const { controller, cleanup } = createLinkedController(signal, 6000);
-        try {
-            const response = await fetch(proxy + encodeURIComponent(url), {
-                signal: controller.signal,
-            });
-            if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`);
-            }
-            const text = await response.text();
-            if (!text || text.length < 200) {
-                throw new Error('Empty response');
-            }
-            return text;
-        } finally {
-            cleanup();
-        }
-    });
-
-    try {
-        return await Promise.any(attempts);
-    } catch {
-        return null;
-    }
-};
-
-const fetchArticleHtml = async (url, signal) => {
-    if (signal?.aborted) return null;
-
-    // In Tauri desktop, fetch directly with native HTTP first (fast, no CORS proxy limits)
-    if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
-        const directHtml = await fetchDirectTauri(url, signal);
-        if (directHtml) return directHtml;
-        if (signal?.aborted) return null;
-    }
-
-    // In browser (or if direct fetch failed), race CORS proxies concurrently
-    return fetchViaProxyRace(url, signal);
-};
-
-// Site-specific selectors for article content
+// Site-specific selectors keyed by sourceId
 const CONTENT_SELECTORS = {
-    'jago-news': ['.news-content', '.article-content', '.news-details'],
-    'risingbd': ['.article-content', '.news-details', '.content-body'],
-    'prothom-alo': ['.story-content', '.story-element-text', 'article', '.content'],
-    'bdnews24': ['.article-content', '.print-only', '.custombody'],
-    'somoy-tv': ['.news-content', '.article-body', '.content'],
-    'ntv': ['.news-details', '.article-content', '.content'],
+    'jago-news': ['.content-details', '.news-content', '.article-content', '.news-details'],
+    'risingbd': ['.article-content', '.news-details', '.content-body', '.details-body'],
+    'prothom-alo': ['.story-content', '.story-element-text', '.storyPageMetaData-m__story-content', 'article', '.content'],
+    'bdnews24': ['.details-brief', '.article-content', '.print-only', '.custombody', '.story-body'],
+    'somoy-tv': ['.news-details', '.news-content', '.article-body', '.content'],
+    'ntv': ['.news-details', '.section-content', '.article-content', '.content'],
     'channel-i': ['.content-inner', '.entry-content', '.news-details', '.article-content'],
-    'daily-star': ['.article-content', '.story-content', '.node-content'],
-    'bbc-bangla': ['[data-testid="main-content"]', 'article', 'main', '.bbc-news-article']
+    'daily-star': ['.pb-20.clearfix', '.article-content', '.story-content', '.node-content', '.detailed-content'],
+    'bbc-bangla': ['[data-testid="main-content"]', 'main[role="main"]', 'article', 'main', '.bbc-news-article'],
 };
 
-const JUNK_SELECTORS = [
-    'script', 'style', 'nav', 'header', 'footer', 'aside',
-    '.sidebar', '.advertisement', '.ad', '.social-share',
-    '.related-news', '.comments', '.author-bio', 'noscript',
-    '.breadcrumb', '.navigation', '.menu', 'iframe',
-    '.tags', '.tags-list', '.author-info', '.date-info',
-    '.print-btn', '.share-btn', '.adsbygoogle', '.google-ads',
-    '.outbrain', '.taboola', '#disqus_thread', '.recs-panel',
-    '.stay-connected', '.newsletter-box', '.poll-box',
-    '[role="complementary"]', '.bbc-related-content',
-    '.bbc-social-share', '[data-testid="social-share"]',
-    '[data-testid="related-topics-list"]',
-    '[aria-labelledby="most-read-heading"]',
-    '[data-component="advertisement"]',
-    '[data-testid="recommendations"]', // BBC recommendation block
-    '[data-testid="top-stories"]', // BBC top stories block
-    '[data-testid="related-content"]', // BBC related content block
-    'section[aria-labelledby]', // generic recommendations section
-    '.bbc-1n76fdf', // common BBC junk class
-    '.bbc-11l352c', // common BBC junk class
-    'h1', // Main titles (already shown in modal)
-    '.bbc-1j6im9u', // BBC specific title header class
-    '.code-block', // Channel i / General ad blocks
-    '.jeg_ad', '.jeg_ad_section', '.ai-track', // Channel i specific ads
-    '.jeg_sidebar', '.widget_media_image', // Sidebars
-    '.jeg_share_top_container', '.jeg_share_bottom_container', // Social sharing
-    '.jeg_post_tags', '.jeg_prevnext_post', '.jeg_related_post', // Post meta/nav
-    '.jeg_autonext_container', '#jnews_audio_player', // Infinite scroll / Audio player
-    '.jeg_breadcrumbs', // Navigation
-    '.well.well-sm', // JagoNews recruitment block
-    '.css-19g7urm' // BBC image credit class
+// Hostname-based selectors so custom user-added news sites also get accurate extraction
+const HOSTNAME_SELECTORS = {
+    'jagonews24.com': CONTENT_SELECTORS['jago-news'],
+    'risingbd.com': CONTENT_SELECTORS['risingbd'],
+    'prothomalo.com': CONTENT_SELECTORS['prothom-alo'],
+    'bdnews24.com': CONTENT_SELECTORS['bdnews24'],
+    'somoynews.tv': CONTENT_SELECTORS['somoy-tv'],
+    'ntvbd.com': CONTENT_SELECTORS['ntv'],
+    'channelionline.com': CONTENT_SELECTORS['channel-i'],
+    'thedailystar.net': CONTENT_SELECTORS['daily-star'],
+    'bbc.com': CONTENT_SELECTORS['bbc-bangla'],
+    'bbc.co.uk': CONTENT_SELECTORS['bbc-bangla'],
+    'kalerkantho.com': ['.newsArticle', '.some-class-name2', '.article-content', '.details-text'],
+    'jugantor.com': ['#myText', '.dtl_content_section', '.news-details', '.article-content'],
+    'ittefaq.com.bd': ['.jw_article_body', '.content_detail_inner', '.article-body', '.news-details'],
+    'samakal.com': ['.dNewsDesc', '.description', '.news-details', '.article-content'],
+    'banglatribune.com': ['.jw_article_body', '.content_detail_inner', '.detail_article', '.article-content'],
+    'dhakapost.com': ['.news-details', '.details-body', '.article-content'],
+    'dhakatribune.com': ['.jw_article_body', '.content_detail_inner', '.article-content'],
+    'banglanews24.com': ['article', '.article-content', '.news-details'],
+    'tbsnews.net': ['.section-content', '.article-body', '.node-content'],
+    'newagebd.net': ['.post-content', '.article-content', '.news-details'],
+    'thefinancialexpress.com.bd': ['.article-content', '.post-content', 'article'],
+    'bonikbarta.net': ['.news-details', '.article-content', '.details-body'],
+    'mzamin.com': ['.details-text', '.news-details', '.article-content'],
+    'dailyinqilab.com': ['.description', '.news-details', '.article-content'],
+    'dailynayadiganta.com': ['.news-content', '.news-details', '.article-content'],
+    'deshrupantor.com': ['.news-details', '.details-content', '.article-content'],
+    'kalbela.com': ['.dtl_content_block', '.news-details', '.article-content'],
+    'jamuna.tv': ['.entry-content', '.news-details', '.article-content'],
+    'independent24.com': ['.news-details', '.article-content', 'article'],
+    'rtvonline.com': ['.dtl_content_block', '.news-details', '.article-content'],
+    'aljazeera.com': ['.wysiwyg--all-content', '.wysiwyg', 'article'],
+    'theguardian.com': ['.article-body-commercial-selector', '#maincontent', 'article'],
+    'reuters.com': ['[data-testid="ArticleBody"]', 'article'],
+    'apnews.com': ['.RichTextStoryBody', '.Article', 'article'],
+    'dw.com': ['.longText', '.rich-text', 'article'],
+};
+
+const GENERIC_SELECTORS = [
+    '[itemprop="articleBody"]',
+    '.article-body',
+    '.article-content',
+    '.news-content',
+    '.story-content',
+    '.post-content',
+    '.entry-content',
+    '.content-body',
+    '.news-details',
+    '.details-body',
+    '.story-body',
+    '.main-content',
+    'article',
+    'main',
 ];
 
+// Safe junk selectors (avoids overly broad rules like `section[aria-labelledby]` that can strip real articles)
+const JUNK_SELECTORS = [
+    'script', 'style', 'nav', 'footer', 'aside', 'noscript', 'iframe', 'form', 'button',
+    '.sidebar', '.advertisement', '.ad', '.ads', '.ad-container', '.ad-wrapper',
+    '.social-share', '.share-buttons', '.share-box',
+    '.related-news', '.related-articles', '.more-news', '.most-read',
+    '.comments', '.comment-section', '#disqus_thread', '.author-bio',
+    '.breadcrumb', '.breadcrumbs', '.navigation', '.menu', '.navbar',
+    '.tags', '.tags-list', '.tag-list', '.post-tags',
+    '.print-btn', '.share-btn', '.adsbygoogle', '.google-ads',
+    '.outbrain', '.taboola', '.recs-panel',
+    '.stay-connected', '.newsletter-box', '.poll-box',
+    '[role="complementary"]', '[role="navigation"]',
+    '.bbc-related-content', '.bbc-social-share',
+    '[data-testid="social-share"]', '[data-testid="related-topics-list"]',
+    '[aria-labelledby="most-read-heading"]', '[data-component="advertisement"]',
+    '[data-testid="recommendations"]', '[data-testid="top-stories"]',
+    '[data-testid="related-content"]',
+    '.bbc-1n76fdf', '.bbc-11l352c', '.bbc-1j6im9u', '.css-19g7urm',
+    '.code-block', '.jeg_ad', '.jeg_ad_section', '.ai-track',
+    '.jeg_sidebar', '.widget_media_image',
+    '.jeg_share_top_container', '.jeg_share_bottom_container',
+    '.jeg_post_tags', '.jeg_prevnext_post', '.jeg_related_post',
+    '.jeg_autonext_container', '#jnews_audio_player', '.jeg_breadcrumbs',
+    '.well.well-sm',
+];
+
+const escapeHtml = (str) =>
+    String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+const stripTags = (html) =>
+    String(html || '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+const getSelectorsForRequest = (url, sourceId) => {
+    const selectors = [];
+    if (sourceId && CONTENT_SELECTORS[sourceId]) {
+        selectors.push(...CONTENT_SELECTORS[sourceId]);
+    }
+    if (url) {
+        try {
+            const host = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
+            for (const [domain, domainSelectors] of Object.entries(HOSTNAME_SELECTORS)) {
+                if (host === domain || host.endsWith(`.${domain}`)) {
+                    selectors.push(...domainSelectors);
+                }
+            }
+        } catch {
+            // ignore invalid URL
+        }
+    }
+    selectors.push(...GENERIC_SELECTORS);
+    return Array.from(new Set(selectors));
+};
+
 // Clean content from common Bengali noise and specific clutter
-const postProcessContent = (html, sourceId) => {
+export const postProcessContent = (html, sourceId) => {
     if (!html) return '';
 
-    // Noise patterns to remove (Bengali phrases like "Read More", "Related News", "Advertisement")
     const noisePatterns = [
         /সংশ্লিষ্ট খবর:?.*?[\n\r]/gi,
         /আরও পড়ুন:?.*?[\n\r]/gi,
@@ -165,20 +174,18 @@ const postProcessContent = (html, sourceId) => {
         /বিবিসি বাংলায় আরো পড়তে পারেন:?/gi,
         /আরো পড়ুন:?/gi,
         /বিবিসি বাংলার অন্যান্য খবর:?/gi,
-        /[এ-য়]+\s*\/\s*[এ-য়]+/g, // JagoNews reporter/editor initials (pair like এসএনআর/এএসএম)
-        /\b[এ-য়]{2,3}(?=।|\s*<|$|\s)/g, // JagoNews standalone initials (like এমআর)
-        /প্রকাশ:?\s*[০-৯০-৯\-/:\s]+/gi, // bdnews24 published timestamp
-        /আপডেট:?\s*[০-৯০-৯\-/:\s]+/gi, // bdnews24 updated timestamp
-        /Published:?\s*[0-9\-/:\s]+/gi, // bdnews24 English published
-        /Updated:?\s*[0-9\-/:\s]+/gi // bdnews24 English updated
+        /প্রকাশ:?\s*[০-৯\-/:\s]+/gi,
+        /আপডেট:?\s*[০-৯\-/:\s]+/gi,
+        /Published:?\s*[0-9\-/:\s]+/gi,
+        /Updated:?\s*[0-9\-/:\s]+/gi,
     ];
 
     let clean = html;
 
-    // Aggressive trim for JagoNews: everything from email or recruitment prompt onwards
+    // JagoNews-specific trailing reporter initials and recruitment footer
     if (sourceId === 'jago-news') {
         const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/i;
-        const recruitmentRegex = /পাঠকপ্রিয় অনলাইন নিউজ পোর্টাল জাগোনিউজ২৪.কমে লিখতে পারেন আপনিও।/i;
+        const recruitmentRegex = /পাঠকপ্রিয় অনলাইন নিউজ পোর্টাল জাগোনিউজ২৪\.কমে লিখতে পারেন আপনিও।/i;
 
         let trimIndex = -1;
         const emailMatch = clean.match(emailRegex);
@@ -192,49 +199,326 @@ const postProcessContent = (html, sourceId) => {
         if (trimIndex !== -1) {
             clean = clean.substring(0, trimIndex);
         }
+
+        // Remove JagoNews reporter/editor initial pairs like এসএনআর/এএসএম
+        clean = clean.replace(/[\u0980-\u09FF]+\s*\/\s*[\u0980-\u09FF]+/g, '');
     }
 
-    noisePatterns.forEach(pattern => {
+    for (const pattern of noisePatterns) {
         clean = clean.replace(pattern, '');
-    });
+    }
 
     return clean.trim();
 };
 
-const extractArticleContent = (html, sourceId) => {
+// Extract rich page metadata (lead image, title, byline, publishedTime, ampUrl)
+const extractPageMetadata = (doc, baseUrl) => {
+    const getMeta = (selectors) => {
+        for (const selector of selectors) {
+            const el = doc.querySelector(selector);
+            const content = el?.getAttribute('content') || el?.getAttribute('href') || el?.textContent;
+            if (content && content.trim()) return content.trim();
+        }
+        return null;
+    };
+
+    const title = getMeta([
+        'meta[property="og:title"]',
+        'meta[name="twitter:title"]',
+        'h1',
+        'title',
+    ]);
+
+    const byline = getMeta([
+        'meta[name="author"]',
+        'meta[property="article:author"]',
+        '[rel="author"]',
+        '.author-name',
+        '.byline',
+    ]);
+
+    const publishedTime = getMeta([
+        'meta[property="article:published_time"]',
+        'meta[name="pubdate"]',
+        'meta[name="publish-date"]',
+        'time[datetime]',
+    ]);
+
+    const ampHref = doc.querySelector('link[rel="amphtml"]')?.getAttribute('href');
+    const ampUrl = ampHref ? resolveUrl(ampHref, baseUrl) : null;
+
+    // Lead image extraction in priority order
+    let leadImage = null;
+    const metaImageSelectors = [
+        'meta[property="og:image:secure_url"]',
+        'meta[property="og:image"]',
+        'meta[name="og:image"]',
+        'meta[name="twitter:image:src"]',
+        'meta[name="twitter:image"]',
+        'meta[property="twitter:image"]',
+        'link[rel="image_src"]',
+        'meta[itemprop="image"]',
+    ];
+
+    for (const selector of metaImageSelectors) {
+        const el = doc.querySelector(selector);
+        const raw = el?.getAttribute('content') || el?.getAttribute('href');
+        const resolved = resolveUrl(raw, baseUrl);
+        if (resolved && !isLikelyJunkImageUrl(resolved)) {
+            leadImage = resolved;
+            break;
+        }
+    }
+
+    if (!leadImage) {
+        const domImageSelectors = [
+            '.featured-image img', '.featured_image img',
+            '.article-image img', '.article_image img',
+            '.jeg_featured_img img', '.news-image img', '.news_image img',
+            '.post-thumbnail img', '.main-image img', '.hero-image img',
+            '.cover-image img', 'article figure img', 'article img', 'main img', 'figure img',
+        ];
+        for (const selector of domImageSelectors) {
+            const img = doc.querySelector(selector);
+            const src = extractBestImgSrc(img, baseUrl);
+            if (src) {
+                leadImage = src;
+                break;
+            }
+        }
+    }
+
+    if (!leadImage) {
+        const bgContainers = doc.querySelectorAll('.featured-image, .article-image, .news-image, .hero-image, .cover-image');
+        for (const el of bgContainers) {
+            const bg = el.style?.backgroundImage || el.getAttribute('style') || '';
+            const match = bg.match(/url\(['"]?([^'")]+)['"]?\)/i);
+            const resolved = match ? resolveUrl(match[1], baseUrl) : null;
+            if (resolved && !isLikelyJunkImageUrl(resolved)) {
+                leadImage = resolved;
+                break;
+            }
+        }
+    }
+
+    if (!leadImage) {
+        const firstPicture = doc.querySelector('picture');
+        if (firstPicture) {
+            const img = firstPicture.querySelector('img');
+            leadImage = extractBestImgSrc(img, baseUrl);
+            if (!leadImage) {
+                const source = firstPicture.querySelector('source[srcset], source[data-srcset]');
+                const best = pickBestSrcsetUrl(source?.getAttribute('data-srcset') || source?.getAttribute('srcset'), baseUrl);
+                if (best && !isLikelyJunkImageUrl(best)) leadImage = best;
+            }
+        }
+    }
+
+    return { title, byline, publishedTime, ampUrl, leadImage };
+};
+
+// Strategy 1: JSON-LD NewsArticle / Article extraction
+export const extractJsonLdArticleBody = (html, baseUrl = null) => {
+    try {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(html, 'text/html');
+        const scripts = doc.querySelectorAll('script[type="application/ld+json"]');
+        let best = null;
+
+        for (const script of scripts) {
+            try {
+                const raw = script.textContent?.trim();
+                if (!raw) continue;
+                const parsed = JSON.parse(raw);
+                const stack = [parsed];
+
+                while (stack.length > 0) {
+                    const node = stack.pop();
+                    if (!node || typeof node !== 'object') continue;
+                    if (Array.isArray(node)) {
+                        node.forEach((child) => stack.push(child));
+                        continue;
+                    }
+                    if (Array.isArray(node['@graph'])) {
+                        stack.push(node['@graph']);
+                    }
+
+                    if (typeof node.articleBody === 'string' && node.articleBody.trim().length > 100) {
+                        const body = node.articleBody.trim();
+                        if (!best || body.length > best.content.length) {
+                            const paragraphs = body
+                                .split(/\n+/)
+                                .map((p) => p.trim())
+                                .filter(Boolean)
+                                .map((p) => `<p>${escapeHtml(p)}</p>`)
+                                .join('');
+
+                            const rawImg =
+                                typeof node.image === 'string'
+                                    ? node.image
+                                    : Array.isArray(node.image)
+                                        ? (typeof node.image[0] === 'string' ? node.image[0] : node.image[0]?.url)
+                                        : node.image?.url || null;
+                            const resolvedImg = resolveUrl(rawImg, baseUrl);
+
+                            const author =
+                                typeof node.author === 'string'
+                                    ? node.author
+                                    : Array.isArray(node.author)
+                                        ? node.author.map((a) => (typeof a === 'string' ? a : a?.name)).filter(Boolean).join(', ')
+                                        : node.author?.name || null;
+
+                            best = {
+                                strategy: 'json-ld',
+                                content: body,
+                                contentHtml: paragraphs,
+                                image: resolvedImg && !isLikelyJunkImageUrl(resolvedImg) ? resolvedImg : null,
+                                title: node.headline || node.name || null,
+                                byline: author,
+                            };
+                        }
+                    }
+                }
+            } catch {
+                // ignore malformed JSON-LD block
+            }
+        }
+
+        return best;
+    } catch {
+        return null;
+    }
+};
+
+// Strategy 2: Embedded SPA state (__NEXT_DATA__ / Quintype story-elements / SSR JSON)
+const extractEmbeddedJsonArticle = (doc, baseUrl) => {
+    const nextScript = doc.querySelector('script#__NEXT_DATA__');
+    if (!nextScript?.textContent) return null;
+
+    try {
+        const data = JSON.parse(nextScript.textContent);
+        const visited = new Set();
+        const textBlocks = [];
+        let bestHtml = '';
+        let bestImage = null;
+        let bestTitle = null;
+
+        const walk = (node, depth = 0) => {
+            if (!node || typeof node !== 'object' || depth > 12) return;
+            if (visited.has(node)) return;
+            visited.add(node);
+
+            if (Array.isArray(node)) {
+                for (const item of node) walk(item, depth + 1);
+                return;
+            }
+
+            // Quintype (Prothom Alo / Dhaka Tribune / etc.) story-elements
+            if (Array.isArray(node['story-elements'])) {
+                for (const el of node['story-elements']) {
+                    if (el?.type === 'text' && typeof el.text === 'string' && el.text.trim().length > 10) {
+                        textBlocks.push(el.text.trim());
+                    } else if (el?.type === 'image' && el['image-s3-key'] && !bestImage) {
+                        // Ignore relative s3 keys unless full URL
+                        const maybeUrl = resolveUrl(el['image-url'] || el.url, baseUrl);
+                        if (maybeUrl && !isLikelyJunkImageUrl(maybeUrl)) bestImage = maybeUrl;
+                    }
+                }
+            }
+
+            // Common Next.js article body fields
+            const htmlField = node.content || node.details || node.body || node.articleBody || node.description_html || node.news_details;
+            if (typeof htmlField === 'string' && htmlField.trim().length > bestHtml.length) {
+                const plain = stripTags(htmlField);
+                if (plain.length > 180) {
+                    bestHtml = htmlField.trim();
+                }
+            }
+
+            if (!bestTitle && typeof (node.headline || node.title) === 'string' && (node.headline || node.title).length > 10) {
+                bestTitle = node.headline || node.title;
+            }
+
+            if (!bestImage) {
+                const candidateImg = node.cover_image || node.featured_image || node.og_image || (typeof node.image === 'string' ? node.image : node.image?.url);
+                const resolved = resolveUrl(candidateImg, baseUrl);
+                if (resolved && !isLikelyJunkImageUrl(resolved)) bestImage = resolved;
+            }
+
+            for (const val of Object.values(node)) {
+                if (val && typeof val === 'object') walk(val, depth + 1);
+            }
+        };
+
+        walk(data.props || data);
+
+        let finalHtml = '';
+        if (textBlocks.length > 0) {
+            const joined = textBlocks.map((b) => (b.startsWith('<') ? b : `<p>${escapeHtml(b)}</p>`)).join('\n');
+            if (stripTags(joined).length >= stripTags(bestHtml).length) {
+                finalHtml = joined;
+            }
+        }
+        if (!finalHtml && bestHtml) {
+            finalHtml = /<[a-z][\s\S]*>/i.test(bestHtml)
+                ? bestHtml
+                : bestHtml.split(/\n+/).map((p) => p.trim()).filter(Boolean).map((p) => `<p>${escapeHtml(p)}</p>`).join('');
+        }
+
+        const plain = stripTags(finalHtml);
+        if (plain.length < 150) return null;
+
+        return {
+            strategy: 'embedded-json',
+            content: plain,
+            contentHtml: finalHtml,
+            image: bestImage,
+            title: bestTitle,
+        };
+    } catch {
+        return null;
+    }
+};
+
+// Strategy 3: Site-specific & generic DOM selector extractor
+const extractDomSelectorArticle = (html, url, sourceId) => {
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
 
-    // Remove junk elements early
-    JUNK_SELECTORS.forEach(selector => {
-        doc.querySelectorAll(selector).forEach(el => el.remove());
+    JUNK_SELECTORS.forEach((selector) => {
+        doc.querySelectorAll(selector).forEach((el) => el.remove());
     });
+    // Also remove top-level h1 to avoid duplicating the modal header
+    doc.querySelectorAll('h1').forEach((el) => el.remove());
 
-    const genericSelectors = [
-        'article', '[itemprop="articleBody"]', '.article-body', '.article-content',
-        '.news-content', '.story-content', '.post-content', '.entry-content',
-        '.content-body', '.news-details', '.main-content', 'main'
-    ];
+    normalizeDomUrlsAndImages(doc, url);
 
-    let contentHtml = '';
-    let image = '';
+    const selectors = getSelectorsForRequest(url, sourceId);
+    let bestCandidate = null;
 
-    // Try site-specific selectors first
-    const siteSelectors = CONTENT_SELECTORS[sourceId] || [];
-    for (const selector of [...siteSelectors, ...genericSelectors]) {
-        const el = doc.querySelector(selector);
-        if (el && el.textContent.trim().length > 200) {
+    for (const selector of selectors) {
+        let elements;
+        try {
+            elements = doc.querySelectorAll(selector);
+        } catch {
+            continue;
+        }
+
+        for (const el of elements) {
+            const plain = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (plain.length < 180) continue;
+
+            let contentHtml = el.innerHTML;
+
             // Special handling for Prothom Alo photo stories / multi-image articles
             const galleryItems = el.querySelectorAll('figure.qt-figure');
             if (galleryItems.length > 2) {
-                // It's a photo story, let's make sure we get all these blocks
                 let galleryHtml = '';
-                galleryItems.forEach(item => {
-                    // Clean the item but keep its structure
+                galleryItems.forEach((item) => {
                     const img = item.querySelector('img');
                     const caption = item.querySelector('figcaption');
-                    if (img) {
-                        const src = img.getAttribute('src') || img.getAttribute('data-src');
+                    const src = extractBestImgSrc(img, url);
+                    if (src) {
                         const capText = caption ? caption.innerHTML : '';
                         galleryHtml += `
                             <figure class="qt-figure" style="margin-bottom: 2rem; border-bottom: 1px solid #eee; padding-bottom: 1rem;">
@@ -244,197 +528,207 @@ const extractArticleContent = (html, sourceId) => {
                         `;
                     }
                 });
-
-                // If we found a substantial gallery, use it or prepend it
                 if (galleryHtml.length > 500) {
                     contentHtml = galleryHtml + el.innerHTML;
-                } else {
-                    contentHtml = el.innerHTML;
                 }
-            } else {
-                contentHtml = el.innerHTML;
             }
+
+            if (!bestCandidate || plain.length > bestCandidate.content.length) {
+                bestCandidate = {
+                    strategy: 'dom-selector',
+                    content: plain,
+                    contentHtml,
+                };
+            }
+        }
+
+        // If a high-priority site-specific selector found a substantial article, prefer it
+        if (bestCandidate && bestCandidate.content.length > 400) {
             break;
         }
     }
 
-    // Fallback: heuristic search for largest paragraph cluster
-    if (!contentHtml) {
-        const paragraphs = Array.from(doc.querySelectorAll('p'))
-            .filter(p => p.textContent.trim().length > 40);
+    return bestCandidate;
+};
 
-        if (paragraphs.length > 0) {
-            contentHtml = paragraphs.map(p => p.outerHTML).join('\n\n');
+// Strategy 4: Mozilla Readability on a clean hydrated DOM clone
+const extractReadabilityArticle = async (html, url) => {
+    try {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(html, 'text/html');
+
+        // Inject <base> so Readability resolves relative links cleanly
+        if (url && doc.head && !doc.querySelector('base')) {
+            const base = doc.createElement('base');
+            base.setAttribute('href', url);
+            doc.head.prepend(base);
+        }
+
+        // Remove only unambiguous chrome/ads before Readability (preserve article sections)
+        const safePreClean = [
+            'script', 'style', 'noscript', 'iframe',
+            '.advertisement', '.adsbygoogle', '.google-ads', '.outbrain', '.taboola',
+            '.related-news', '.social-share', '.jeg_ad', '.jeg_ad_section',
+            '[data-testid="recommendations"]', '[data-testid="top-stories"]',
+            '[data-testid="related-content"]', '[data-component="advertisement"]',
+            '.well.well-sm',
+        ];
+        safePreClean.forEach((s) => doc.querySelectorAll(s).forEach((el) => el.remove()));
+
+        normalizeDomUrlsAndImages(doc, url);
+
+        const { Readability } = await import('@mozilla/readability');
+        if (!Readability) return null;
+
+        const reader = new Readability(doc, { charThreshold: 120 });
+        const parsed = reader.parse();
+
+        if (parsed && parsed.content) {
+            const plain = (parsed.textContent || stripTags(parsed.content)).replace(/\s+/g, ' ').trim();
+            if (plain.length >= 120) {
+                return {
+                    strategy: 'readability',
+                    content: plain,
+                    contentHtml: parsed.content,
+                    title: parsed.title || null,
+                    byline: parsed.byline || null,
+                };
+            }
+        }
+    } catch (e) {
+        console.warn('Readability failed, using fallback strategies', e);
+    }
+    return null;
+};
+
+// Strategy 5: Density-based heuristic container & paragraph cluster extractor
+const extractHeuristicArticle = (html, url) => {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(html, 'text/html');
+
+    JUNK_SELECTORS.forEach((s) => doc.querySelectorAll(s).forEach((el) => el.remove()));
+    normalizeDomUrlsAndImages(doc, url);
+
+    // Score candidate containers by paragraph text density (penalizing link-heavy nav/sidebars)
+    const containers = Array.from(doc.querySelectorAll('article, main, section, div'));
+    let bestContainer = null;
+    let bestScore = 0;
+
+    for (const container of containers) {
+        const directParagraphs = Array.from(container.querySelectorAll('p'))
+            .filter((p) => (p.textContent || '').trim().length >= 35);
+        if (directParagraphs.length < 2) continue;
+
+        const totalText = directParagraphs.reduce((sum, p) => sum + p.textContent.trim().length, 0);
+        if (totalText < 200) continue;
+
+        const linkText = Array.from(container.querySelectorAll('a'))
+            .reduce((sum, a) => sum + (a.textContent || '').trim().length, 0);
+        const linkRatio = linkText / Math.max(totalText, 1);
+        if (linkRatio > 0.45) continue;
+
+        // Slight preference for tighter containers (fewer nested divs) so we don't pick <body> wrapper
+        const nestedDivs = container.querySelectorAll('div').length;
+        const score = totalText * (1 - linkRatio) - nestedDivs * 8;
+
+        if (score > bestScore) {
+            bestScore = score;
+            bestContainer = {
+                strategy: 'heuristic-container',
+                content: directParagraphs.map((p) => p.textContent.trim()).join('\n\n'),
+                contentHtml: directParagraphs.map((p) => p.outerHTML).join('\n'),
+            };
         }
     }
 
-    // Extract main image
-    const imageSelectors = [
-        'meta[property="og:image"]', '.featured-image img', '.featured_image img',
-        '.article-image img', '.article_image img', '.jeg_featured_img img',
-        '.news-image img', '.news_image img', 'article img', '.content img', '.post-thumbnail img',
-        '.main-image img', '.main_image img', '.hero-image img', '.hero_image img',
-        'figure img', '.cover-image img', '.cover_image img',
-        // Common containers for background images
-        '.featured-image', '.featured_image', '.article-image', '.article_image', '.news-image', '.news_image', '.hero-image', '.hero_image', '.cover-image'
-    ];
+    if (bestContainer) return bestContainer;
 
-    for (const selector of imageSelectors) {
-        const el = doc.querySelector(selector);
-        if (el) {
-            // 1. Check for standard img attributes (including lazy loading)
-            let candidate = el.getAttribute('content') ||
-                el.getAttribute('data-src') ||
-                el.getAttribute('data-original') ||
-                el.getAttribute('data-lazy-src') ||
-                el.getAttribute('data-url') ||
-                el.getAttribute('src');
+    // Last resort: collect all substantive paragraphs across the document
+    const paragraphs = Array.from(doc.querySelectorAll('p'))
+        .filter((p) => {
+            const txt = (p.textContent || '').trim();
+            if (txt.length < 40) return false;
+            const linkLen = Array.from(p.querySelectorAll('a')).reduce((s, a) => s + (a.textContent || '').trim().length, 0);
+            return linkLen / txt.length < 0.5;
+        });
 
-            // 2. Check for background-image style
-            if (!candidate && el.style && el.style.backgroundImage) {
-                const bgMatch = el.style.backgroundImage.match(/url\(['"]?(.*?)['"]?\)/);
-                if (bgMatch) candidate = bgMatch[1];
-            }
-
-            // 3. Check for specific bdnews24/modern patterns (picture tag)
-            if (!candidate && el.tagName === 'IMG') {
-                const picture = el.closest('picture');
-                if (picture) {
-                    const source = picture.querySelector('source[srcset]');
-                    if (source) {
-                        const srcset = source.getAttribute('srcset');
-                        if (srcset) candidate = srcset.split(',')[0].split(' ')[0]; // best effort: first URL
-                    }
-                }
-            }
-
-            if (candidate) {
-                image = candidate;
-                break;
-            }
+    if (paragraphs.length > 0) {
+        const plain = paragraphs.map((p) => p.textContent.trim()).join('\n\n');
+        if (plain.length >= 120) {
+            return {
+                strategy: 'heuristic-paragraphs',
+                content: plain,
+                contentHtml: paragraphs.map((p) => p.outerHTML).join('\n'),
+            };
         }
     }
 
-    // Fallback: If no main image found, try to find ANY substantial image in the structure
-    if (!image) {
-        // Try looking for a picture tag anywhere in the top 30% of the document
-        const firstPicture = doc.querySelector('picture');
-        if (firstPicture) {
-            const img = firstPicture.querySelector('img');
-            if (img) {
-                image = img.getAttribute('src') || img.getAttribute('data-src');
-            } else {
-                const source = firstPicture.querySelector('source[srcset]');
-                if (source) {
-                    const srcset = source.getAttribute('srcset');
-                    if (srcset) image = srcset.split(',')[0].split(' ')[0];
-                }
-            }
-        }
-    }
+    return null;
+};
 
-    // Secondary Fallback: Look in extracted content
-    if (!image && contentHtml) {
-        const contentDoc = new DOMParser().parseFromString(contentHtml, 'text/html');
-        // Find all images
-        const images = contentDoc.querySelectorAll('img');
-        for (const img of images) {
-            const possibleImage = img.getAttribute('src') || img.getAttribute('data-src');
-            if (possibleImage && possibleImage.length > 20) {
-                image = possibleImage;
-                break;
-            }
-        }
-    }
+// Score extraction candidates to pick the richest, cleanest full article
+const scoreCandidate = (candidate) => {
+    if (!candidate || !candidate.contentHtml) return -1;
+    const plain = (candidate.content || stripTags(candidate.contentHtml)).trim();
+    if (plain.length < 100) return -1;
 
-    // Final Fallback: Scrape the entire body for the first "likely" main image
-    // This catches cases where the image is just a raw <img> tag at the top of the body
-    if (!image) {
-        const allImages = Array.from(doc.querySelectorAll('body img'));
-        for (const img of allImages) {
-            // Skip small icons, tracking pixels, etc. based on class/id names or attributes
-            const src = img.getAttribute('src') || img.getAttribute('data-src');
-            if (!src) continue;
+    // Cap length bonus so a noisy wrapper with 50k chars of sidebar doesn't automatically beat a clean 4k article
+    const effectiveLen = Math.min(plain.length, 15000);
+    const pCount = (candidate.contentHtml.match(/<p[\s>]/gi) || []).length;
+    const hasImages = /<img\s/i.test(candidate.contentHtml) ? 120 : 0;
 
-            // Skip common junk images
-            if (src.includes('logo') || src.includes('icon') || src.includes('avatar') || src.includes('tracker')) continue;
+    const strategyBonus = {
+        'readability': 300,
+        'dom-selector': 250,
+        'json-ld': 200,
+        'embedded-json': 220,
+        'heuristic-container': 120,
+        'heuristic-paragraphs': 50,
+    }[candidate.strategy] || 0;
 
-            // If it has width/height, check they are substantial
-            const w = parseInt(img.getAttribute('width'));
-            const h = parseInt(img.getAttribute('height'));
-            if (w && w < 200) continue;
-            if (h && h < 100) continue;
-
-            // If we are here, it's a candidate
-            image = src;
-            break;
-        }
-    }
-
-    return {
-        contentHtml: postProcessContent(contentHtml, sourceId),
-        content: doc.body.textContent.trim().substring(0, 500) + '...', // summary for preview
-        image: image || null
-    };
+    return effectiveLen + Math.min(pCount, 25) * 40 + hasImages + strategyBonus;
 };
 
 // Utility to deduplicate images between lead image and content
 const deduplicateImages = (html, leadImageUrl, sourceId) => {
-    if (!html) return html;
-
-    // Quick check before parsing DOM
-    if (!html.includes('<img')) return html;
+    if (!html || !html.includes('<img')) return html;
 
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
     let modified = false;
 
-    // Helper to get a stable signature of an image URL for comparison
-    const getImageSignature = (url) => {
-        if (!url) return '';
+    const getImageSignature = (imgUrl) => {
+        if (!imgUrl) return '';
         try {
-            // Remove protocol and query parameters for fuzzy matching
-            return url.split('?')[0].replace(/^https?:\/\//, '').replace(/\/$/, '');
+            return imgUrl.split('?')[0].replace(/^https?:\/\//, '').replace(/\/$/, '');
         } catch {
-            return url;
+            return imgUrl;
         }
     };
 
     const leadSig = getImageSignature(leadImageUrl);
-
-    // Search for all images in the content
     const images = Array.from(doc.querySelectorAll('img'));
+
     images.forEach((img, index) => {
         const src = img.getAttribute('src');
         const dataSrc = img.getAttribute('data-src');
         const srcSig = getImageSignature(src);
         const dataSig = getImageSignature(dataSrc);
 
-        // Special rule for BBC Bangla and Channel i: remove the first image/figure which is usually redundant, 
-        // but ONLY if we actually have a lead image to show instead.
         const isBbcFirst = (sourceId === 'bbc-bangla' || sourceId === 'channel-i') && index === 0 && leadImageUrl;
 
-        // Deduplicate if:
-        // 1. Exact match
-        // 2. Fuzzy signature match
-        // 3. It's the first image and we're highly suspicious (BBC/Prothom Alo often repeat lead)
         const isMatch = (leadImageUrl && isBbcFirst) ||
             (leadSig && (srcSig === leadSig || dataSig === leadSig)) ||
             (src && leadImageUrl && leadImageUrl.includes(src)) ||
             (index === 0 && leadSig && srcSig.length > 20 && leadSig.includes(srcSig.slice(0, 20)));
 
         if (isMatch) {
-            // Also try to remove the parent figure/div if it's just an image wrapper
             const parent = img.closest('figure, .image-container, .wp-block-image, .css-1qn0xuy');
-
-            // DON'T deduplicate if it's part of an intentional gallery (like Prothom Alo's qt-figure)
-            // unless it's the very first image and we've already shown it as a lead image
             if (parent && parent.classList.contains('qt-figure') && index > 0) {
                 return;
             }
 
             if (parent) {
-                // If it's a BBC figure, it might have a credit after it
                 const next = parent.nextElementSibling;
                 if (next && (next.classList.contains('css-19g7urm') || next.querySelector('.css-19g7urm'))) {
                     next.remove();
@@ -450,108 +744,109 @@ const deduplicateImages = (html, leadImageUrl, sourceId) => {
     return modified ? doc.body.innerHTML : html;
 };
 
-const extractJsonLdArticleBody = (html) => {
-    try {
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(html, 'text/html');
-        const scripts = doc.querySelectorAll('script[type="application/ld+json"]');
-        for (const script of scripts) {
-            try {
-                const raw = script.textContent?.trim();
-                if (!raw) continue;
-                const parsed = JSON.parse(raw);
-                const nodes = Array.isArray(parsed)
-                    ? parsed
-                    : Array.isArray(parsed['@graph'])
-                        ? parsed['@graph']
-                        : [parsed];
-                for (const node of nodes) {
-                    if (node && typeof node.articleBody === 'string' && node.articleBody.trim().length > 100) {
-                        const body = node.articleBody.trim();
-                        const paragraphs = body
-                            .split(/\n+/)
-                            .map((p) => p.trim())
-                            .filter(Boolean)
-                            .map((p) => `<p>${p}</p>`)
-                            .join('');
-                        const img =
-                            typeof node.image === 'string'
-                                ? node.image
-                                : Array.isArray(node.image)
-                                    ? (typeof node.image[0] === 'string' ? node.image[0] : node.image[0]?.url)
-                                    : node.image?.url || null;
-                        return {
-                            content: body,
-                            contentHtml: paragraphs,
-                            image: img || null,
-                        };
-                    }
-                }
-            } catch {
-                // ignore malformed JSON-LD block
-            }
-        }
-    } catch {
-        // ignore parse errors
+// Pure HTML -> Article extraction pipeline (exported for direct unit testing)
+export const extractArticleFromHtml = async (html, url, sourceId) => {
+    if (!html) return null;
+
+    const parser = new DOMParser();
+    const metaDoc = parser.parseFromString(html, 'text/html');
+    const meta = extractPageMetadata(metaDoc, url);
+
+    const candidates = [];
+
+    const readabilityResult = await extractReadabilityArticle(html, url);
+    if (readabilityResult) candidates.push(readabilityResult);
+
+    const domResult = extractDomSelectorArticle(html, url, sourceId);
+    if (domResult) candidates.push(domResult);
+
+    const jsonLdResult = extractJsonLdArticleBody(html, url);
+    if (jsonLdResult) candidates.push(jsonLdResult);
+
+    const embeddedJsonResult = extractEmbeddedJsonArticle(metaDoc, url);
+    if (embeddedJsonResult) candidates.push(embeddedJsonResult);
+
+    const heuristicResult = extractHeuristicArticle(html, url);
+    if (heuristicResult) candidates.push(heuristicResult);
+
+    if (candidates.length === 0) {
+        return { ampUrl: meta.ampUrl, meta, best: null };
     }
-    return null;
+
+    candidates.sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
+    const winner = candidates[0];
+
+    const leadImage = meta.leadImage || winner.image || null;
+    const processedHtml = deduplicateImages(
+        postProcessContent(winner.contentHtml, sourceId),
+        leadImage,
+        sourceId
+    );
+    const cleanText = stripTags(processedHtml) || winner.content;
+
+    return {
+        ampUrl: meta.ampUrl,
+        meta,
+        best: {
+            content: cleanText,
+            contentHtml: processedHtml,
+            image: leadImage,
+            title: winner.title || meta.title || null,
+            byline: winner.byline || meta.byline || null,
+            publishedTime: meta.publishedTime || null,
+            strategy: winner.strategy,
+        },
+    };
 };
 
 export const scrapeArticle = async (url, sourceId, options = {}) => {
     if (!url) return null;
-    const { signal } = options;
+    const { signal, fetcher } = options;
     const cacheKey = `${sourceId || ''}::${url}`;
 
-    if (inFlightScrapes.has(cacheKey)) {
+    if (!fetcher && inFlightScrapes.has(cacheKey)) {
         return inFlightScrapes.get(cacheKey);
     }
+
+    const fetchHtml = fetcher || ((targetUrl, fetchSignal) =>
+        fetchResilientText(targetUrl, {
+            signal: fetchSignal,
+            timeoutMs: 9000,
+            proxyTimeoutMs: 7000,
+            validate: isValidHtmlPayload,
+        })
+    );
 
     const work = (async () => {
         try {
             console.log(`📄 Scraping: ${url}`);
-            const html = await fetchArticleHtml(url, signal);
+            const html = await fetchHtml(url, signal);
             if (!html || signal?.aborted) return null;
 
-            // Try Readability for high-quality extraction
-            try {
-                const parser = new DOMParser();
-                const doc = parser.parseFromString(html, 'text/html');
+            const primary = await extractArticleFromHtml(html, url, sourceId);
+            if (signal?.aborted) return null;
 
-                // Pre-clean to help Readability
-                JUNK_SELECTORS.forEach(s => doc.querySelectorAll(s).forEach(el => el.remove()));
+            let best = primary?.best || null;
 
-                const { Readability } = await import('@mozilla/readability');
-                if (Readability) {
-                    const reader = new Readability(doc);
-                    const parsed = reader.parse();
-
-                    if (parsed && parsed.content && parsed.content.length > 120) {
-                        const leadImage = parsed.lead_image_url || null;
-                        return {
-                            content: (parsed.textContent || '').trim(),
-                            contentHtml: deduplicateImages(postProcessContent(parsed.content, sourceId), leadImage, sourceId),
-                            image: leadImage,
-                            title: parsed.title,
-                            byline: parsed.byline
+            // Automatic AMP fallback if primary extraction is missing or suspiciously thin (< 350 chars)
+            if ((!best || best.content.length < 350) && primary?.ampUrl && primary.ampUrl !== url) {
+                console.log(`⚡ Primary content thin/missing, trying AMP URL: ${primary.ampUrl}`);
+                const ampHtml = await fetchHtml(primary.ampUrl, signal);
+                if (ampHtml && !signal?.aborted) {
+                    const ampExtracted = await extractArticleFromHtml(ampHtml, primary.ampUrl, sourceId);
+                    if (ampExtracted?.best && (!best || ampExtracted.best.content.length > best.content.length)) {
+                        best = {
+                            ...ampExtracted.best,
+                            image: ampExtracted.best.image || best?.image || primary?.meta?.leadImage || null,
+                            title: ampExtracted.best.title || best?.title || primary?.meta?.title || null,
+                            byline: ampExtracted.best.byline || best?.byline || primary?.meta?.byline || null,
                         };
                     }
                 }
-            } catch (e) {
-                console.warn('Readability failed, using fallback heuristics', e);
             }
 
-            // Fallback 1: Custom site-specific & heuristic DOM extractor
-            const result = extractArticleContent(html, sourceId);
-            if (result && result.contentHtml && result.contentHtml.length > 120) {
-                result.contentHtml = deduplicateImages(result.contentHtml, result.image, sourceId);
-                return result;
-            }
-
-            // Fallback 2: Structured JSON-LD articleBody (reliable for Prothom Alo & SSR portals)
-            const jsonLd = extractJsonLdArticleBody(html);
-            if (jsonLd) {
-                jsonLd.contentHtml = postProcessContent(jsonLd.contentHtml, sourceId);
-                return jsonLd;
+            if (best && best.content.length >= 100) {
+                return best;
             }
 
             return null;
@@ -561,10 +856,14 @@ export const scrapeArticle = async (url, sourceId, options = {}) => {
             }
             return null;
         } finally {
-            inFlightScrapes.delete(cacheKey);
+            if (!fetcher) {
+                inFlightScrapes.delete(cacheKey);
+            }
         }
     })();
 
-    inFlightScrapes.set(cacheKey, work);
+    if (!fetcher) {
+        inFlightScrapes.set(cacheKey, work);
+    }
     return work;
 };

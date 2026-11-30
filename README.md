@@ -4,8 +4,13 @@
 
 ## Features
 
-- **Multi-source Bengali news aggregation** with bounded concurrent fetching, cancellation support, and partial-failure reporting.
-- **Full-article reader** with Mozilla Readability extraction, synchronous DOMPurify HTML sanitization, revision history, adjustable font size, and offline saving (SQLite).
+- **Multi-source Bengali news aggregation** with bounded concurrent fetching, cancellation support, partial-failure reporting, and automatic RSS/Atom feed discovery.
+- **Robust multi-strategy news scraper** designed to work reliably across Bangladeshi and international news portals:
+  - **Resilient HTTP & proxy layer** (`src/services/scraperHttp.js`): Uses Tauri's native HTTP client with retry and `User-Agent` rotation on desktop, and falls back to validated concurrent proxy racing with automatic health cooldown, charset-aware decoding, and bot-challenge/error-page filtering.
+  - **Fault-tolerant RSS & homepage scraping** (`src/services/newsService.js`): Sanitizes malformed XML (BOM, bare `&`, missing namespaces) with lenient HTML fallback, and scrapes homepages via JSON-LD `ItemList`, Next.js `__NEXT_DATA__`, and cleaned DOM headline extraction.
+  - **Scored full-article extraction** (`src/services/articleScraper.js`): Evaluates Mozilla Readability, site-specific & hostname-matched selectors (25+ Bangla and global portals), JSON-LD `articleBody`, embedded SPA state (`__NEXT_DATA__` / Quintype `story-elements`), and a link-density heuristic container extractor — plus automatic AMP (`<link rel="amphtml">`) fallback, lazy-image hydration, and relative URL resolution.
+  - **Resilient image extraction** (`src/services/imageScraper.js`): Extracts lead images from OpenGraph/Twitter meta tags, JSON-LD, `<picture>`/`srcset`, and lazy-loaded attributes with bounded LRU SQLite caching.
+- **Full-article reader** with synchronous DOMPurify HTML sanitization, revision history, adjustable font size, and offline saving (SQLite).
 - **Smart categorization & clustering** across Politics, Sports, Entertainment, Business, Technology, Health, World, Lifestyle, and General, plus truthful multi-source coverage badges.
 - **Phonetic Bangla search** powered by the locally bundled Avro Phonetic library (no external CDN scripts).
 - **Daily Digest & Photo Share Cards** with native Web Share API, clipboard fallback, print support, and PNG card export (`html2canvas`).
