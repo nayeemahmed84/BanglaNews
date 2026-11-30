@@ -3,7 +3,7 @@ import { serializePayload, parsePayload } from '../payload.js';
 import { compareByPubDateDesc, getValidTimestamp, mergePublicationDate } from '../../../utils/dateUtils.js';
 
 export const DEFAULT_FEED_FRESHNESS_MS = 24 * 60 * 60 * 1000; // 24 hours
-export const DEFAULT_RETENTION_DAYS = 15;
+export const DEFAULT_RETENTION_DAYS = 7;
 export const DEFAULT_PRUNE_BATCH_SIZE = 200;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 

@@ -167,12 +167,12 @@ describe('Articles SQLite repository and feed cache (Action 4)', () => {
         expect(x2.isNew).toBe(true);
     });
 
-    it('prunes stale unreferenced articles after 15 days gradually in batches while keeping bookmarked, offline, and history rows', async () => {
-        expect(DEFAULT_RETENTION_DAYS).toBe(15);
+    it('prunes stale unreferenced articles after 7 days gradually in batches while keeping bookmarked, offline, and history rows', async () => {
+        expect(DEFAULT_RETENTION_DAYS).toBe(7);
 
         const now = new Date('2026-11-30T12:00:00Z').getTime();
-        const sixteenDaysAgo = now - 16 * 24 * 60 * 60 * 1000;
-        const tenDaysAgo = now - 10 * 24 * 60 * 60 * 1000;
+        const eightDaysAgo = now - 8 * 24 * 60 * 60 * 1000;
+        const fiveDaysAgo = now - 5 * 24 * 60 * 60 * 1000;
 
         await upsertArticles(
             [
@@ -183,30 +183,30 @@ describe('Articles SQLite repository and feed cache (Action 4)', () => {
                 { id: 'stale-history', title: 'Old History' },
                 { id: 'stale-offline', title: 'Old Offline' },
             ],
-            { now: sixteenDaysAgo, pruneStale: false }
+            { now: eightDaysAgo, pruneStale: false }
         );
-        await upsertArticles([{ id: 'within-15-days', title: 'Recent 10d' }], { now: tenDaysAgo, pruneStale: false });
+        await upsertArticles([{ id: 'within-7-days', title: 'Recent 5d' }], { now: fiveDaysAgo, pruneStale: false });
 
         await addBookmark('stale-bookmarked');
         await recordArticleReadInDb({ id: 'stale-history', category: 'Tech', source: 'S1' });
         const db = await getDatabase();
         await db.execute(
             'INSERT INTO offline_articles (article_id, saved_at, article_json) VALUES (?, ?, ?)',
-            ['stale-offline', sixteenDaysAgo, JSON.stringify({ id: 'stale-offline', title: 'Old Offline' })]
+            ['stale-offline', eightDaysAgo, JSON.stringify({ id: 'stale-offline', title: 'Old Offline' })]
         );
 
         // Gradual batch 1 (batchSize = 2) deletes 2 oldest unreferenced rows and reports hasMore: true
-        const batch1 = await pruneOldArticles({ now, retentionDays: 15, batchSize: 2 });
+        const batch1 = await pruneOldArticles({ now, retentionDays: DEFAULT_RETENTION_DAYS, batchSize: 2 });
         expect(batch1).toEqual({ deletedCount: 2, hasMore: true });
 
         // Gradual batch 2 deletes the 3rd unreferenced row and reports hasMore: false
-        const batch2 = await pruneOldArticles({ now, retentionDays: 15, batchSize: 2 });
+        const batch2 = await pruneOldArticles({ now, retentionDays: DEFAULT_RETENTION_DAYS, batchSize: 2 });
         expect(batch2).toEqual({ deletedCount: 1, hasMore: false });
 
         expect(await getArticleById('stale-unreferenced-1')).toBeNull();
         expect(await getArticleById('stale-unreferenced-2')).toBeNull();
         expect(await getArticleById('stale-unreferenced-3')).toBeNull();
-        expect(await getArticleById('within-15-days')).not.toBeNull();
+        expect(await getArticleById('within-7-days')).not.toBeNull();
         expect(await getArticleById('stale-bookmarked')).not.toBeNull();
         expect(await getArticleById('stale-history')).not.toBeNull();
         expect(await getArticleById('stale-offline')).not.toBeNull();

@@ -757,6 +757,48 @@ const fetchFromRSS = async (source, options = {}) => {
   }
 };
 
+// Fallback via Google News RSS when a source blocks both direct RSS and homepage scraping (e.g., Cloudflare 403)
+const fetchFromGoogleNewsFallback = async (source, options = {}) => {
+  const targetUrl = source.homepage || source.url;
+  if (!targetUrl) return [];
+  if (options.signal?.aborted) throw createAbortError();
+
+  let hostname;
+  try {
+    hostname = new URL(targetUrl).hostname.replace(/^www\./, '');
+  } catch {
+    return [];
+  }
+  if (!hostname) return [];
+
+  // Plain domain query (without `site:`) returns fresh indexed articles from Google News RSS
+  const googleRssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(hostname)}&hl=bn&gl=BD&ceid=BD:bn`;
+  try {
+    const text = await fetchFeedText(googleRssUrl, options);
+    if (!text || (!text.includes('<item') && !text.includes('<entry'))) {
+      return [];
+    }
+
+    const items = parseFeedXml(text, source, options).map((item) => {
+      // Strip Google News trailing " - Publisher Name" suffix from titles
+      const cleanTitle = item.title.replace(/\s+[-–—|]\s+[^-–—|]{2,40}$/, '').trim() || item.title;
+      return {
+        ...item,
+        title: cleanTitle,
+      };
+    });
+
+    if (items.length > 0) {
+      console.log(`✓ ${source.name}: ${items.length} news (Google News RSS fallback)`);
+    }
+    return items;
+  } catch (err) {
+    if (isAbortError(err) || options.signal?.aborted) throw createAbortError();
+    console.warn(`✗ ${source.name}: Google News fallback failed (${err?.message || err})`);
+    return [];
+  }
+};
+
 const fetchSource = async (source, options = {}) => {
   if (options.signal?.aborted) throw createAbortError();
   console.log(`Fetching ${source.name} from RSS and Homepage...`);
@@ -773,7 +815,15 @@ const fetchSource = async (source, options = {}) => {
   const homeItems = results[1].status === 'fulfilled' ? results[1].value : [];
 
   // Prefer RSS items first when merging so richer RSS summaries/dates win cleanly
-  const allItems = [...rssItems, ...homeItems];
+  let allItems = [...rssItems, ...homeItems];
+
+  // If both direct RSS and homepage failed (e.g., strict Cloudflare 403 like Somoy TV), fall back to Google News RSS
+  if (allItems.length === 0) {
+    const googleItems = await fetchFromGoogleNewsFallback(source, options);
+    if (googleItems.length > 0) {
+      allItems = googleItems;
+    }
+  }
   const uniqueItems = [];
   const seenLinks = new Map();
 
