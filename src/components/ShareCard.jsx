@@ -20,7 +20,8 @@ import {
     FOCAL_POSITIONS,
     parseHeadlineSegments,
     getHeadlineFontSize,
-    escapeCssUrl
+    escapeCssUrl,
+    resolveImageToDataUrl
 } from '../utils/photoCardUtils';
 import './ShareCard.css';
 
@@ -109,7 +110,7 @@ function PhotoCardSurface({
 
                 <div className="pc-editorial-media-wrap">
                     {hasUsableImage ? (
-                        <div className="pc-photo-box" style={photoStyle} />
+                        <div className="pc-photo-box" data-pc-photo="true" style={photoStyle} />
                     ) : (
                         <div className="pc-photo-fallback pc-photo-fallback--light">
                             <span>{source || 'বাংলার খবর'}</span>
@@ -167,7 +168,7 @@ function PhotoCardSurface({
 
                 <div className="pc-breaking-media-wrap">
                     {hasUsableImage ? (
-                        <div className="pc-photo-box" style={photoStyle} />
+                        <div className="pc-photo-box" data-pc-photo="true" style={photoStyle} />
                     ) : (
                         <div className="pc-photo-fallback pc-photo-fallback--dark">
                             <span>{source || 'বাংলার খবর'}</span>
@@ -202,7 +203,7 @@ function PhotoCardSurface({
                 }}
             >
                 {hasUsableImage && (
-                    <div className="pc-quote-bg-photo" style={photoStyle} aria-hidden="true" />
+                    <div className="pc-quote-bg-photo" data-pc-photo="true" style={photoStyle} aria-hidden="true" />
                 )}
                 <div className="pc-quote-bg-overlay" aria-hidden="true" />
                 <div className="pc-quote-frame">
@@ -250,7 +251,7 @@ function PhotoCardSurface({
             }}
         >
             {hasUsableImage ? (
-                <div className="pc-tv-bg-photo" style={photoStyle} />
+                <div className="pc-tv-bg-photo" data-pc-photo="true" style={photoStyle} />
             ) : (
                 <div className="pc-tv-bg-fallback" />
             )}
@@ -312,6 +313,8 @@ const ShareCard = ({ news, onClose }) => {
     const [showCategory, setShowCategory] = useState(true);
     const [showCta, setShowCta] = useState(true);
     const [imageBroken, setImageBroken] = useState(false);
+    const [exportImageUrl, setExportImageUrl] = useState(null);
+    const imageDataUrlPromiseRef = useRef(null);
 
     const [previewScale, setPreviewScale] = useState(0.65);
     const [exportingAction, setExportingAction] = useState(null); // 'download' | 'copy' | 'share' | null
@@ -342,13 +345,29 @@ const ShareCard = ({ news, onClose }) => {
         });
     }, [news?.isDateUnknown, pubDate]);
 
-    // Preload image to detect broken URLs cleanly
+    // Preload image to detect broken URLs cleanly and resolve into a CORS-safe data: URL for html2canvas
     useEffect(() => {
+        setExportImageUrl(null);
+        imageDataUrlPromiseRef.current = null;
+
         if (!image) {
             setImageBroken(false);
             return;
         }
         let cancelled = false;
+
+        // Kick off CORS-safe data: URL resolution in parallel (uses Tauri native HTTP or CORS proxy)
+        const dataUrlPromise = resolveImageToDataUrl(image)
+            .then((resolved) => {
+                if (!cancelled && resolved) {
+                    setExportImageUrl(resolved);
+                    setImageBroken(false);
+                }
+                return resolved;
+            })
+            .catch(() => null);
+        imageDataUrlPromiseRef.current = dataUrlPromise;
+
         const img = new window.Image();
         img.crossOrigin = 'anonymous';
         img.onload = () => {
@@ -361,7 +380,9 @@ const ShareCard = ({ news, onClose }) => {
                 if (!cancelled) setImageBroken(false);
             };
             fallbackImg.onerror = () => {
-                if (!cancelled) setImageBroken(true);
+                dataUrlPromise.then((resolved) => {
+                    if (!cancelled && !resolved) setImageBroken(true);
+                });
             };
             fallbackImg.src = image;
         };
@@ -422,6 +443,26 @@ const ShareCard = ({ news, onClose }) => {
             await document.fonts.ready;
         }
 
+        // Wait for CORS-safe local data: URL so html2canvas never drops cross-origin photos
+        let safePhotoUrl = exportImageUrl;
+        if (!safePhotoUrl && hasUsableImage && imageDataUrlPromiseRef.current) {
+            safePhotoUrl = await Promise.race([
+                imageDataUrlPromiseRef.current,
+                new Promise((resolve) => setTimeout(() => resolve(null), 6000))
+            ]);
+        }
+
+        // Pre-decode the resolved data: URL so html2canvas paints it reliably
+        if (safePhotoUrl && safePhotoUrl.startsWith('data:')) {
+            await new Promise((resolve) => {
+                const preload = new window.Image();
+                preload.onload = resolve;
+                preload.onerror = resolve;
+                preload.src = safePhotoUrl;
+                setTimeout(resolve, 600);
+            });
+        }
+
         // Ensure brand icon and any inline <img> inside exportRef are decoded
         const imgs = Array.from(exportRef.current.querySelectorAll('img'));
         await Promise.all(
@@ -438,7 +479,7 @@ const ShareCard = ({ news, onClose }) => {
         );
 
         const timeoutPromise = new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('কার্ড তৈরি করতে সময় বেশি লেগেছে')), 10000)
+            setTimeout(() => reject(new Error('কার্ড তৈরি করতে সময় বেশি লেগেছে')), 12000)
         );
 
         const bgColor = template === 'editorial-light' ? '#faf9f6' : '#0b1120';
@@ -450,9 +491,17 @@ const ShareCard = ({ news, onClose }) => {
             windowWidth: activeRatio.width,
             windowHeight: activeRatio.height,
             useCORS: true,
-            allowTaint: true,
+            allowTaint: false,
             backgroundColor: bgColor,
-            logging: false
+            logging: false,
+            onclone: (clonedDoc) => {
+                if (safePhotoUrl) {
+                    const photoEls = clonedDoc.querySelectorAll('[data-pc-photo="true"]');
+                    photoEls.forEach((el) => {
+                        el.style.backgroundImage = `url("${escapeCssUrl(safePhotoUrl)}")`;
+                    });
+                }
+            }
         });
 
         const canvas = await Promise.race([canvasPromise, timeoutPromise]);
@@ -467,7 +516,7 @@ const ShareCard = ({ news, onClose }) => {
                 reject(err);
             }
         });
-    }, [activeRatio.height, activeRatio.width, template]);
+    }, [activeRatio.height, activeRatio.width, exportImageUrl, hasUsableImage, template]);
 
     const saveBlobToDisk = useCallback(async (blob) => {
         const filename = `bangla-news-${template}-${ratioId}-${Date.now()}.png`;
@@ -571,7 +620,7 @@ const ShareCard = ({ news, onClose }) => {
         template,
         ratio: activeRatio,
         title,
-        imageUrl: image,
+        imageUrl: exportImageUrl || image,
         hasUsableImage,
         focalCssValue: activeFocal.cssValue,
         source,

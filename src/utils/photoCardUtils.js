@@ -93,3 +93,131 @@ export function getHeadlineFontSize(title, templateId, ratioId) {
 export function escapeCssUrl(url) {
     return String(url || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
+
+export function detectImageMimeType(bytes, headerType = '') {
+    if (bytes && bytes.length >= 12) {
+        if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+            return 'image/png';
+        }
+        if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+            return 'image/jpeg';
+        }
+        if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+            return 'image/gif';
+        }
+        if (
+            bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+            bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+        ) {
+            return 'image/webp';
+        }
+    }
+    const cleanHeader = String(headerType || '').split(';')[0].trim().toLowerCase();
+    if (cleanHeader.startsWith('image/')) {
+        return cleanHeader;
+    }
+    return 'image/jpeg';
+}
+
+export function bytesToDataUrl(bytes, mimeType = 'image/jpeg') {
+    const chunkSize = 0x8000;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+    }
+    return `data:${mimeType};base64,${btoa(binary)}`;
+}
+
+async function fetchImageBytesAsDataUrl(fetchFn, url, fetchOptions = {}, timeoutMs = 7000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const response = await fetchFn(url, {
+            ...fetchOptions,
+            signal: controller.signal
+        });
+        if (!response || !response.ok) return null;
+        const buffer = await response.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        if (bytes.length < 64) return null;
+        const contentType = response.headers?.get?.('content-type') || '';
+        // Reject HTML error pages returned by proxies/CDNs
+        if (contentType.toLowerCase().includes('text/html')) return null;
+        const mimeType = detectImageMimeType(bytes, contentType);
+        return bytesToDataUrl(bytes, mimeType);
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/**
+ * Resolves a remote news image URL into a CORS-safe local `data:` URL so
+ * `html2canvas` never drops or blanks the photo when exporting PNGs.
+ * Uses Tauri's native HTTP client when running in the desktop app, and
+ * falls back to CORS fetch + CORS image proxies in web browsers.
+ */
+export async function resolveImageToDataUrl(imageUrl) {
+    if (!imageUrl || typeof imageUrl !== 'string') return null;
+    const trimmed = imageUrl.trim();
+    if (!trimmed) return null;
+
+    // Already local/inline (data:, blob:, or same-origin relative path)
+    if (trimmed.startsWith('data:') || trimmed.startsWith('blob:') || trimmed.startsWith('/')) {
+        return trimmed;
+    }
+
+    if (!/^https?:\/\//i.test(trimmed)) {
+        return trimmed;
+    }
+
+    // 1. Tauri native HTTP bypasses browser CORS completely
+    if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__) {
+        try {
+            const { fetch: tauriFetch } = await import('@tauri-apps/plugin-http');
+            const dataUrl = await fetchImageBytesAsDataUrl(
+                tauriFetch,
+                trimmed,
+                {
+                    method: 'GET',
+                    headers: {
+                        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
+                    }
+                },
+                8000
+            );
+            if (dataUrl) return dataUrl;
+        } catch {
+            // Fall through to browser/proxy strategies
+        }
+    }
+
+    const fetchFn = (typeof window !== 'undefined' && typeof window.fetch === 'function')
+        ? window.fetch.bind(window)
+        : globalThis.fetch;
+
+    if (typeof fetchFn !== 'function') return null;
+
+    // 2. Direct CORS fetch (works for CDNs that send Access-Control-Allow-Origin)
+    const directDataUrl = await fetchImageBytesAsDataUrl(
+        fetchFn,
+        trimmed,
+        { mode: 'cors' },
+        4500
+    );
+    if (directDataUrl) return directDataUrl;
+
+    // 3. CORS-enabled image proxies for web browser fallback
+    const proxyUrls = [
+        `https://wsrv.nl/?url=${encodeURIComponent(trimmed)}&output=png`,
+        `https://corsproxy.io/?${encodeURIComponent(trimmed)}`
+    ];
+
+    for (const proxyUrl of proxyUrls) {
+        const proxied = await fetchImageBytesAsDataUrl(fetchFn, proxyUrl, { mode: 'cors' }, 6000);
+        if (proxied) return proxied;
+    }
+
+    return null;
+}

@@ -4,7 +4,8 @@ import { render, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import ShareCard from './ShareCard';
 import {
     parseHeadlineSegments,
-    getHeadlineFontSize
+    getHeadlineFontSize,
+    resolveImageToDataUrl
 } from '../utils/photoCardUtils';
 
 const mockCanvasToBlob = vi.fn((cb) => {
@@ -143,5 +144,27 @@ describe('ShareCard Studio', () => {
         expect(options.height).toBe(540);
 
         expect(await findByText(/সফলভাবে সংরক্ষণ করা হয়েছে/)).not.toBeNull();
+    });
+
+    it('inlines remote images into a CORS-safe data: URL so html2canvas never blanks the photo', async () => {
+        // Fake 80-byte PNG payload (starts with PNG magic header)
+        const fakePng = new Uint8Array(80);
+        fakePng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+            if (String(url).startsWith('https://cdn.kalbela.com/')) {
+                // Simulate browser CORS failure on direct fetch
+                throw new TypeError('Failed to fetch');
+            }
+            return {
+                ok: true,
+                headers: { get: () => 'image/png' },
+                arrayBuffer: async () => fakePng.buffer
+            };
+        });
+
+        const dataUrl = await resolveImageToDataUrl('https://cdn.kalbela.com/photo.jpg');
+        expect(dataUrl).toMatch(/^data:image\/png;base64,/);
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
     });
 });
