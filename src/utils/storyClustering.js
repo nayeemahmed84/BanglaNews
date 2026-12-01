@@ -496,24 +496,55 @@ export function clusterArticles(articles, thresholdOrOptions = DEFAULT_CLUSTER_T
 }
 
 /**
- * Finds newly arrived unread articles that cluster with a story the user has
- * already read, so they can be automatically marked as read instead of
- * flipping an already-read story card back to unread.
+ * Finds unread articles that should be automatically marked as read because they
+ * belong to a story cluster the user has already read:
+ * 1. Any unread member of a read cluster that received at least one newly arrived
+ *    article (covering both the new arrival itself and any unread siblings that
+ *    merged into the cluster with it).
+ * 2. Any unread member that newly merged into a read cluster compared to `prevArticles`
+ *    (e.g., due to cluster centroid / IDF updates on refresh).
+ *
+ * Does NOT auto-mark already-present unread siblings when neither a new arrival
+ * nor a cluster merge occurred (so manually reading 1 source in an existing cluster
+ * still lets the user inspect the other sources if they wish).
  *
  * @param {Array} articles - Full merged article list
  * @param {Set<string>} readIds - Already-read article IDs
  * @param {Set<string>} newlyArrivedIds - IDs of articles that just arrived in this refresh/fetch
- * @param {Object} [options] - Optional clustering options
- * @returns {Array} Newly arrived articles to auto-mark as read
+ * @param {Object} [options] - Optional clustering options (supports `prevArticles`)
+ * @returns {Array} Unread articles to auto-mark as read
  */
 export function findNewlyArrivedRelatedReadArticles(articles, readIds, newlyArrivedIds, options = {}) {
     if (!Array.isArray(articles) || articles.length < 2) return [];
     const readSet = readIds instanceof Set ? readIds : new Set(readIds || []);
     const arrivalSet = newlyArrivedIds instanceof Set ? newlyArrivedIds : new Set(newlyArrivedIds || []);
-    if (readSet.size === 0 || arrivalSet.size === 0) return [];
+    if (readSet.size === 0) return [];
 
-    const clusters = clusterArticles(articles, options);
+    const { prevArticles = null, ...clusterOptions } = options || {};
+    const hasPrevSnapshot = Array.isArray(prevArticles) && prevArticles.length > 0;
+    if (arrivalSet.size === 0 && !hasPrevSnapshot) return [];
+
+    // Track which unread article IDs were ALREADY clustered with a read article before this refresh
+    let previouslyInReadCluster = null;
+    if (hasPrevSnapshot) {
+        previouslyInReadCluster = new Set();
+        const prevClusters = clusterArticles(prevArticles, clusterOptions);
+        for (const cluster of prevClusters) {
+            if (!cluster.isCluster) continue;
+            const members = [cluster.primary, ...(cluster.related || [])].filter(Boolean);
+            const hadRead = members.some((article) => article?.id && readSet.has(article.id));
+            if (!hadRead) continue;
+            for (const article of members) {
+                if (article?.id && !readSet.has(article.id)) {
+                    previouslyInReadCluster.add(article.id);
+                }
+            }
+        }
+    }
+
+    const clusters = clusterArticles(articles, clusterOptions);
     const toAutoRead = [];
+    const seenAutoReadIds = new Set();
 
     for (const cluster of clusters) {
         if (!cluster.isCluster) continue;
@@ -521,8 +552,17 @@ export function findNewlyArrivedRelatedReadArticles(articles, readIds, newlyArri
         const hasAlreadyRead = members.some((article) => article?.id && readSet.has(article.id));
         if (!hasAlreadyRead) continue;
 
+        const hasNewArrivalInCluster = members.some((article) => article?.id && arrivalSet.has(article.id));
+
         for (const article of members) {
-            if (article?.id && !readSet.has(article.id) && arrivalSet.has(article.id)) {
+            if (!article?.id || readSet.has(article.id) || seenAutoReadIds.has(article.id)) continue;
+
+            const isNewArrival = arrivalSet.has(article.id);
+            const newlyMergedIntoReadCluster =
+                previouslyInReadCluster !== null && !previouslyInReadCluster.has(article.id);
+
+            if (isNewArrival || hasNewArrivalInCluster || newlyMergedIntoReadCluster) {
+                seenAutoReadIds.add(article.id);
                 toAutoRead.push(article);
             }
         }

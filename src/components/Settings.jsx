@@ -40,6 +40,11 @@ import {
     LARGE_BACKUP_THRESHOLD_BYTES
 } from '../services/backupService';
 import { DEFAULT_CATEGORY_OPTIONS, normalizeCategoryId } from '../utils/categories';
+import {
+    getPreference,
+    setPreference,
+    PREFERENCE_KEYS
+} from '../services/database/repositories/preferencesRepository';
 import './Settings.css';
 
 const DEFAULT_SETTINGS = {
@@ -80,6 +85,8 @@ const getFetchModeMeta = (source) => {
     return { className: 'scrape', label: 'Web', title: 'ওয়েব স্ক্র্যাপিং', icon: 'web' };
 };
 
+const VALID_SETTINGS_TABS = new Set(['sources', 'appearance', 'behavior', 'data']);
+
 const Settings = ({
     isOpen,
     onClose,
@@ -90,6 +97,31 @@ const Settings = ({
     onSourcesAdded
 }) => {
     const [activeTab, setActiveTab] = useState('sources');
+    const tabChangedByUserRef = useRef(false);
+
+    useEffect(() => {
+        let cancelled = false;
+        (async () => {
+            try {
+                const savedTab = await getPreference(PREFERENCE_KEYS.SETTINGS_ACTIVE_TAB, null);
+                if (!cancelled && !tabChangedByUserRef.current && typeof savedTab === 'string' && VALID_SETTINGS_TABS.has(savedTab)) {
+                    setActiveTab(savedTab);
+                }
+            } catch {
+                // Non-fatal
+            }
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, []);
+
+    const handleTabChange = (nextTab) => {
+        if (!VALID_SETTINGS_TABS.has(nextTab)) return;
+        tabChangedByUserRef.current = true;
+        setActiveTab(nextTab);
+        setPreference(PREFERENCE_KEYS.SETTINGS_ACTIVE_TAB, nextTab).catch(() => {});
+    };
     const [settings, setSettings] = useState(currentSettings || DEFAULT_SETTINGS);
     const [showResetConfirm, setShowResetConfirm] = useState(false);
 
@@ -749,25 +781,25 @@ const Settings = ({
                 <div className="settings-tabs">
                     <button
                         className={`tab-btn ${activeTab === 'sources' ? 'active' : ''}`}
-                        onClick={() => setActiveTab('sources')}
+                        onClick={() => handleTabChange('sources')}
                     >
                         সংবাদ উৎস
                     </button>
                     <button
                         className={`tab-btn ${activeTab === 'appearance' ? 'active' : ''}`}
-                        onClick={() => setActiveTab('appearance')}
+                        onClick={() => handleTabChange('appearance')}
                     >
                         চেহারা
                     </button>
                     <button
                         className={`tab-btn ${activeTab === 'behavior' ? 'active' : ''}`}
-                        onClick={() => setActiveTab('behavior')}
+                        onClick={() => handleTabChange('behavior')}
                     >
                         আচরণ
                     </button>
                     <button
                         className={`tab-btn ${activeTab === 'data' ? 'active' : ''}`}
-                        onClick={() => setActiveTab('data')}
+                        onClick={() => handleTabChange('data')}
                     >
                         ডেটা
                     </button>

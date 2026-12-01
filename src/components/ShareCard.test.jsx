@@ -2,6 +2,7 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import ShareCard from './ShareCard';
+import { setupTestDatabase, teardownTestDatabase } from '../services/database/testHelpers';
 import {
     parseHeadlineSegments,
     getHeadlineFontSize,
@@ -166,5 +167,37 @@ describe('ShareCard Studio', () => {
         const dataUrl = await resolveImageToDataUrl('https://cdn.kalbela.com/photo.jpg');
         expect(dataUrl).toMatch(/^data:image\/png;base64,/);
         expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('remembers Photo Card Studio template, ratio, focal point, and toggles across reopen', async () => {
+        await setupTestDatabase();
+        try {
+            const first = render(<ShareCard news={sampleNews} onClose={() => {}} />);
+
+            fireEvent.click(first.getByRole('radio', { name: /সম্পাদকীয়/ }));
+            fireEvent.click(first.getByRole('radio', { name: /৪:৫ পোর্ট্রেট/ }));
+            fireEvent.click(first.getByRole('radio', { name: /নিচে/ }));
+            fireEvent.click(first.getByRole('button', { name: /হাইলাইট/ }));
+            fireEvent.click(first.getByRole('button', { name: /ফুটার বার্তা/ }));
+
+            await waitFor(() => {
+                expect(first.container.querySelector('.pc-tpl-editorial')).not.toBeNull();
+                expect(first.container.querySelector('.pc-ratio-portrait')).not.toBeNull();
+            });
+            first.unmount();
+
+            // Reopen Photo Card Studio on a different article — all choices should be restored
+            const second = render(<ShareCard news={sampleNews} onClose={() => {}} />);
+            await waitFor(() => {
+                expect(second.container.querySelector('.pc-tpl-editorial')).not.toBeNull();
+                expect(second.container.querySelector('.pc-ratio-portrait')).not.toBeNull();
+                expect(second.getByRole('radio', { name: /নিচে/ }).getAttribute('aria-checked')).toBe('true');
+                expect(second.getByRole('button', { name: /হাইলাইট/ }).getAttribute('aria-pressed')).toBe('false');
+                expect(second.getByRole('button', { name: /ফুটার বার্তা/ }).getAttribute('aria-pressed')).toBe('false');
+                expect(second.getByRole('button', { name: /ক্যাটাগরি/ }).getAttribute('aria-pressed')).toBe('true');
+            });
+        } finally {
+            await teardownTestDatabase();
+        }
     });
 });

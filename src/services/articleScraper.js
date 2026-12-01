@@ -109,6 +109,7 @@ const GENERIC_SELECTORS = [
 const JUNK_SELECTORS = [
     'script', 'style', 'nav', 'footer', 'aside', 'noscript', 'iframe', 'form', 'button',
     '.sidebar', '.advertisement', '.ad', '.ads', '.ad-container', '.ad-wrapper',
+    '.inline-ad', '.ad-slot', '.ad-unit', '.ad-box', '.ad-label', '.ad-banner',
     '.social-share', '.share-buttons', '.share-box',
     '.related-news', '.related-articles', '.more-news', '.most-read',
     '.comments', '.comment-section', '#disqus_thread', '.author-bio',
@@ -654,7 +655,7 @@ const extractReadabilityArticle = async (html, url) => {
         const safePreClean = [
             'script', 'style', 'noscript', 'iframe', 'footer', 'nav', 'aside', 'header',
             '.footer', '#footer', '[role="contentinfo"]', '[role="navigation"]', '[role="complementary"]',
-            '.advertisement', '.adsbygoogle', '.google-ads', '.outbrain', '.taboola',
+            '.advertisement', '.inline-ad', '.ad-slot', '.ad-unit', '.ad-box', '.ad-label', '.adsbygoogle', '.google-ads', '.outbrain', '.taboola',
             '.related-news', '.social-share', '.jeg_ad', '.jeg_ad_section',
             '[data-testid="recommendations"]', '[data-testid="top-stories"]',
             '[data-testid="related-content"]', '[data-component="advertisement"]',
@@ -865,8 +866,10 @@ const deduplicateImages = (html, leadImageUrl, sourceId) => {
     return modified ? doc.body.innerHTML : html;
 };
 
-const PROMO_HREF_REGEX = /(news\.google\.com|whatsapp\.com\/channel|t\.me\/|youtube\.com\/(@|channel|c\/)|facebook\.com\/sharer|twitter\.com\/intent|play\.google\.com\/store|apps\.apple\.com)/i;
+const PROMO_HREF_REGEX = /(news\.google\.com|whatsapp\.com\/channel|t\.me\/|youtube\.com\/(@|channel|c\/)|facebook\.com\/sharer|twitter\.com\/intent|play\.google\.com\/store|apps\.apple\.com|onelink\.to\/|doubleclick\.net|googlesyndication\.com|googleadservices\.com|adservice\.google\.|[?&]utm_medium=(?:banner|display|cpc|ad|sponsored)(?:&|$))/i;
 const PROMO_IMG_REGEX = /(google[-_ ]?news|follow[-_ ]?us|whatsapp[-_ ]?channel|subscribe[-_ ]?(now|btn|banner)|download[-_ ]?app|app[-_ ]?banner)/i;
+const AD_IMG_ALT_REGEX = /^(?:বিজ্ঞাপন|advertisement|ad\s*banner|sponsored(?:\s+content)?|স্পন্সরড|ads?)$/i;
+const AD_IMG_SRC_REGEX = /(?:\/(?:advertisements?|adverts?|ads|ad[-_](?:banners?|slots?|units?|creatives?|images?)|sponsored[-_]?ads?)\/|\/gdn[-_]|(?:^|[-_/])(?:300x250|728x90|320x50|320x100|160x600|300x600|970x90|970x250|468x60|250x250)(?:\.(?:gif|jpe?g|png|webp|svg)|[-_?]|$))/i;
 
 // Headings that signal the end of the article body (everything from here onward is sidebar/footer noise)
 const TRAILING_CUTOFF_REGEX = new RegExp(
@@ -969,8 +972,19 @@ export const cleanArticleDom = (html, options = {}) => {
     });
 
     Array.from(root.querySelectorAll('img')).forEach((img) => {
-        const combined = `${img.getAttribute('src') || ''} ${img.getAttribute('alt') || ''} ${img.getAttribute('title') || ''}`;
-        if (PROMO_IMG_REGEX.test(combined)) {
+        if (!root.contains(img)) return;
+        const src = img.getAttribute('src') || '';
+        const srcset = img.getAttribute('srcset') || '';
+        const alt = normalizeBanglaText(img.getAttribute('alt') || '');
+        const titleAttr = normalizeBanglaText(img.getAttribute('title') || '');
+        const combined = `${src} ${alt} ${titleAttr}`;
+        const isPromoOrAd =
+            PROMO_IMG_REGEX.test(combined) ||
+            AD_IMG_ALT_REGEX.test(alt) ||
+            AD_IMG_ALT_REGEX.test(titleAttr) ||
+            AD_IMG_SRC_REGEX.test(src) ||
+            AD_IMG_SRC_REGEX.test(srcset);
+        if (isPromoOrAd) {
             const wrapper = img.closest('a, figure') || img;
             const parent = wrapper.parentElement;
             wrapper.remove();

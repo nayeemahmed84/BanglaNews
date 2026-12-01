@@ -102,15 +102,47 @@ function normalizeParams(params) {
     return params.map((value) => (value === undefined ? null : value));
 }
 
+function formatErrorDetail(err) {
+    if (err instanceof Error && err.message) {
+        return err.message;
+    }
+    if (typeof err === 'string' && err.length > 0) {
+        return err;
+    }
+    if (err && typeof err === 'object' && typeof err.message === 'string' && err.message.length > 0) {
+        return err.message;
+    }
+    return String(err || 'unknown error');
+}
+
 async function defaultLoadTauriDatabase(dbUrl) {
-    const mod = await import('@tauri-apps/plugin-sql');
-    const Database = mod.default ?? mod;
-    return Database.load(dbUrl);
+    const { invoke } = await import('@tauri-apps/api/core');
+    const openedDb = await invoke('sqlite_open', { db: dbUrl });
+    return {
+        execute(query, bindValues = []) {
+            return invoke('sqlite_execute', {
+                db: openedDb,
+                query,
+                values: bindValues ?? [],
+            });
+        },
+        select(query, bindValues = []) {
+            return invoke('sqlite_select', {
+                db: openedDb,
+                query,
+                values: bindValues ?? [],
+            });
+        },
+        close() {
+            return invoke('sqlite_close', { db: openedDb });
+        },
+    };
 }
 
 /**
- * Tauri desktop SQLite adapter backed by @tauri-apps/plugin-sql.
- * Serializes transactions and writes so BEGIN/COMMIT/ROLLBACK cannot interleave.
+ * Tauri desktop SQLite adapter backed by the app's single-connection Rust SQLite
+ * commands (so BEGIN IMMEDIATE / COMMIT / ROLLBACK always run on one connection).
+ * Serializes transactions and writes so statements cannot interleave.
  */
 export async function createTauriSqlAdapter(options = {}) {
     const dbUrl = options.dbUrl ?? TAURI_DB_URL;
@@ -136,7 +168,7 @@ export async function createTauriSqlAdapter(options = {}) {
         } catch {
             // ignore close error
         }
-        const detail = err?.message || String(err || 'unknown error');
+        const detail = formatErrorDetail(err);
         throw new DatabaseError(`Failed to configure Tauri SQLite pragmas: ${detail}`, {
             code: 'DB_INIT_FAILED',
             cause: err,
@@ -171,7 +203,7 @@ export async function createTauriSqlAdapter(options = {}) {
                 lastInsertId: res?.lastInsertId,
             };
         } catch (err) {
-            throw new DatabaseError(`SQLite execute failed: ${err.message}`, {
+            throw new DatabaseError(`SQLite execute failed: ${formatErrorDetail(err)}`, {
                 code: 'DB_EXECUTE_FAILED',
                 cause: err,
             });
@@ -186,7 +218,7 @@ export async function createTauriSqlAdapter(options = {}) {
             const rows = await rawDb.select(translated, bound);
             return Array.isArray(rows) ? rows : [];
         } catch (err) {
-            throw new DatabaseError(`SQLite select failed: ${err.message}`, {
+            throw new DatabaseError(`SQLite select failed: ${formatErrorDetail(err)}`, {
                 code: 'DB_QUERY_FAILED',
                 cause: err,
             });

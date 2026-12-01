@@ -282,4 +282,32 @@ describe('SQLite foundation (Action 1)', () => {
             await tauriAdapter.close();
         }
     });
+
+    it('preserves string IPC error messages in Tauri SQL adapter', async () => {
+        const tauriAdapter = await createTauriSqlAdapter({
+            loadDatabase: async () => ({
+                async execute(sql) {
+                    if (sql.startsWith('PRAGMA')) return { rowsAffected: 0, lastInsertId: 0 };
+                    throw 'database is locked';
+                },
+                async select() {
+                    throw 'no such table: missing';
+                },
+                async close() {
+                    return true;
+                },
+            }),
+        });
+
+        try {
+            await expect(tauriAdapter.execute('INSERT INTO t VALUES (1)')).rejects.toThrow(
+                'SQLite execute failed: database is locked'
+            );
+            await expect(tauriAdapter.select('SELECT * FROM missing')).rejects.toThrow(
+                'SQLite select failed: no such table: missing'
+            );
+        } finally {
+            await tauriAdapter.close();
+        }
+    });
 });

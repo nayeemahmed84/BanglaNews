@@ -119,6 +119,7 @@ const IMPRINT_AND_MASTHEAD_SIGNALS = [
 const PHONE_NUMBER_REGEX = /(?:\+?\s*[৮8]{2}\s*[০0]?\s*[১২৩৪৫৬৭৮৯1-9][\s\-০-৯0-9]{6,13}|(?:^|[^\d০-৯])[০0][১1][৩-৯3-9][\s\-]?[০-৯0-9]{4}[\s\-]?[০-৯0-9]{4}(?:[^\d০-৯]|$))/g;
 const ADDRESS_MARKER_REGEX = /(?:সিটি\s*কমপ্লেক্স|রহিম\s*স্কয়ার|সার্কুলার\s*রোড|প্রিন্টিং\s*প্রেস|মতিঝিল|কাওরান\s*বাজার|কারওয়ান\s*বাজার|বসুন্ধরা\s*আবাসিক|সেগুনবাগিচা|নিউমার্কেট|বাণিজ্যিক\s*এলাকা|ঢাকা[\s\-–]*[১০-৯10-9]{4})/gi;
 const SHORT_CREDIT_LINE_REGEX = /^(?:(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|ক্রীড়া\s*প্রতিবেদক|বিনোদন\s*ডেস্ক|আন্তর্জাতিক\s*ডেস্ক)(?:\s*[,।|–-]\s*[\u0980-\u09FF\w.\s]{0,30})?$|[\u0980-\u09FF]{1,5}\s*\/\s*[\u0980-\u09FF]{1,5}(?:\s*\/\s*[\u0980-\u09FF]{1,5})?$|প্রকাশ(?:িত)?\s*:\s*[০-৯0-9\s,:\-–/]+$|আপডেট\s*:\s*[০-৯0-9\s,:\-–/]+$)/i;
+const STANDALONE_AD_LABEL_REGEX = /^(?:[\[\(\-–—•|]*\s*)?(?:বিজ্ঞাপন|advertisement|sponsored(?:\s+content)?|স্পন্সরড|ads?)(?:\s*[:\-–—•|\]\)]*)?$/i;
 
 // Positive journalistic prose signals (attribution verbs, reporting phrases, quoted speech)
 const JOURNALISTIC_VERB_REGEX = /(?:বলেন|জানান|জানিয়েছেন|উল্লেখ\s*করেন|বলা\s*হয়|জানা\s*গেছে|অভিযোগ\s*করেন|দাবি\s*করেন|নিশ্চিত\s*করেছেন|জানানো\s*হয়েছে|ঘোষণা\s*করেছেন|ব্যাখ্যা\s*করেন|জানিয়েছে|হয়েছে|করেছে|করেন|রয়েছে|said|told|reported|according\s+to|stated|announced|confirmed)/i;
@@ -194,6 +195,17 @@ export const classifyTextBlock = (rawText, options = {}) => {
                 reasons: ['learned-fingerprint'],
             };
         }
+    }
+
+    // Standalone in-article ad-slot labels (e.g. "বিজ্ঞাপন", "Advertisement", "Sponsored")
+    if (text.length <= 32 && STANDALONE_AD_LABEL_REGEX.test(text)) {
+        return {
+            score: 4.5,
+            proseScore: 0,
+            isBoilerplate: true,
+            isSuspect: true,
+            reasons: ['ad-slot-label'],
+        };
     }
 
     // 1. Semantic pattern hits
@@ -380,6 +392,30 @@ export const stripBoilerplateBlocksFromRoot = (root, options = {}) => {
             el.remove();
         }
     }
+
+    // Also strip standalone inline ad-slot labels (e.g. <span>বিজ্ঞাপন</span>, <small>Advertisement</small>)
+    // and any wrapper element left empty after removing them.
+    Array.from(root.querySelectorAll('span, small, label, strong, b, em, i, h5, h6')).forEach((el) => {
+        if (!root.contains(el)) return;
+        if (el.querySelector('img, video, audio, table, figure')) return;
+        const text = normalizeBanglaText(el.textContent);
+        if (text && text.length <= 32 && STANDALONE_AD_LABEL_REGEX.test(text)) {
+            let parent = el.parentElement;
+            el.remove();
+            while (parent && parent !== root) {
+                if (
+                    !normalizeBanglaText(parent.textContent) &&
+                    !parent.querySelector('img, video, audio, table, figure')
+                ) {
+                    const nextParent = parent.parentElement;
+                    parent.remove();
+                    parent = nextParent;
+                } else {
+                    break;
+                }
+            }
+        }
+    });
 };
 
 /**

@@ -5,6 +5,8 @@ export const PREFERENCE_KEYS = Object.freeze({
     APP_SETTINGS: APP_SETTINGS_KEY,
     VIEW_MODE: 'view_mode',
     NEWS_FONT_SIZE: 'news_font_size',
+    PHOTO_CARD_PREFS: 'photo_card_prefs',
+    SETTINGS_ACTIVE_TAB: 'settings_active_tab',
     WEATHER_LOCATION_CONSENT: 'weather_location_consent',
     LAST_VISIT_TIME: 'last_visit_time',
     LEGACY_USER_DATA_MIGRATED: '__migration_legacy_user_data_v1',

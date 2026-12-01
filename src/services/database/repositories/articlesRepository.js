@@ -20,8 +20,8 @@ function articleToRow(article, now) {
                 ? article.pubDate
                 : null;
     const isDateUnknown = article.isDateUnknown ? 1 : 0;
-    const cachedAt = typeof article.cachedAt === 'number' ? article.cachedAt : now;
-    const fetchedAt = typeof article.fetchedAt === 'number' ? article.fetchedAt : cachedAt;
+    const cachedAt = Number.isFinite(article.cachedAt) ? article.cachedAt : now;
+    const fetchedAt = Number.isFinite(article.fetchedAt) ? article.fetchedAt : cachedAt;
     const lastSeenAt = now;
 
     const payload = {

@@ -15,6 +15,11 @@ import {
 import { parsePublicationDate, UNKNOWN_DATE_LABEL } from '../utils/dateUtils';
 import { useModalFocusTrap } from '../utils/useModalFocusTrap';
 import {
+    getPreference,
+    setPreference,
+    PREFERENCE_KEYS
+} from '../services/database/repositories/preferencesRepository';
+import {
     PHOTO_CARD_TEMPLATES,
     ASPECT_RATIOS,
     FOCAL_POSITIONS,
@@ -315,6 +320,112 @@ const ShareCard = ({ news, onClose }) => {
     const [imageBroken, setImageBroken] = useState(false);
     const [exportImageUrl, setExportImageUrl] = useState(null);
     const imageDataUrlPromiseRef = useRef(null);
+    const userModifiedPrefsRef = useRef(false);
+    const latestPrefsRef = useRef({
+        template: image ? 'tv-dark' : 'quote-card',
+        ratioId: 'square',
+        focalId: 'top',
+        highlightEnabled: true,
+        showCategory: true,
+        showCta: true
+    });
+
+    // Hydrate saved Photo Card Studio preferences from SQLite on open
+    useEffect(() => {
+        let cancelled = false;
+        (async () => {
+            try {
+                const saved = await getPreference(PREFERENCE_KEYS.PHOTO_CARD_PREFS, null);
+                if (cancelled || userModifiedPrefsRef.current || !saved || typeof saved !== 'object') {
+                    return;
+                }
+
+                const validTemplateIds = new Set(PHOTO_CARD_TEMPLATES.map((t) => t.id));
+                const validRatioIds = new Set(ASPECT_RATIOS.map((r) => r.id));
+                const validFocalIds = new Set(FOCAL_POSITIONS.map((f) => f.id));
+
+                const next = { ...latestPrefsRef.current };
+                if (typeof saved.template === 'string' && validTemplateIds.has(saved.template)) {
+                    next.template = saved.template;
+                    setTemplate(saved.template);
+                }
+                if (typeof saved.ratioId === 'string' && validRatioIds.has(saved.ratioId)) {
+                    next.ratioId = saved.ratioId;
+                    setRatioId(saved.ratioId);
+                }
+                if (typeof saved.focalId === 'string' && validFocalIds.has(saved.focalId)) {
+                    next.focalId = saved.focalId;
+                    setFocalId(saved.focalId);
+                }
+                if (typeof saved.highlightEnabled === 'boolean') {
+                    next.highlightEnabled = saved.highlightEnabled;
+                    setHighlightEnabled(saved.highlightEnabled);
+                }
+                if (typeof saved.showCategory === 'boolean') {
+                    next.showCategory = saved.showCategory;
+                    setShowCategory(saved.showCategory);
+                }
+                if (typeof saved.showCta === 'boolean') {
+                    next.showCta = saved.showCta;
+                    setShowCta(saved.showCta);
+                }
+                latestPrefsRef.current = next;
+            } catch {
+                // Non-fatal: keep defaults if preferences storage is unavailable
+            }
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, []);
+
+    const persistPhotoCardPrefs = useCallback((patch) => {
+        userModifiedPrefsRef.current = true;
+        const next = { ...latestPrefsRef.current, ...patch };
+        latestPrefsRef.current = next;
+        setPreference(PREFERENCE_KEYS.PHOTO_CARD_PREFS, next).catch((err) => {
+            console.warn('Failed to persist Photo Card preferences:', err);
+        });
+    }, []);
+
+    const handleTemplateChange = useCallback((nextTemplate) => {
+        setTemplate(nextTemplate);
+        persistPhotoCardPrefs({ template: nextTemplate });
+    }, [persistPhotoCardPrefs]);
+
+    const handleRatioChange = useCallback((nextRatioId) => {
+        setRatioId(nextRatioId);
+        persistPhotoCardPrefs({ ratioId: nextRatioId });
+    }, [persistPhotoCardPrefs]);
+
+    const handleFocalChange = useCallback((nextFocalId) => {
+        setFocalId(nextFocalId);
+        persistPhotoCardPrefs({ focalId: nextFocalId });
+    }, [persistPhotoCardPrefs]);
+
+    const handleToggleHighlight = useCallback(() => {
+        setHighlightEnabled((prev) => {
+            const next = !prev;
+            persistPhotoCardPrefs({ highlightEnabled: next });
+            return next;
+        });
+    }, [persistPhotoCardPrefs]);
+
+    const handleToggleCategory = useCallback(() => {
+        setShowCategory((prev) => {
+            const next = !prev;
+            persistPhotoCardPrefs({ showCategory: next });
+            return next;
+        });
+    }, [persistPhotoCardPrefs]);
+
+    const handleToggleCta = useCallback(() => {
+        setShowCta((prev) => {
+            const next = !prev;
+            persistPhotoCardPrefs({ showCta: next });
+            return next;
+        });
+    }, [persistPhotoCardPrefs]);
 
     const [previewScale, setPreviewScale] = useState(0.65);
     const [exportingAction, setExportingAction] = useState(null); // 'download' | 'copy' | 'share' | null
@@ -709,7 +820,7 @@ const ShareCard = ({ news, onClose }) => {
                                         role="radio"
                                         aria-checked={template === tpl.id}
                                         className={`sc-template-btn ${template === tpl.id ? 'active' : ''}`}
-                                        onClick={() => setTemplate(tpl.id)}
+                                        onClick={() => handleTemplateChange(tpl.id)}
                                     >
                                         <span className="sc-template-name">{tpl.label}</span>
                                         <span className="sc-template-desc">{tpl.description}</span>
@@ -729,7 +840,7 @@ const ShareCard = ({ news, onClose }) => {
                                         role="radio"
                                         aria-checked={ratioId === ratio.id}
                                         className={`sc-seg-btn ${ratioId === ratio.id ? 'active' : ''}`}
-                                        onClick={() => setRatioId(ratio.id)}
+                                        onClick={() => handleRatioChange(ratio.id)}
                                     >
                                         {ratio.label}
                                     </button>
@@ -749,7 +860,7 @@ const ShareCard = ({ news, onClose }) => {
                                             role="radio"
                                             aria-checked={focalId === pos.id}
                                             className={`sc-seg-btn ${focalId === pos.id ? 'active' : ''}`}
-                                            onClick={() => setFocalId(pos.id)}
+                                            onClick={() => handleFocalChange(pos.id)}
                                         >
                                             {pos.label}
                                         </button>
@@ -766,7 +877,7 @@ const ShareCard = ({ news, onClose }) => {
                                     type="button"
                                     aria-pressed={highlightEnabled}
                                     className={`sc-chip-toggle ${highlightEnabled ? 'active' : ''}`}
-                                    onClick={() => setHighlightEnabled((v) => !v)}
+                                    onClick={handleToggleHighlight}
                                 >
                                     <Sparkles size={14} />
                                     <span>হাইলাইট</span>
@@ -775,7 +886,7 @@ const ShareCard = ({ news, onClose }) => {
                                     type="button"
                                     aria-pressed={showCategory}
                                     className={`sc-chip-toggle ${showCategory ? 'active' : ''}`}
-                                    onClick={() => setShowCategory((v) => !v)}
+                                    onClick={handleToggleCategory}
                                 >
                                     <span>ক্যাটাগরি</span>
                                 </button>
@@ -783,7 +894,7 @@ const ShareCard = ({ news, onClose }) => {
                                     type="button"
                                     aria-pressed={showCta}
                                     className={`sc-chip-toggle ${showCta ? 'active' : ''}`}
-                                    onClick={() => setShowCta((v) => !v)}
+                                    onClick={handleToggleCta}
                                 >
                                     <span>ফুটার বার্তা</span>
                                 </button>

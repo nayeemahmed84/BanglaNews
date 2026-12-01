@@ -186,32 +186,49 @@ function App() {
     }
   }, []);
 
-  // Handle settings changes (persists to SQLite before updating durable UI state)
-  const handleSettingsChange = useCallback(async (newSettings) => {
-    const merged = { ...settings, ...newSettings };
-    try {
-      await saveSettings(merged);
-      setSettings(merged);
+  // Handle settings changes (serialized write queue so rapid slider/toggle changes never overwrite each other)
+  const latestSettingsRef = React.useRef(settings);
+  const settingsSaveQueueRef = React.useRef(Promise.resolve());
 
-      // Apply settings immediately
-      if (newSettings.autoRefresh !== undefined) setAutoRefresh(newSettings.autoRefresh);
-      if (newSettings.defaultCategory) setSelectedCategory(normalizeCategoryId(newSettings.defaultCategory));
-
-      // Apply theme from authoritative settings state
-      applyDocumentTheme(merged.theme);
-
-      // Apply font family
-      if (merged.fontFamily) {
-        document.body.style.fontFamily = merged.fontFamily;
-      }
-      setStorageWriteError(null);
-      return true;
-    } catch (err) {
-      console.error('Failed to save settings:', err);
-      setStorageWriteError('সেটিংস সংরক্ষণ করা যায়নি। পূর্বের সেটিংস অপরিবর্তিত রয়েছে।');
-      return false;
-    }
+  useEffect(() => {
+    latestSettingsRef.current = settings;
   }, [settings]);
+
+  const handleSettingsChange = useCallback((newSettings) => {
+    const prevCommitted = latestSettingsRef.current;
+    const merged = { ...prevCommitted, ...newSettings };
+    latestSettingsRef.current = merged;
+
+    const persistTask = settingsSaveQueueRef.current.then(async () => {
+      try {
+        await saveSettings(merged);
+        setSettings(merged);
+
+        // Apply settings immediately
+        if (newSettings.autoRefresh !== undefined) setAutoRefresh(newSettings.autoRefresh);
+        if (newSettings.defaultCategory) setSelectedCategory(normalizeCategoryId(newSettings.defaultCategory));
+
+        // Apply theme from authoritative settings state
+        applyDocumentTheme(merged.theme);
+
+        // Apply font family
+        if (merged.fontFamily) {
+          document.body.style.fontFamily = merged.fontFamily;
+        }
+        setStorageWriteError(null);
+        return true;
+      } catch (err) {
+        console.error('Failed to save settings:', err);
+        latestSettingsRef.current = prevCommitted;
+        setSettings(prevCommitted);
+        setStorageWriteError('সেটিংস সংরক্ষণ করা যায়নি। পূর্বের সেটিংস অপরিবর্তিত রয়েছে।');
+        return false;
+      }
+    });
+
+    settingsSaveQueueRef.current = persistTask.catch(() => {});
+    return persistTask;
+  }, []);
 
   const handleToggleTheme = useCallback(() => {
     void handleSettingsChange({ theme: settings.theme === 'dark' ? 'light' : 'dark' });
@@ -294,6 +311,7 @@ function App() {
 
         if (cancelled) return;
 
+        latestSettingsRef.current = hydratedSettings;
         setSettings(hydratedSettings);
         setSelectedCategory(normalizeCategoryId(hydratedSettings.defaultCategory));
         setAutoRefresh(hydratedSettings.autoRefresh);
@@ -388,12 +406,11 @@ function App() {
         .map((a) => a.id)
     );
 
-    if (newlyArrivedIds.size === 0) return mergedData;
-
     const autoReadArticles = findNewlyArrivedRelatedReadArticles(
       mergedData,
       latestReadIds,
-      newlyArrivedIds
+      newlyArrivedIds,
+      { prevArticles: prevNews }
     );
 
     if (autoReadArticles.length === 0) return mergedData;
@@ -1061,7 +1078,7 @@ function App() {
 
             <button
               className={`auto-refresh-btn ${autoRefresh ? 'active' : ''}`}
-              onClick={() => setAutoRefresh(!autoRefresh)}
+              onClick={() => void handleSettingsChange({ autoRefresh: !autoRefresh })}
               title={autoRefresh ? 'অটো রিফ্রেশ বন্ধ করুন' : 'অটো রিফ্রেশ চালু করুন'}
             >
               {autoRefresh ? <Wifi size={18} /> : <WifiOff size={18} />}

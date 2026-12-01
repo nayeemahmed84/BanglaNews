@@ -273,4 +273,49 @@ describe('articleCleaner advanced intelligence (prose island, inline surgery, de
         expect(cleaned).toContain('রাজশাহীতে আমের বাম্পার ফলনের');
         expect(cleaned).not.toContain('বিনা অনুমতিতে পুনঃপ্রকাশ');
     });
+
+    it('strips standalone in-article ad-slot labels (e.g. Jago News বিজ্ঞাপন) while keeping prose mentioning বিজ্ঞাপন', () => {
+        const html = `
+            <article>
+                <p>জয়পুরহাটের পাঁচবিবিতে মানবপাচার চক্রের সক্রিয় সদস্য সন্দেহে এক দম্পতিসহ তিনজনকে আটক করেছে বর্ডার গার্ড বাংলাদেশ (বিজিবি)।</p>
+                <div class="inline-ad select-none flex flex-col items-center justify-center w-full mx-auto my-4">
+                    <span class="text-[11px] text-gray-400 uppercase tracking-widest mb-1 font-sans select-none">বিজ্ঞাপন</span>
+                </div>
+                <p>আটককৃতরা হলেন- জেলার পাঁচবিবির ভুইডোবা গ্রামের মৃত আব্দুল লতিফের ছেলে এনামুল হক।</p>
+                <p>সরকারি বিজ্ঞাপন প্রকাশের বিষয়ে নতুন নীতিমালা জারি করা হয়েছে বলে সংশ্লিষ্ট কর্মকর্তা জানিয়েছেন।</p>
+                <div><small>Advertisement</small></div>
+            </article>
+        `;
+
+        const cleaned = cleanArticleDom(html);
+        expect(cleaned).toContain('জয়পুরহাটের পাঁচবিবিতে মানবপাচার চক্রের');
+        expect(cleaned).toContain('আটককৃতরা হলেন');
+        expect(cleaned).toContain('সরকারি বিজ্ঞাপন প্রকাশের বিষয়ে');
+        expect(cleaned).not.toContain('inline-ad');
+        expect(cleaned).not.toContain('>বিজ্ঞাপন<');
+        expect(cleaned).not.toContain('Advertisement');
+    });
+
+    it('strips in-article display ad banner images (alt="Advertisement", /advertisements/, IAB sizes, onelink.to) while keeping news photos', () => {
+        const html = `
+            <article>
+                <p>A National Dialogue on Protection from Sexual Exploitation was held at the British Council Auditorium in Dhaka on Tuesday.</p>
+                <a class="float-right ml-4" rel="noopener noreferrer" target="_blank" href="https://onelink.to/nagadapp">
+                    <img src="https://thefe-bd.sgp1.cdn.digitaloceanspaces.com/advertisements/179218/gdn-300x250.gif" width="300" height="90" alt="Advertisement">
+                </a>
+                <figure>
+                    <img src="https://cdn.example.com/news/2026/12/dialogue-dhaka.jpg" alt="Participants at the dialogue in Dhaka">
+                </figure>
+                <p>Government representatives, development partners, UN agencies, and civil society organisations participated in the event.</p>
+            </article>
+        `;
+
+        const cleaned = cleanArticleDom(html);
+        expect(cleaned).toContain('National Dialogue on Protection');
+        expect(cleaned).toContain('Government representatives');
+        expect(cleaned).toContain('dialogue-dhaka.jpg');
+        expect(cleaned).not.toContain('nagadapp');
+        expect(cleaned).not.toContain('gdn-300x250.gif');
+        expect(cleaned).not.toContain('advertisements/179218');
+    });
 });

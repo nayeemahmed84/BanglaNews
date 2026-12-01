@@ -245,4 +245,68 @@ describe('findNewlyArrivedRelatedReadArticles', () => {
         );
         expect(autoRead).toEqual([]);
     });
+
+    it('auto-marks bridged unread siblings when a new arrival merges them into an already-read cluster', () => {
+        const prevArticles = [
+            makeArticle({
+                id: 'channel-i-sg',
+                source: 'চ্যানেল আই',
+                sourceId: 'channel-i',
+                category: 'Sports',
+                title: 'সিঙ্গাপুরকে উড়িয়ে জয় তুলেছে বাংলাদেশের মেয়েরা',
+                pubDate: '2026-12-01T14:27:07Z',
+            }),
+            makeArticle({
+                id: 'jago-sg',
+                source: 'জাগো নিউজ ২৪',
+                sourceId: 'jago-news',
+                category: 'Sports',
+                title: 'প্রথমার্ধেই ৫ গোল, নতুন কোচের অধীনে সিঙ্গাপুরকে উড়িয়ে দিলো বাংলাদেশ',
+                pubDate: '2026-12-01T14:21:11Z',
+            }),
+            makeArticle({
+                id: 'daily-star-sg',
+                source: 'ডেইলি স্টার বাংলা',
+                sourceId: 'daily-star',
+                category: 'Sports',
+                title: 'তহুরার জোড়া গোলে সিঙ্গাপুরকে উড়িয়ে দিল বাংলাদেশ',
+                pubDate: null,
+                isDateUnknown: true,
+            }),
+            makeArticle({
+                id: 'bdnews-sg',
+                source: 'বিডিনিউজ২৪',
+                sourceId: 'bdnews24',
+                category: 'Sports',
+                title: 'সিঙ্গাপুরের জালে গোল উৎসব তহুরা-ঋতুপর্ণাদের',
+                pubDate: null,
+                isDateUnknown: true,
+            }),
+        ];
+
+        const kalbelaNew = makeArticle({
+            id: 'kalbela-sg',
+            source: 'কালবেলা',
+            sourceId: 'kalbela-',
+            category: 'Sports',
+            title: 'সিঙ্গাপুরকে ৫-১ গোলে উড়িয়ে উড়ন্ত সূচনা করল বাংলাদেশের মেয়েরা',
+            shortContent: 'তহুরার জোড়া গোলে সিঙ্গাপুরকে ৫-১ গোলে উড়িয়ে দিলো বাংলাদেশ।',
+            pubDate: '2026-12-01T14:37:47Z',
+        });
+
+        const mergedArticles = [kalbelaNew, ...prevArticles];
+        const readIds = new Set(['channel-i-sg', 'jago-sg']);
+        const newlyArrivedIds = new Set(['kalbela-sg']);
+
+        const autoRead = findNewlyArrivedRelatedReadArticles(
+            mergedArticles,
+            readIds,
+            newlyArrivedIds,
+            { prevArticles }
+        );
+        const autoReadIds = autoRead.map((a) => a.id);
+
+        expect(autoReadIds).toContain('kalbela-sg');
+        expect(autoReadIds).toContain('daily-star-sg');
+    });
 });
