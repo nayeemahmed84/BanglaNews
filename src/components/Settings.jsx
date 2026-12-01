@@ -1,6 +1,35 @@
-import React, { useState, useEffect } from 'react';
-import { X, Check, RotateCcw, Trash2, Download, Upload, AlertCircle, Plus, Search, Globe, Rss } from 'lucide-react';
-import { discoverSource, DEFAULT_SOURCES } from '../services/newsService';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import {
+    X,
+    Check,
+    RotateCcw,
+    Trash2,
+    Download,
+    Upload,
+    AlertCircle,
+    Plus,
+    Search,
+    Globe,
+    Rss,
+    Pencil,
+    Activity,
+    Sparkles,
+    ChevronDown,
+    ChevronUp,
+    CheckCircle2,
+    FileCode2,
+    Newspaper
+} from 'lucide-react';
+import {
+    discoverSource,
+    testSource,
+    findDuplicateSource,
+    normalizeSourceUrl,
+    DEFAULT_SOURCES,
+    POPULAR_BANGLA_SOURCES,
+    SOURCE_COLOR_PALETTE
+} from '../services/newsService';
+import { exportSourcesToOpml, parseOpmlSources } from '../utils/opmlUtils';
 import { clearReadingHistoryAsync } from '../services/readingHistory';
 import { clearNewsCache } from '../services/database/repositories/articlesRepository.js';
 import { clearImageCache } from '../services/imageScraper.js';
@@ -15,7 +44,7 @@ import './Settings.css';
 
 const DEFAULT_SETTINGS = {
     sources: DEFAULT_SOURCES,
-    enabledSources: [], // Will be filled with IDs
+    enabledSources: [],
     theme: 'light',
     fontSize: 16,
     viewDensity: 'comfortable',
@@ -31,15 +60,60 @@ const DEFAULT_SETTINGS = {
     fontFamily: 'Inter'
 };
 
-const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange, onClearHistory }) => {
+const getSourceHostname = (source) => {
+    const raw = source?.homepage || source?.url;
+    if (!raw) return 'অজানা ডোমেইন';
+    try {
+        return new URL(raw).hostname.replace(/^www\./, '');
+    } catch {
+        return String(raw).replace(/^https?:\/\//i, '').split('/')[0] || 'অজানা ডোমেইন';
+    }
+};
+
+const getFetchModeMeta = (source) => {
+    if (source?.url) {
+        return { className: 'rss', label: 'RSS', title: 'RSS ফিড উপলব্ধ', icon: 'rss' };
+    }
+    if (source?.fetchMode === 'google-news') {
+        return { className: 'google-news', label: 'Google News', title: 'Google News RSS ফলব্যাক', icon: 'news' };
+    }
+    return { className: 'scrape', label: 'Web', title: 'ওয়েব স্ক্র্যাপিং', icon: 'web' };
+};
+
+const Settings = ({
+    isOpen,
+    onClose,
+    currentSettings,
+    onSettingsChange,
+    onClearHistory,
+    sourceStatuses = [],
+    onSourcesAdded
+}) => {
     const [activeTab, setActiveTab] = useState('sources');
     const [settings, setSettings] = useState(currentSettings || DEFAULT_SETTINGS);
     const [showResetConfirm, setShowResetConfirm] = useState(false);
 
-    // Add Source State
+    // Add Source / Discovery State
     const [newSourceUrl, setNewSourceUrl] = useState('');
     const [isDiscovering, setIsDiscovering] = useState(false);
+    const [discoveryStage, setDiscoveryStage] = useState('');
     const [discoveryError, setDiscoveryError] = useState(null);
+    const [discoveredDraft, setDiscoveredDraft] = useState(null);
+    const [statusBanner, setStatusBanner] = useState(null);
+    const discoveryAbortRef = useRef(null);
+
+    // Inline Edit Source State
+    const [editingSourceId, setEditingSourceId] = useState(null);
+    const [editDraft, setEditDraft] = useState(null);
+    const [editError, setEditError] = useState(null);
+
+    // Per-source Live Test State
+    const [testingSourceIds, setTestingSourceIds] = useState(() => new Set());
+    const [liveTestResults, setLiveTestResults] = useState({});
+
+    // Curated Directory State
+    const [showDirectory, setShowDirectory] = useState(false);
+    const [directoryQuery, setDirectoryQuery] = useState('');
 
     useEffect(() => {
         if (currentSettings) {
@@ -47,35 +121,90 @@ const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange, onClearH
         }
     }, [currentSettings]);
 
-    const updateSetting = (key, value) => {
-        const newSettings = { ...settings, [key]: value };
-        setSettings(newSettings);
-        if (onSettingsChange) {
-            onSettingsChange(newSettings);
+    // Abort any in-flight discovery if modal closes or unmounts
+    useEffect(() => {
+        if (!isOpen && discoveryAbortRef.current) {
+            discoveryAbortRef.current.abort();
+            discoveryAbortRef.current = null;
+            setIsDiscovering(false);
+            setDiscoveryStage('');
         }
+        return () => {
+            if (discoveryAbortRef.current) {
+                discoveryAbortRef.current.abort();
+                discoveryAbortRef.current = null;
+            }
+        };
+    }, [isOpen]);
+
+    // Auto-dismiss inline success/info banner after 5s
+    useEffect(() => {
+        if (!statusBanner) return undefined;
+        const timer = setTimeout(() => setStatusBanner(null), 5000);
+        return () => clearTimeout(timer);
+    }, [statusBanner]);
+
+    const currentSources = useMemo(
+        () => (settings.sources && settings.sources.length > 0 ? settings.sources : DEFAULT_SOURCES),
+        [settings.sources]
+    );
+
+    const statusBySourceId = useMemo(() => {
+        const map = {};
+        if (Array.isArray(sourceStatuses)) {
+            for (const st of sourceStatuses) {
+                if (st && st.sourceId) {
+                    map[st.sourceId] = st;
+                }
+            }
+        }
+        return map;
+    }, [sourceStatuses]);
+
+    const deletedDefaultSources = useMemo(
+        () => DEFAULT_SOURCES.filter((def) => !findDuplicateSource(currentSources, def)),
+        [currentSources]
+    );
+
+    const availablePopularSources = useMemo(() => {
+        const q = directoryQuery.trim().toLowerCase();
+        return POPULAR_BANGLA_SOURCES.filter((pop) => {
+            if (findDuplicateSource(currentSources, pop)) return false;
+            if (!q) return true;
+            return (
+                pop.name.toLowerCase().includes(q) ||
+                pop.id.toLowerCase().includes(q) ||
+                getSourceHostname(pop).toLowerCase().includes(q)
+            );
+        });
+    }, [currentSources, directoryQuery]);
+
+    const commitSettings = (updater) => {
+        setSettings((prevSettings) => {
+            const nextSettings = typeof updater === 'function' ? updater(prevSettings) : updater;
+            if (nextSettings !== prevSettings && onSettingsChange) {
+                Promise.resolve().then(() => onSettingsChange(nextSettings));
+            }
+            return nextSettings;
+        });
     };
 
-    // Fix: Toggle source safely without affecting other settings
+    const updateSetting = (key, value) => {
+        commitSettings((prev) => ({ ...prev, [key]: value }));
+    };
+
     const toggleSource = (sourceId) => {
-        const currentEnabled = settings.enabledSources || [];
-        const enabledSources = currentEnabled.includes(sourceId)
-            ? currentEnabled.filter(id => id !== sourceId)
-            : [...currentEnabled, sourceId];
-
-        // Setup new settings ensure we preserve everything else (especially theme)
-        const newSettings = {
-            ...settings,
-            enabledSources
-        };
-
-        setSettings(newSettings);
-        if (onSettingsChange) {
-            onSettingsChange(newSettings);
-        }
+        commitSettings((prev) => {
+            const currentEnabled = prev.enabledSources || [];
+            const enabledSources = currentEnabled.includes(sourceId)
+                ? currentEnabled.filter((id) => id !== sourceId)
+                : [...currentEnabled, sourceId];
+            return { ...prev, enabledSources };
+        });
     };
 
     const selectAllSources = () => {
-        const allIds = (settings.sources || DEFAULT_SOURCES).map(s => s.id);
+        const allIds = currentSources.map((s) => s.id);
         updateSetting('enabledSources', allIds);
     };
 
@@ -83,79 +212,396 @@ const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange, onClearH
         updateSetting('enabledSources', []);
     };
 
-    const handleAddSource = async (e) => {
+    const handleCancelDiscovery = () => {
+        if (discoveryAbortRef.current) {
+            discoveryAbortRef.current.abort();
+            discoveryAbortRef.current = null;
+        }
+        setIsDiscovering(false);
+        setDiscoveryStage('');
+    };
+
+    const handleDiscoverSource = async (e) => {
         e.preventDefault();
         if (!newSourceUrl.trim()) return;
 
+        if (discoveryAbortRef.current) {
+            discoveryAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        discoveryAbortRef.current = controller;
+
         setIsDiscovering(true);
+        setDiscoveryStage('সংযোগ যাচাই করা হচ্ছে...');
         setDiscoveryError(null);
+        setDiscoveredDraft(null);
 
         try {
-            const result = await discoverSource(newSourceUrl);
+            const result = await discoverSource(newSourceUrl, {
+                signal: controller.signal,
+                onStage: (stage) => setDiscoveryStage(stage)
+            });
 
-            // Check if already exists
-            const existing = (settings.sources || DEFAULT_SOURCES).find(s => s.id === result.id);
+            if (controller.signal.aborted) return;
+
+            const existing = findDuplicateSource(currentSources, result);
             if (existing) {
-                setDiscoveryError('এই সংবাদ উৎসটি ইতিমধ্যে যুক্ত আছে।');
-                setIsDiscovering(false);
+                setDiscoveryError(`"${existing.name}" ইতিমধ্যে আপনার তালিকায় যুক্ত আছে।`);
                 return;
             }
 
-            // Update sources AND enable the new one
-            setSettings(prevSettings => {
-                // Re-calculate based on latest state to avoid stale closure
-                const currentSources = prevSettings.sources || DEFAULT_SOURCES;
-                // Avoid duplicates check again just in case
-                if (currentSources.find(s => s.id === result.id)) return prevSettings;
-
-                const newSources = [...currentSources, result];
-                const newEnabled = [...(prevSettings.enabledSources || []), result.id];
-
-                const newSettings = {
-                    ...prevSettings,
-                    sources: newSources,
-                    enabledSources: newEnabled
-                };
-
-                // Notify parent safely
-                if (onSettingsChange) {
-                    Promise.resolve().then(() => onSettingsChange(newSettings));
-                }
-
-                return newSettings;
+            setDiscoveredDraft({
+                id: result.id,
+                name: result.name,
+                url: result.url || '',
+                homepage: result.homepage || '',
+                color: result.color || SOURCE_COLOR_PALETTE[0],
+                fetchMode: result.fetchMode || (result.url ? 'rss' : 'scrape'),
+                articleCount: result.articleCount || 0,
+                sampleHeadlines: result.sampleHeadlines || [],
+                availableFeeds: result.availableFeeds || []
             });
-
-            setNewSourceUrl('');
-            alert(`সফলভাবে যুক্ত হয়েছে: ${result.name}`);
         } catch (err) {
-            setDiscoveryError(err.message || 'সংবাদ উৎস খুঁজে পাওয়া যায়নি।');
+            if (err?.name === 'AbortError' || controller.signal.aborted) {
+                setDiscoveryError('যাচাই প্রক্রিয়া বাতিল করা হয়েছে।');
+            } else {
+                setDiscoveryError(err?.message || 'সংবাদ উৎস খুঁজে পাওয়া যায়নি।');
+            }
         } finally {
-            setIsDiscovering(false);
+            if (discoveryAbortRef.current === controller) {
+                discoveryAbortRef.current = null;
+                setIsDiscovering(false);
+                setDiscoveryStage('');
+            }
         }
     };
 
-    // New Feature: Delete Source
+    const handleSelectDiscoveredFeed = (feedUrl) => {
+        if (!discoveredDraft) return;
+        const selected = (discoveredDraft.availableFeeds || []).find((f) => f.url === feedUrl);
+        setDiscoveredDraft((prev) => ({
+            ...prev,
+            url: feedUrl,
+            fetchMode: feedUrl ? 'rss' : prev.fetchMode,
+            articleCount: selected ? selected.itemCount : prev.articleCount,
+            sampleHeadlines: selected ? selected.sampleHeadlines : prev.sampleHeadlines
+        }));
+    };
+
+    const handleConfirmAddDraft = () => {
+        if (!discoveredDraft) return;
+        const trimmedName = discoveredDraft.name.trim();
+        if (!trimmedName) {
+            setDiscoveryError('উৎসের নাম ফাঁকা রাখা যাবে না।');
+            return;
+        }
+
+        const normalizedFeed = discoveredDraft.url.trim()
+            ? normalizeSourceUrl(discoveredDraft.url.trim())
+            : null;
+        const normalizedHome = discoveredDraft.homepage.trim()
+            ? normalizeSourceUrl(discoveredDraft.homepage.trim())
+            : null;
+
+        if (discoveredDraft.url.trim() && !normalizedFeed) {
+            setDiscoveryError('RSS ফিডের লিংকটি সঠিক নয়।');
+            return;
+        }
+        if (discoveredDraft.homepage.trim() && !normalizedHome) {
+            setDiscoveryError('হোমপেজের লিংকটি সঠিক নয়।');
+            return;
+        }
+        if (!normalizedFeed && !normalizedHome) {
+            setDiscoveryError('অন্তত একটি বৈধ ওয়েবসাইট বা RSS লিংক প্রয়োজন।');
+            return;
+        }
+
+        const sourceToAdd = {
+            id: discoveredDraft.id,
+            name: trimmedName,
+            url: normalizedFeed,
+            homepage: normalizedHome || (normalizedFeed ? new URL(normalizedFeed).origin : ''),
+            color: discoveredDraft.color || SOURCE_COLOR_PALETTE[0],
+            fetchMode: normalizedFeed ? 'rss' : discoveredDraft.fetchMode || 'scrape'
+        };
+
+        const existing = findDuplicateSource(currentSources, sourceToAdd);
+        if (existing) {
+            setDiscoveryError(`"${existing.name}" ইতিমধ্যে যুক্ত আছে।`);
+            return;
+        }
+
+        commitSettings((prev) => {
+            const list = prev.sources && prev.sources.length > 0 ? prev.sources : DEFAULT_SOURCES;
+            if (findDuplicateSource(list, sourceToAdd)) return prev;
+            return {
+                ...prev,
+                sources: [...list, sourceToAdd],
+                enabledSources: [...new Set([...(prev.enabledSources || []), sourceToAdd.id])]
+            };
+        });
+
+        setNewSourceUrl('');
+        setDiscoveredDraft(null);
+        setDiscoveryError(null);
+        setStatusBanner({
+            type: 'success',
+            message: `সফলভাবে যুক্ত হয়েছে: ${sourceToAdd.name} — খবর লোড করা হচ্ছে...`
+        });
+
+        if (typeof onSourcesAdded === 'function') {
+            onSourcesAdded([sourceToAdd]);
+        }
+    };
+
+    const handleQuickAddSource = (presetSource) => {
+        const existing = findDuplicateSource(currentSources, presetSource);
+        if (existing) {
+            setStatusBanner({
+                type: 'info',
+                message: `"${existing.name}" ইতিমধ্যে যুক্ত আছে।`
+            });
+            return;
+        }
+
+        const cleanSource = {
+            id: presetSource.id,
+            name: presetSource.name,
+            url: presetSource.url || null,
+            homepage: presetSource.homepage || '',
+            color: presetSource.color || SOURCE_COLOR_PALETTE[0]
+        };
+
+        commitSettings((prev) => {
+            const list = prev.sources && prev.sources.length > 0 ? prev.sources : DEFAULT_SOURCES;
+            if (findDuplicateSource(list, cleanSource)) return prev;
+            return {
+                ...prev,
+                sources: [...list, cleanSource],
+                enabledSources: [...new Set([...(prev.enabledSources || []), cleanSource.id])]
+            };
+        });
+
+        setStatusBanner({
+            type: 'success',
+            message: `"${cleanSource.name}" যুক্ত হয়েছে — খবর লোড করা হচ্ছে...`
+        });
+
+        if (typeof onSourcesAdded === 'function') {
+            onSourcesAdded([cleanSource]);
+        }
+    };
+
+    const handleStartEdit = (source) => {
+        setEditingSourceId(source.id);
+        setEditError(null);
+        setEditDraft({
+            name: source.name || '',
+            url: source.url || '',
+            homepage: source.homepage || '',
+            color: source.color || SOURCE_COLOR_PALETTE[0]
+        });
+    };
+
+    const handleCancelEdit = () => {
+        setEditingSourceId(null);
+        setEditDraft(null);
+        setEditError(null);
+    };
+
+    const handleSaveEdit = (sourceId) => {
+        if (!editDraft) return;
+        const trimmedName = editDraft.name.trim();
+        if (!trimmedName) {
+            setEditError('উৎসের নাম ফাঁকা রাখা যাবে না।');
+            return;
+        }
+
+        const normalizedFeed = editDraft.url.trim() ? normalizeSourceUrl(editDraft.url.trim()) : null;
+        const normalizedHome = editDraft.homepage.trim()
+            ? normalizeSourceUrl(editDraft.homepage.trim())
+            : null;
+
+        if (editDraft.url.trim() && !normalizedFeed) {
+            setEditError('RSS ফিডের লিংকটি সঠিক নয়।');
+            return;
+        }
+        if (editDraft.homepage.trim() && !normalizedHome) {
+            setEditError('হোমপেজের লিংকটি সঠিক নয়।');
+            return;
+        }
+        if (!normalizedFeed && !normalizedHome) {
+            setEditError('অন্তত একটি বৈধ ওয়েবসাইট বা RSS লিংক প্রয়োজন।');
+            return;
+        }
+
+        let updatedSourceObj = null;
+        commitSettings((prev) => {
+            const list = prev.sources && prev.sources.length > 0 ? prev.sources : DEFAULT_SOURCES;
+            const nextSources = list.map((src) => {
+                if (src.id !== sourceId) return src;
+                updatedSourceObj = {
+                    ...src,
+                    name: trimmedName,
+                    url: normalizedFeed,
+                    homepage: normalizedHome || (normalizedFeed ? new URL(normalizedFeed).origin : src.homepage),
+                    color: editDraft.color || src.color
+                };
+                return updatedSourceObj;
+            });
+            return { ...prev, sources: nextSources };
+        });
+
+        setEditingSourceId(null);
+        setEditDraft(null);
+        setEditError(null);
+        setStatusBanner({ type: 'success', message: `"${trimmedName}" আপডেট করা হয়েছে।` });
+
+        if (updatedSourceObj && typeof onSourcesAdded === 'function') {
+            onSourcesAdded([updatedSourceObj]);
+        }
+    };
+
+    const handleTestSource = async (source) => {
+        setTestingSourceIds((prev) => new Set(prev).add(source.id));
+        try {
+            const result = await testSource(source);
+            setLiveTestResults((prev) => ({
+                ...prev,
+                [source.id]: result
+            }));
+        } catch (err) {
+            setLiveTestResults((prev) => ({
+                ...prev,
+                [source.id]: {
+                    ok: false,
+                    count: 0,
+                    fetchMode: null,
+                    sampleHeadlines: [],
+                    error: err?.message || 'পরীক্ষা ব্যর্থ হয়েছে'
+                }
+            }));
+        } finally {
+            setTestingSourceIds((prev) => {
+                const next = new Set(prev);
+                next.delete(source.id);
+                return next;
+            });
+        }
+    };
+
     const handleDeleteSource = (sourceId, sourceName) => {
         if (!window.confirm(`আপনি কি নিশ্চিত যে "${sourceName}" মুছে ফেলতে চান?`)) return;
 
-        setSettings(prevSettings => {
-            const currentSources = prevSettings.sources || DEFAULT_SOURCES;
-            const newSources = currentSources.filter(s => s.id !== sourceId);
+        if (editingSourceId === sourceId) {
+            handleCancelEdit();
+        }
 
-            // Also remove from enabled list
-            const newEnabled = (prevSettings.enabledSources || []).filter(id => id !== sourceId);
-
-            const newSettings = {
-                ...prevSettings,
+        commitSettings((prev) => {
+            const list = prev.sources && prev.sources.length > 0 ? prev.sources : DEFAULT_SOURCES;
+            const newSources = list.filter((s) => s.id !== sourceId);
+            const newEnabled = (prev.enabledSources || []).filter((id) => id !== sourceId);
+            return {
+                ...prev,
                 sources: newSources,
                 enabledSources: newEnabled
             };
-
-            if (onSettingsChange) {
-                Promise.resolve().then(() => onSettingsChange(newSettings));
-            }
-            return newSettings;
         });
+    };
+
+    const handleExportOpml = async () => {
+        try {
+            const opmlXml = exportSourcesToOpml(currentSources);
+            const filename = `banglanews-sources-${new Date().toISOString().slice(0, 10)}.opml`;
+
+            if (window.__TAURI_INTERNALS__) {
+                try {
+                    const { save } = await import('@tauri-apps/plugin-dialog');
+                    const { writeFile } = await import('@tauri-apps/plugin-fs');
+                    const filePath = await save({
+                        defaultPath: filename,
+                        filters: [{ name: 'OPML Feed List', extensions: ['opml', 'xml'] }]
+                    });
+                    if (!filePath) return;
+                    await writeFile(filePath, new TextEncoder().encode(opmlXml));
+                    setStatusBanner({ type: 'success', message: 'OPML ফাইল সফলভাবে এক্সপোর্ট করা হয়েছে।' });
+                    return;
+                } catch (tauriErr) {
+                    console.warn('Tauri OPML save failed, falling back to browser download:', tauriErr);
+                }
+            }
+
+            const blob = new Blob([opmlXml], { type: 'text/x-opml;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = filename;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            setStatusBanner({ type: 'success', message: 'OPML ফাইল ডাউনলোড শুরু হয়েছে।' });
+        } catch (err) {
+            setDiscoveryError('OPML এক্সপোর্ট করতে ব্যর্থ হয়েছে: ' + (err?.message || 'অজানা ত্রুটি'));
+        }
+    };
+
+    const handleImportOpml = (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+
+        const reader = new FileReader();
+        reader.onload = (event) => {
+            e.target.value = '';
+            const { sources: parsed, invalidCount } = parseOpmlSources(event.target?.result || '');
+            if (parsed.length === 0) {
+                setDiscoveryError('এই OPML ফাইলে কোনো বৈধ সংবাদ উৎস পাওয়া যায়নি।');
+                return;
+            }
+
+            const added = [];
+            let skipped = 0;
+
+            for (const cand of parsed) {
+                if (findDuplicateSource(currentSources, cand) || findDuplicateSource(added, cand)) {
+                    skipped++;
+                } else {
+                    added.push(cand);
+                }
+            }
+
+            if (added.length === 0) {
+                setStatusBanner({
+                    type: 'info',
+                    message: `ফাইলের সব উৎস (${skipped}টি) ইতিমধ্যেই যুক্ত আছে।`
+                });
+                return;
+            }
+
+            commitSettings((prev) => {
+                const list = prev.sources && prev.sources.length > 0 ? prev.sources : DEFAULT_SOURCES;
+                const uniqueNew = added.filter((item) => !findDuplicateSource(list, item));
+                return {
+                    ...prev,
+                    sources: [...list, ...uniqueNew],
+                    enabledSources: [
+                        ...new Set([...(prev.enabledSources || []), ...uniqueNew.map((s) => s.id)])
+                    ]
+                };
+            });
+
+            const details = [];
+            details.push(`${added.length}টি নতুন উৎস যুক্ত হয়েছে`);
+            if (skipped > 0) details.push(`${skipped}টি আগে থেকেই ছিল`);
+            if (invalidCount > 0) details.push(`${invalidCount}টি অবৈধ`);
+            setStatusBanner({ type: 'success', message: `OPML ইম্পোর্ট সম্পন্ন: ${details.join(', ')}।` });
+            setDiscoveryError(null);
+
+            if (typeof onSourcesAdded === 'function') {
+                onSourcesAdded(added);
+            }
+        };
+        reader.readAsText(file);
     };
 
     const handleClearCache = async () => {
@@ -228,7 +674,6 @@ const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange, onClearH
             document.body.appendChild(link);
             link.click();
             document.body.removeChild(link);
-            // Defer revoke so the browser reliably starts the download
             setTimeout(() => URL.revokeObjectURL(url), 1000);
         } catch (err) {
             alert('ব্যাকআপ তৈরি করতে ব্যর্থ হয়েছে: ' + (err?.message || 'অজানা ত্রুটি'));
@@ -276,8 +721,8 @@ const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange, onClearH
     const handleResetSettings = () => {
         const resetState = {
             ...DEFAULT_SETTINGS,
-            sources: DEFAULT_SOURCES, // Reset to default sources
-            enabledSources: DEFAULT_SOURCES.map(s => s.id)
+            sources: DEFAULT_SOURCES,
+            enabledSources: DEFAULT_SOURCES.map((s) => s.id)
         };
         setSettings(resetState);
         if (onSettingsChange) {
@@ -289,10 +734,7 @@ const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange, onClearH
 
     if (!isOpen) return null;
 
-    // Use settings.sources or fallback to default
-    const currentSources = settings.sources && settings.sources.length > 0
-        ? settings.sources
-        : DEFAULT_SOURCES;
+    const totalDirectoryCount = availablePopularSources.length + deletedDefaultSources.length;
 
     return (
         <div className="settings-overlay" onClick={onClose}>
@@ -334,31 +776,320 @@ const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange, onClearH
                 <div className="settings-content">
                     {activeTab === 'sources' && (
                         <div className="settings-section">
+                            {statusBanner && (
+                                <div className={`status-banner ${statusBanner.type}`}>
+                                    <CheckCircle2 size={16} />
+                                    <span>{statusBanner.message}</span>
+                                    <button
+                                        type="button"
+                                        className="banner-close"
+                                        onClick={() => setStatusBanner(null)}
+                                        aria-label="বন্ধ করুন"
+                                    >
+                                        <X size={14} />
+                                    </button>
+                                </div>
+                            )}
+
                             {/* Add Source Form */}
                             <div className="add-source-box">
                                 <h4>নতুন সংবাদ উৎস যোগ করুন</h4>
-                                <form onSubmit={handleAddSource} className="source-input-group">
+                                <form onSubmit={handleDiscoverSource} className="source-input-group">
                                     <input
                                         type="text"
-                                        placeholder="ওয়েবসাইট বা RSS লিংক (যেমন: bdnews24.com)"
+                                        placeholder="ওয়েবসাইট বা সরাসরি RSS লিংক (যেমন: kalerkantho.com)"
                                         value={newSourceUrl}
-                                        onChange={(e) => setNewSourceUrl(e.target.value)}
+                                        onChange={(e) => {
+                                            setNewSourceUrl(e.target.value);
+                                            if (discoveryError) setDiscoveryError(null);
+                                        }}
                                         disabled={isDiscovering}
                                     />
-                                    <button type="submit" className="add-btn" disabled={isDiscovering || !newSourceUrl}>
-                                        {isDiscovering ? <span className="infinite-spin">↻</span> : <Plus size={18} />}
-                                        {isDiscovering ? 'খোঁজা হচ্ছে...' : 'যোগ করুন'}
-                                    </button>
+                                    {isDiscovering ? (
+                                        <button
+                                            type="button"
+                                            className="cancel-discover-btn"
+                                            onClick={handleCancelDiscovery}
+                                        >
+                                            <X size={16} />
+                                            বাতিল
+                                        </button>
+                                    ) : (
+                                        <button
+                                            type="submit"
+                                            className="add-btn"
+                                            disabled={!newSourceUrl.trim()}
+                                        >
+                                            <Search size={16} />
+                                            যাচাই করুন
+                                        </button>
+                                    )}
                                 </form>
+
+                                {isDiscovering && (
+                                    <div className="discovery-progress">
+                                        <span className="infinite-spin">↻</span>
+                                        <span>{discoveryStage || 'খোঁজা হচ্ছে...'}</span>
+                                    </div>
+                                )}
+
                                 {discoveryError && (
                                     <div className="error-msg">
                                         <AlertCircle size={14} />
                                         <span>{discoveryError}</span>
                                     </div>
                                 )}
+
+                                {/* Discovery Preview & Edit Card */}
+                                {discoveredDraft && (
+                                    <div className="discovery-preview-card">
+                                        <div className="preview-header">
+                                            <div className="preview-title-row">
+                                                <CheckCircle2 size={16} className="preview-ok-icon" />
+                                                <strong>উৎস পাওয়া গেছে — যোগ করার আগে সম্পাদনা করুন</strong>
+                                            </div>
+                                            <div className="preview-badges">
+                                                {(() => {
+                                                    const modeMeta = getFetchModeMeta(discoveredDraft);
+                                                    return (
+                                                        <span className={`badge ${modeMeta.className}`} title={modeMeta.title}>
+                                                            {modeMeta.icon === 'rss' && <Rss size={12} />}
+                                                            {modeMeta.icon === 'web' && <Globe size={12} />}
+                                                            {modeMeta.icon === 'news' && <Newspaper size={12} />}
+                                                            {modeMeta.label}
+                                                        </span>
+                                                    );
+                                                })()}
+                                                <span className="badge count-badge">
+                                                    {discoveredDraft.articleCount}টি খবর
+                                                </span>
+                                            </div>
+                                        </div>
+
+                                        <div className="preview-fields">
+                                            <div className="preview-field">
+                                                <label>উৎসের নাম</label>
+                                                <input
+                                                    type="text"
+                                                    value={discoveredDraft.name}
+                                                    onChange={(e) =>
+                                                        setDiscoveredDraft((prev) => ({
+                                                            ...prev,
+                                                            name: e.target.value
+                                                        }))
+                                                    }
+                                                />
+                                            </div>
+
+                                            <div className="preview-field">
+                                                <label>ব্যাজ রং</label>
+                                                <div className="color-picker-row">
+                                                    {SOURCE_COLOR_PALETTE.map((swatch) => (
+                                                        <button
+                                                            key={swatch}
+                                                            type="button"
+                                                            className={`color-swatch ${discoveredDraft.color === swatch ? 'selected' : ''}`}
+                                                            style={{ backgroundColor: swatch }}
+                                                            onClick={() =>
+                                                                setDiscoveredDraft((prev) => ({
+                                                                    ...prev,
+                                                                    color: swatch
+                                                                }))
+                                                            }
+                                                            aria-label={`Color ${swatch}`}
+                                                        />
+                                                    ))}
+                                                    <input
+                                                        type="color"
+                                                        className="color-native-input"
+                                                        value={discoveredDraft.color}
+                                                        onChange={(e) =>
+                                                            setDiscoveredDraft((prev) => ({
+                                                                ...prev,
+                                                                color: e.target.value
+                                                            }))
+                                                        }
+                                                        title="নিজস্ব রং বাছুন"
+                                                    />
+                                                </div>
+                                            </div>
+
+                                            {discoveredDraft.availableFeeds && discoveredDraft.availableFeeds.length > 1 && (
+                                                <div className="preview-field">
+                                                    <label>RSS ফিড নির্বাচন করুন ({discoveredDraft.availableFeeds.length}টি পাওয়া গেছে)</label>
+                                                    <select
+                                                        className="select"
+                                                        value={discoveredDraft.url}
+                                                        onChange={(e) => handleSelectDiscoveredFeed(e.target.value)}
+                                                    >
+                                                        {discoveredDraft.availableFeeds.map((feed) => (
+                                                            <option key={feed.url} value={feed.url}>
+                                                                {feed.title} ({feed.itemCount}টি খবর)
+                                                            </option>
+                                                        ))}
+                                                    </select>
+                                                </div>
+                                            )}
+
+                                            <div className="preview-field-row">
+                                                <div className="preview-field">
+                                                    <label>RSS লিংক (ঐচ্ছিক)</label>
+                                                    <input
+                                                        type="text"
+                                                        value={discoveredDraft.url}
+                                                        placeholder="https://example.com/rss.xml"
+                                                        onChange={(e) =>
+                                                            setDiscoveredDraft((prev) => ({
+                                                                ...prev,
+                                                                url: e.target.value
+                                                            }))
+                                                        }
+                                                    />
+                                                </div>
+                                                <div className="preview-field">
+                                                    <label>হোমপেজ</label>
+                                                    <input
+                                                        type="text"
+                                                        value={discoveredDraft.homepage}
+                                                        placeholder="https://example.com"
+                                                        onChange={(e) =>
+                                                            setDiscoveredDraft((prev) => ({
+                                                                ...prev,
+                                                                homepage: e.target.value
+                                                            }))
+                                                        }
+                                                    />
+                                                </div>
+                                            </div>
+                                        </div>
+
+                                        {discoveredDraft.sampleHeadlines && discoveredDraft.sampleHeadlines.length > 0 && (
+                                            <div className="preview-samples">
+                                                <span className="samples-label">নমুনা শিরোনাম:</span>
+                                                <ul>
+                                                    {discoveredDraft.sampleHeadlines.map((headline, idx) => (
+                                                        <li key={idx}>{headline}</li>
+                                                    ))}
+                                                </ul>
+                                            </div>
+                                        )}
+
+                                        <div className="preview-actions">
+                                            <button
+                                                type="button"
+                                                className="add-btn"
+                                                onClick={handleConfirmAddDraft}
+                                            >
+                                                <Check size={16} />
+                                                উৎস যোগ করুন
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className="action-btn"
+                                                onClick={() => setDiscoveredDraft(null)}
+                                            >
+                                                বাতিল
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
+
                                 <p className="help-text">
-                                    যে কোনো সংবাদ ওয়েবসাইটের লিংক দিন, অ্যাপ স্বয়ংক্রিয়ভাবে খবর খুঁজে নেবে।
+                                    ওয়েবসাইট বা সরাসরি RSS/Atom লিংক দিন — অ্যাপ ফিড যাচাই করে নমুনা শিরোনাম দেখাবে। Cloudflare ব্লকড সাইটের জন্য Google News ফিড স্বয়ংক্রিয়ভাবে কাজ করবে।
                                 </p>
+                            </div>
+
+                            {/* Curated Bangla News Directory & Restore Deleted Defaults */}
+                            <div className="directory-box">
+                                <button
+                                    type="button"
+                                    className="directory-toggle-btn"
+                                    onClick={() => setShowDirectory((prev) => !prev)}
+                                >
+                                    <span className="directory-toggle-left">
+                                        <Sparkles size={16} />
+                                        <span>জনপ্রিয় বাংলা সংবাদ উৎস ও রিস্টোর</span>
+                                        {totalDirectoryCount > 0 && (
+                                            <span className="directory-count-pill">{totalDirectoryCount}</span>
+                                        )}
+                                    </span>
+                                    {showDirectory ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
+                                </button>
+
+                                {showDirectory && (
+                                    <div className="directory-body">
+                                        {deletedDefaultSources.length > 0 && (
+                                            <div className="directory-subsection">
+                                                <div className="directory-subtitle">মুছে ফেলা ডিফল্ট উৎস পুনরুদ্ধার করুন</div>
+                                                <div className="directory-grid">
+                                                    {deletedDefaultSources.map((src) => (
+                                                        <div key={src.id} className="directory-item">
+                                                            <span
+                                                                className="source-color"
+                                                                style={{ backgroundColor: src.color }}
+                                                            />
+                                                            <div className="directory-item-info">
+                                                                <span className="directory-item-name">{src.name}</span>
+                                                                <span className="source-domain">{getSourceHostname(src)}</span>
+                                                            </div>
+                                                            <button
+                                                                type="button"
+                                                                className="quick-add-btn restore"
+                                                                onClick={() => handleQuickAddSource(src)}
+                                                            >
+                                                                <RotateCcw size={13} />
+                                                                পুনরুদ্ধার
+                                                            </button>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        <div className="directory-subsection">
+                                            <div className="directory-search-wrap">
+                                                <Search size={14} />
+                                                <input
+                                                    type="text"
+                                                    placeholder="জনপ্রিয় বাংলা পোর্টাল খুঁজুন..."
+                                                    value={directoryQuery}
+                                                    onChange={(e) => setDirectoryQuery(e.target.value)}
+                                                />
+                                            </div>
+
+                                            {availablePopularSources.length > 0 ? (
+                                                <div className="directory-grid">
+                                                    {availablePopularSources.map((src) => (
+                                                        <div key={src.id} className="directory-item">
+                                                            <span
+                                                                className="source-color"
+                                                                style={{ backgroundColor: src.color }}
+                                                            />
+                                                            <div className="directory-item-info">
+                                                                <span className="directory-item-name">{src.name}</span>
+                                                                <span className="source-domain">{getSourceHostname(src)}</span>
+                                                            </div>
+                                                            <button
+                                                                type="button"
+                                                                className="quick-add-btn"
+                                                                onClick={() => handleQuickAddSource(src)}
+                                                            >
+                                                                <Plus size={13} />
+                                                                যোগ করুন
+                                                            </button>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            ) : (
+                                                <p className="help-text directory-empty">
+                                                    {directoryQuery.trim()
+                                                        ? 'খোঁজার সাথে মিলে এমন কোনো নতুন পোর্টাল পাওয়া যায়নি।'
+                                                        : 'সব জনপ্রিয় বাংলা পোর্টাল ইতিমধ্যেই যুক্ত করা হয়েছে!'}
+                                                </p>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
                             </div>
 
                             <hr className="divider" />
@@ -368,49 +1099,264 @@ const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange, onClearH
                                 <div className="source-actions">
                                     <button className="text-btn" onClick={selectAllSources}>সব নির্বাচন করুন</button>
                                     <button className="text-btn" onClick={deselectAllSources}>সব বাতিল করুন</button>
+                                    <button
+                                        type="button"
+                                        className="text-btn opml-btn"
+                                        onClick={handleExportOpml}
+                                        title="OPML হিসেবে উৎস তালিকা এক্সপোর্ট করুন"
+                                    >
+                                        <FileCode2 size={14} />
+                                        OPML এক্সপোর্ট
+                                    </button>
+                                    <label
+                                        className="text-btn opml-btn"
+                                        title="OPML ফাইল থেকে একাধিক RSS উৎস ইম্পোর্ট করুন"
+                                    >
+                                        <Upload size={14} />
+                                        OPML ইম্পোর্ট
+                                        <input
+                                            type="file"
+                                            accept=".opml,.xml"
+                                            onChange={handleImportOpml}
+                                            style={{ display: 'none' }}
+                                        />
+                                    </label>
                                 </div>
                             </div>
 
                             <div className="sources-list">
-                                {currentSources.map(source => {
+                                {currentSources.map((source) => {
                                     const isEnabled = (settings.enabledSources || []).includes(source.id);
-                                    // Use hardcoded check to see if it's a default source (optional: prevents deleting defaults if desired, but user asked to delete)
-                                    // User said "User should be able to delete a news source", usually implies custom ones, but maybe defaults too.
-                                    // I'll allow deleting any source.
+                                    const isEditing = editingSourceId === source.id;
+                                    const isTesting = testingSourceIds.has(source.id);
+                                    const liveResult = liveTestResults[source.id];
+                                    const refreshStatus = statusBySourceId[source.id];
+                                    const effectiveStatus = liveResult || refreshStatus;
+                                    const modeMeta = getFetchModeMeta(
+                                        liveResult?.fetchMode
+                                            ? { ...source, fetchMode: liveResult.fetchMode }
+                                            : source
+                                    );
 
                                     return (
-                                        <div key={source.id} className={`source-row ${isEnabled ? 'enabled' : ''}`}>
-                                            <label className="source-toggle">
-                                                <input
-                                                    type="checkbox"
-                                                    checked={isEnabled}
-                                                    onChange={() => toggleSource(source.id)}
-                                                />
-                                                <span className="source-color" style={{ backgroundColor: source.color || '#ccc' }}></span>
-                                                <div className="source-info">
-                                                    <span className="source-name">{source.name}</span>
-                                                    <span className="source-domain">{new URL(source.homepage || source.url || 'http://localhost').hostname}</span>
+                                        <div
+                                            key={source.id}
+                                            className={`source-row-wrapper ${isEnabled ? 'enabled' : ''}`}
+                                        >
+                                            <div className="source-row-main">
+                                                <label className="source-toggle">
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={isEnabled}
+                                                        onChange={() => toggleSource(source.id)}
+                                                    />
+                                                    <span
+                                                        className="source-color"
+                                                        style={{ backgroundColor: source.color || '#ccc' }}
+                                                    />
+                                                    <div className="source-info">
+                                                        <div className="source-name-line">
+                                                            <span className="source-name">{source.name}</span>
+                                                            {effectiveStatus && (
+                                                                <span
+                                                                    className={`health-pill ${effectiveStatus.ok ? 'ok' : 'fail'}`}
+                                                                    title={
+                                                                        effectiveStatus.ok
+                                                                            ? `${effectiveStatus.count}টি খবর সচল আছে`
+                                                                            : effectiveStatus.error || 'সর্বশেষ রিফ্রেশে ব্যর্থ'
+                                                                    }
+                                                                >
+                                                                    <span className="health-dot" />
+                                                                    {effectiveStatus.ok
+                                                                        ? `${effectiveStatus.count}টি`
+                                                                        : 'ত্রুটি'}
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                        <span className="source-domain">
+                                                            {getSourceHostname(source)}
+                                                        </span>
+                                                    </div>
+                                                </label>
+
+                                                <div className="source-row-actions">
+                                                    <span
+                                                        className={`badge ${modeMeta.className}`}
+                                                        title={modeMeta.title}
+                                                    >
+                                                        {modeMeta.icon === 'rss' && <Rss size={12} />}
+                                                        {modeMeta.icon === 'web' && <Globe size={12} />}
+                                                        {modeMeta.icon === 'news' && <Newspaper size={12} />}
+                                                        {modeMeta.label}
+                                                    </span>
+
+                                                    <button
+                                                        type="button"
+                                                        className="icon-btn test-btn"
+                                                        disabled={isTesting}
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            handleTestSource(source);
+                                                        }}
+                                                        title="উৎস পরীক্ষা করুন"
+                                                        aria-label={`${source.name} পরীক্ষা করুন`}
+                                                    >
+                                                        {isTesting ? (
+                                                            <span className="infinite-spin">↻</span>
+                                                        ) : (
+                                                            <Activity size={15} />
+                                                        )}
+                                                    </button>
+
+                                                    <button
+                                                        type="button"
+                                                        className="icon-btn edit-btn"
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            if (isEditing) {
+                                                                handleCancelEdit();
+                                                            } else {
+                                                                handleStartEdit(source);
+                                                            }
+                                                        }}
+                                                        title="সম্পাদনা করুন"
+                                                        aria-label={`${source.name} সম্পাদনা করুন`}
+                                                    >
+                                                        <Pencil size={15} />
+                                                    </button>
+
+                                                    <button
+                                                        type="button"
+                                                        className="icon-btn delete-btn"
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            handleDeleteSource(source.id, source.name);
+                                                        }}
+                                                        title="মুছে ফেলুন"
+                                                        aria-label={`${source.name} মুছে ফেলুন`}
+                                                    >
+                                                        <Trash2 size={15} />
+                                                    </button>
                                                 </div>
-                                            </label>
-
-                                            <div className="source-row-actions">
-                                                {source.url ? (
-                                                    <span className="badge rss" title="RSS ফিড উপলব্ধ"><Rss size={12} /> RSS</span>
-                                                ) : (
-                                                    <span className="badge scrape" title="ওয়েব স্ক্র্যাপিং"><Globe size={12} /> Web</span>
-                                                )}
-
-                                                <button
-                                                    className="icon-btn delete-btn"
-                                                    onClick={(e) => {
-                                                        e.stopPropagation(); // Stop click from toggling checkbox logic if bubbling
-                                                        handleDeleteSource(source.id, source.name);
-                                                    }}
-                                                    title="মুছে ফেলুন"
-                                                >
-                                                    <Trash2 size={16} />
-                                                </button>
                                             </div>
+
+                                            {liveResult && !isEditing && (
+                                                <div className={`source-test-result ${liveResult.ok ? 'ok' : 'fail'}`}>
+                                                    {liveResult.ok ? (
+                                                        <span>
+                                                            ✓ পরীক্ষা সফল: {liveResult.count}টি খবর পাওয়া গেছে ({liveResult.fetchMode === 'rss' ? 'RSS' : liveResult.fetchMode === 'google-news' ? 'Google News' : 'Web'})
+                                                        </span>
+                                                    ) : (
+                                                        <span>✕ {liveResult.error || 'কোনো খবর পাওয়া যায়নি'}</span>
+                                                    )}
+                                                </div>
+                                            )}
+
+                                            {isEditing && editDraft && (
+                                                <div className="source-edit-form">
+                                                    <div className="preview-field-row">
+                                                        <div className="preview-field">
+                                                            <label>নাম</label>
+                                                            <input
+                                                                type="text"
+                                                                value={editDraft.name}
+                                                                onChange={(e) =>
+                                                                    setEditDraft((prev) => ({
+                                                                        ...prev,
+                                                                        name: e.target.value
+                                                                    }))
+                                                                }
+                                                            />
+                                                        </div>
+                                                        <div className="preview-field">
+                                                            <label>রং</label>
+                                                            <div className="color-picker-row compact">
+                                                                {SOURCE_COLOR_PALETTE.slice(0, 6).map((swatch) => (
+                                                                    <button
+                                                                        key={swatch}
+                                                                        type="button"
+                                                                        className={`color-swatch ${editDraft.color === swatch ? 'selected' : ''}`}
+                                                                        style={{ backgroundColor: swatch }}
+                                                                        onClick={() =>
+                                                                            setEditDraft((prev) => ({
+                                                                                ...prev,
+                                                                                color: swatch
+                                                                            }))
+                                                                        }
+                                                                    />
+                                                                ))}
+                                                                <input
+                                                                    type="color"
+                                                                    className="color-native-input"
+                                                                    value={editDraft.color}
+                                                                    onChange={(e) =>
+                                                                        setEditDraft((prev) => ({
+                                                                            ...prev,
+                                                                            color: e.target.value
+                                                                        }))
+                                                                    }
+                                                                />
+                                                            </div>
+                                                        </div>
+                                                    </div>
+
+                                                    <div className="preview-field-row">
+                                                        <div className="preview-field">
+                                                            <label>RSS ফিড লিংক</label>
+                                                            <input
+                                                                type="text"
+                                                                value={editDraft.url}
+                                                                placeholder="https://example.com/rss.xml"
+                                                                onChange={(e) =>
+                                                                    setEditDraft((prev) => ({
+                                                                        ...prev,
+                                                                        url: e.target.value
+                                                                    }))
+                                                                }
+                                                            />
+                                                        </div>
+                                                        <div className="preview-field">
+                                                            <label>হোমপেজ</label>
+                                                            <input
+                                                                type="text"
+                                                                value={editDraft.homepage}
+                                                                placeholder="https://example.com"
+                                                                onChange={(e) =>
+                                                                    setEditDraft((prev) => ({
+                                                                        ...prev,
+                                                                        homepage: e.target.value
+                                                                    }))
+                                                                }
+                                                            />
+                                                        </div>
+                                                    </div>
+
+                                                    {editError && (
+                                                        <div className="error-msg">
+                                                            <AlertCircle size={14} />
+                                                            <span>{editError}</span>
+                                                        </div>
+                                                    )}
+
+                                                    <div className="preview-actions">
+                                                        <button
+                                                            type="button"
+                                                            className="add-btn"
+                                                            onClick={() => handleSaveEdit(source.id)}
+                                                        >
+                                                            <Check size={15} />
+                                                            সংরক্ষণ করুন
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            className="action-btn"
+                                                            onClick={handleCancelEdit}
+                                                        >
+                                                            বাতিল
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            )}
                                         </div>
                                     );
                                 })}
@@ -588,11 +1534,11 @@ const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange, onClearH
                                         onChange={(e) => updateSetting('enableClustering', e.target.checked)}
                                     />
                                 </label>
-                                <p className="help-text">একই বিষয়ের বিভিন্ন খবরাখবর একত্রে দেখান</p>
+                                <p className="help-text">একই বিষয়ের বিভিন্ন খবরাখবর একত্রে দেখান</p>
                             </div>
 
                             <div className="setting-item">
-                                <label className="toggle-label" title="একই খবর একাধিক সংবাদমাধ্যম কাভার করলে উৎস সংখ্যা দেখায়">
+                                <label className="toggle-label" title="একই খবর একাধিক সংবাদমাধ্যম কাভার করলে উৎস সংখ্যা দেখায়">
                                     <span>একাধিক উৎস কাভারেজ নির্দেশক</span>
                                     <input
                                         type="checkbox"
@@ -673,8 +1619,8 @@ const Settings = ({ isOpen, onClose, currentSettings, onSettingsChange, onClearH
                         </div>
                     )}
                 </div>
-            </div >
-        </div >
+            </div>
+        </div>
     );
 };
 

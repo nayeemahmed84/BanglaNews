@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { clusterArticles, getArticleSimilarity } from './storyClustering';
+import {
+    clusterArticles,
+    getArticleSimilarity,
+    findNewlyArrivedRelatedReadArticles
+} from './storyClustering';
 
 const makeArticle = (overrides) => ({
     id: overrides.id,
@@ -169,5 +173,76 @@ describe('Intelligent multi-source storyClustering', () => {
 
         const clusters = clusterArticles(articles);
         expect(clusters).toHaveLength(2);
+    });
+});
+
+
+describe('findNewlyArrivedRelatedReadArticles', () => {
+    it('returns newly arrived similar articles when they cluster with an already-read article', () => {
+        const articles = [
+            makeArticle({
+                id: 'bt-1',
+                source: 'বাংলা ট্রিবিউন',
+                sourceId: 'bangla-tribune',
+                title: 'সেরা ইউএনওকে স্ত্রীসহ হজ্বে পাঠাবেন ধর্মমন্ত্রী',
+                pubDate: '2026-12-01T08:50:00Z',
+            }),
+            makeArticle({
+                id: 'jago-1',
+                source: 'জাগো নিউজ ২৪',
+                sourceId: 'jago-news',
+                title: 'স্ত্রীসহ হজের সুযোগ পেতে যা করতে হবে ইউএনওদের, জানালেন ধর্মমন্ত্রী',
+                pubDate: '2026-12-01T07:42:00Z',
+            }),
+            makeArticle({
+                id: 'dp-1',
+                source: 'ঢাকা পোস্ট',
+                sourceId: 'dhaka-post',
+                title: 'সেরা ইউএনওকে স্ত্রীসহ হজ্বে পাঠাবেন ধর্মমন্ত্রী',
+                pubDate: '2026-12-01T08:45:00Z',
+            }),
+            makeArticle({
+                id: 'unrelated-new',
+                source: 'প্রথম আলো',
+                sourceId: 'prothom-alo',
+                category: 'Sports',
+                title: 'বাংলাদেশ ক্রিকেট দলের নতুন কোচ নিয়োগ চূড়ান্ত',
+                pubDate: '2026-12-01T08:55:00Z',
+            }),
+        ];
+
+        const readIds = new Set(['jago-1']);
+        const newlyArrivedIds = new Set(['bt-1', 'dp-1', 'unrelated-new']);
+
+        const autoRead = findNewlyArrivedRelatedReadArticles(articles, readIds, newlyArrivedIds);
+        const autoReadIds = autoRead.map((a) => a.id).sort();
+
+        expect(autoReadIds).toEqual(['bt-1', 'dp-1']);
+    });
+
+    it('does not auto-mark already-present unread siblings that were not newly arrived', () => {
+        const articles = [
+            makeArticle({
+                id: 'existing-unread',
+                source: 'বাংলা ট্রিবিউন',
+                sourceId: 'bangla-tribune',
+                title: 'সেরা ইউএনওকে স্ত্রীসহ হজ্বে পাঠাবেন ধর্মমন্ত্রী',
+                pubDate: '2026-12-01T08:50:00Z',
+            }),
+            makeArticle({
+                id: 'jago-1',
+                source: 'জাগো নিউজ ২৪',
+                sourceId: 'jago-news',
+                title: 'স্ত্রীসহ হজের সুযোগ পেতে যা করতে হবে ইউএনওদের, জানালেন ধর্মমন্ত্রী',
+                pubDate: '2026-12-01T07:42:00Z',
+            }),
+        ];
+
+        const autoRead = findNewlyArrivedRelatedReadArticles(
+            articles,
+            new Set(['jago-1']),
+            new Set()
+        );
+        expect(autoRead).toEqual([]);
     });
 });

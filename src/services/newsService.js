@@ -86,6 +86,308 @@ export const DEFAULT_SOURCES = [
   }
 ];
 
+export const POPULAR_BANGLA_SOURCES = [
+  {
+    name: 'কালের কণ্ঠ',
+    id: 'kaler-kantho',
+    url: 'https://www.kalerkantho.com/rss.xml',
+    homepage: 'https://www.kalerkantho.com',
+    color: '#0f766e'
+  },
+  {
+    name: 'যুগান্তর',
+    id: 'jugantor',
+    url: 'https://www.jugantor.com/feed/rss.xml',
+    homepage: 'https://www.jugantor.com',
+    color: '#1d4ed8'
+  },
+  {
+    name: 'দৈনিক ইত্তেফাক',
+    id: 'ittefaq',
+    url: 'https://www.ittefaq.com.bd/feed',
+    homepage: 'https://www.ittefaq.com.bd',
+    color: '#b91c1c'
+  },
+  {
+    name: 'সমকাল',
+    id: 'samakal',
+    url: 'https://samakal.com/feed',
+    homepage: 'https://samakal.com',
+    color: '#0369a1'
+  },
+  {
+    name: 'বাংলা ট্রিবিউন',
+    id: 'bangla-tribune',
+    url: 'https://www.banglatribune.com/feed',
+    homepage: 'https://www.banglatribune.com',
+    color: '#991b1b'
+  },
+  {
+    name: 'ঢাকা পোস্ট',
+    id: 'dhaka-post',
+    url: 'https://www.dhakapost.com/rss.xml',
+    homepage: 'https://www.dhakapost.com',
+    color: '#15803d'
+  },
+  {
+    name: 'ঢাকা ট্রিবিউন',
+    id: 'dhaka-tribune',
+    url: 'https://www.dhakatribune.com/feed',
+    homepage: 'https://www.dhakatribune.com',
+    color: '#334155'
+  },
+  {
+    name: 'মানবজমিন',
+    id: 'mzamin',
+    url: 'https://mzamin.com/feed',
+    homepage: 'https://mzamin.com',
+    color: '#c2410c'
+  },
+  {
+    name: 'দেশ রূপান্তর',
+    id: 'deshrupantor',
+    url: 'https://www.deshrupantor.com/rss.xml',
+    homepage: 'https://www.deshrupantor.com',
+    color: '#be123c'
+  },
+  {
+    name: 'বণিক বার্তা',
+    id: 'bonikbarta',
+    url: 'https://bonikbarta.net/feed',
+    homepage: 'https://bonikbarta.net',
+    color: '#1e3a8a'
+  },
+  {
+    name: 'বাংলাদেশ প্রতিদিন',
+    id: 'bd-pratidin',
+    url: 'https://www.bd-pratidin.com/rss.xml',
+    homepage: 'https://www.bd-pratidin.com',
+    color: '#047857'
+  },
+  {
+    name: 'চ্যানেল ২৪',
+    id: 'channel24',
+    url: 'https://www.channel24bd.tv/rss.xml',
+    homepage: 'https://www.channel24bd.tv',
+    color: '#4338ca'
+  },
+  {
+    name: 'যমুনা টিভি',
+    id: 'jamuna-tv',
+    url: 'https://www.jamuna.tv/feed',
+    homepage: 'https://www.jamuna.tv',
+    color: '#7e22ce'
+  },
+  {
+    name: 'ইনডিপেনডেন্ট টিভি',
+    id: 'independent-tv',
+    url: 'https://www.itvbd.com/rss.xml',
+    homepage: 'https://www.itvbd.com',
+    color: '#0284c7'
+  },
+  {
+    name: 'একাত্তর টিভি',
+    id: 'ekattor-tv',
+    url: 'https://ekattor.tv/feed',
+    homepage: 'https://ekattor.tv',
+    color: '#dc2626'
+  }
+];
+
+export const SOURCE_COLOR_PALETTE = [
+  '#dc2626',
+  '#ea580c',
+  '#d97706',
+  '#059669',
+  '#0891b2',
+  '#2563eb',
+  '#4f46e5',
+  '#7c3aed',
+  '#be185d',
+  '#0f766e'
+];
+
+export const pickSourceColor = (seed = '') => {
+  const str = String(seed || '');
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    hash = ((hash << 5) - hash + str.charCodeAt(i)) | 0;
+  }
+  return SOURCE_COLOR_PALETTE[Math.abs(hash) % SOURCE_COLOR_PALETTE.length];
+};
+
+export const normalizeSourceUrl = (rawUrl) => {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  const withProtocol = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withProtocol);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (!parsed.hostname || (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost')) {
+      return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+};
+
+const FEED_PATH_SEGMENTS = new Set([
+  'rss', 'feed', 'feeds', 'atom', 'xml', 'rss.xml', 'feed.xml', 'atom.xml',
+  'index.xml', 'posts', 'default', 'all'
+]);
+
+export const generateSourceId = (rawUrl) => {
+  const normalized = normalizeSourceUrl(rawUrl);
+  if (!normalized) {
+    return String(rawUrl || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'custom-source';
+  }
+  const parsed = new URL(normalized);
+  const hostSlug = parsed.hostname
+    .toLowerCase()
+    .replace(/^www\./, '')
+    .replace(/\.(com\.bd|org\.bd|net\.bd|co\.uk|com|org|net|tv|bd|info|news|io)$/i, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+
+  const meaningfulSegments = parsed.pathname
+    .split('/')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s && !FEED_PATH_SEGMENTS.has(s) && !/\.(xml|rss|atom|html|htm|php)$/i.test(s))
+    .slice(0, 2)
+    .map((s) => s.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''))
+    .filter(Boolean);
+
+  if (meaningfulSegments.length > 0) {
+    return `${hostSlug}-${meaningfulSegments.join('-')}`;
+  }
+  return hostSlug || parsed.hostname.toLowerCase();
+};
+
+const normalizeComparableUrl = (rawUrl) => {
+  if (!rawUrl) return '';
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const path = u.pathname.replace(/\/+$/, '').toLowerCase();
+    return `${host}${path}${u.search}`;
+  } catch {
+    return String(rawUrl).trim().toLowerCase().replace(/\/+$/, '');
+  }
+};
+
+export const findDuplicateSource = (existingSources = [], candidate = {}) => {
+  if (!Array.isArray(existingSources) || !candidate) return null;
+  const candId = String(candidate.id || '').trim().toLowerCase();
+  const candFeed = normalizeComparableUrl(candidate.url);
+  const candHome = normalizeComparableUrl(candidate.homepage);
+
+  return existingSources.find((src) => {
+    if (!src) return false;
+    if (candId && String(src.id || '').trim().toLowerCase() === candId) return true;
+    const srcFeed = normalizeComparableUrl(src.url);
+    if (candFeed && srcFeed && candFeed === srcFeed) return true;
+    const srcHome = normalizeComparableUrl(src.homepage);
+    if (!candFeed && !srcFeed && candHome && srcHome && candHome === srcHome) return true;
+    return false;
+  }) || null;
+};
+
+const looksLikeFeedUrl = (rawUrl) => {
+  try {
+    const u = new URL(rawUrl);
+    const full = `${u.hostname}${u.pathname}${u.search}`.toLowerCase();
+    return (
+      /\.(xml|rss|atom)(\?|$)/i.test(u.pathname) ||
+      /\/(rss|feed|feeds|atom)(\/|$)/i.test(u.pathname) ||
+      /^feeds\./i.test(u.hostname) ||
+      /[?&](feed|format)=(rss|rss2|atom|xml)/i.test(full)
+    );
+  } catch {
+    return false;
+  }
+};
+
+const isJunkFeedLink = (href, title = '') => {
+  const combined = `${href} ${title}`.toLowerCase();
+  return (
+    /\/comments\/feed/i.test(combined) ||
+    /comments\s+feed/i.test(combined) ||
+    /oembed/i.test(combined) ||
+    /wp-json/i.test(combined) ||
+    /xmlrpc/i.test(combined) ||
+    /\.json(\?|$)/i.test(href)
+  );
+};
+
+const extractFeedMetadata = (rawXml, fallbackUrl) => {
+  const sanitized = sanitizeFeedXml(rawXml);
+  const parser = new DOMParser();
+  let doc = parser.parseFromString(sanitized, 'application/xml');
+  if (doc.querySelector('parsererror')) {
+    doc = parser.parseFromString(injectMissingXmlNamespaces(sanitized), 'application/xml');
+  }
+  if (doc.querySelector('parsererror')) {
+    doc = parser.parseFromString(sanitized, 'text/html');
+  }
+
+  const channel = doc.querySelector('channel') || doc.querySelector('feed') || doc;
+  const titleNode = findChildByLocalNames(channel, ['title']);
+  const rawTitle = titleNode?.textContent?.replace(/\s+/g, ' ')?.trim() || '';
+  const cleanTitle = decodeBasicEntities(rawTitle.replace(/<[^>]*>/g, '')).split(/[|–—]/)[0].trim();
+
+  let homepage = null;
+  const linkNodes = Array.from(channel.children || []).filter(
+    (el) => (el.localName || el.tagName || '').toLowerCase() === 'link'
+  );
+  for (const linkEl of linkNodes) {
+    const rel = (linkEl.getAttribute('rel') || '').toLowerCase();
+    const href = linkEl.getAttribute('href');
+    if (href && (!rel || rel === 'alternate')) {
+      const resolved = resolveUrl(href, fallbackUrl);
+      if (resolved && !looksLikeFeedUrl(resolved)) {
+        homepage = resolved;
+        break;
+      }
+    }
+    const textLink = (linkEl.textContent || '').trim();
+    const resolvedText = resolveUrl(textLink, fallbackUrl);
+    if (resolvedText && !looksLikeFeedUrl(resolvedText)) {
+      homepage = resolvedText;
+      break;
+    }
+  }
+
+  if (!homepage) {
+    try {
+      homepage = new URL(fallbackUrl).origin;
+    } catch {
+      homepage = fallbackUrl;
+    }
+  }
+
+  return { title: cleanTitle, homepage };
+};
+
+const extractCleanSiteName = (doc, fallbackHostname) => {
+  const ogSiteName = doc.querySelector('meta[property="og:site_name"]')?.getAttribute('content')?.trim();
+  if (ogSiteName && ogSiteName.length >= 2 && ogSiteName.length <= 60) {
+    return ogSiteName;
+  }
+  const appName = doc.querySelector('meta[name="application-name"]')?.getAttribute('content')?.trim();
+  if (appName && appName.length >= 2 && appName.length <= 60) {
+    return appName;
+  }
+  const rawTitle = doc.querySelector('title')?.textContent?.split(/[|–—-]/)[0]?.trim();
+  if (rawTitle && rawTitle.length >= 2) {
+    return rawTitle.slice(0, 60);
+  }
+  return fallbackHostname.replace(/^www\./, '');
+};
+
 const fetchFeedText = (url, options = {}) =>
   fetchResilientText(url, {
     signal: options.signal,
@@ -104,32 +406,192 @@ const fetchPageHtml = (url, options = {}) =>
     fetchImpl: options.fetchImpl,
   });
 
-// Helper to discover RSS feed from a URL
+// Probe and validate a candidate RSS/Atom feed URL, returning parsed item count and sample headlines
+const probeFeedCandidate = async (candidateUrl, label, tempSource, options = {}) => {
+  if (options.signal?.aborted) throw createAbortError();
+  const xml = await fetchFeedText(candidateUrl, {
+    ...options,
+    timeoutMs: options.probeTimeoutMs || 5000,
+  });
+  if (!xml || !isValidFeedPayload(xml)) {
+    throw new Error('Not a valid feed');
+  }
+  const items = parseFeedXml(xml, { ...tempSource, url: candidateUrl }, { allowOld: true });
+  if (items.length === 0) {
+    throw new Error('Feed has no items');
+  }
+  const meta = extractFeedMetadata(xml, candidateUrl);
+  return {
+    url: candidateUrl,
+    title: label || meta.title || candidateUrl,
+    feedTitle: meta.title,
+    homepage: meta.homepage,
+    itemCount: items.length,
+    sampleHeadlines: items.slice(0, 3).map((item) => item.title),
+  };
+};
+
+// Discover and verify a news source from a website URL or direct RSS/Atom feed URL
 export const discoverSource = async (initialUrl, options = {}) => {
-  let url = String(initialUrl || '').trim();
-  if (!url.startsWith('http://') && !url.startsWith('https://')) {
-    url = 'https://' + url;
+  const { signal, onStage } = options;
+  const reportStage = (stageText) => {
+    if (signal?.aborted) throw createAbortError();
+    if (typeof onStage === 'function') onStage(stageText);
+  };
+
+  const url = normalizeSourceUrl(initialUrl);
+  if (!url) {
+    throw new Error('সঠিক ওয়েবসাইট বা RSS ফিডের লিংক দিন (যেমন: kalerkantho.com বা https://example.com/rss.xml)।');
   }
 
+  const parsedUrl = new URL(url);
+  const hostname = parsedUrl.hostname;
+  const cleanHost = hostname.replace(/^www\./, '');
+  const baseId = generateSourceId(url);
+  const defaultColor = pickSourceColor(baseId);
+
+  const buildFromDirectFeed = async () => {
+    reportStage('RSS/Atom ফিড যাচাই করা হচ্ছে...');
+    const tempSource = { id: baseId, name: cleanHost, url, homepage: parsedUrl.origin, color: defaultColor };
+    const probed = await probeFeedCandidate(url, '', tempSource, {
+      ...options,
+      probeTimeoutMs: options.timeoutMs || REQUEST_TIMEOUT_MS,
+    });
+    const resolvedHomepage = probed.homepage || parsedUrl.origin;
+    const name = probed.feedTitle && probed.feedTitle.length >= 2 ? probed.feedTitle : cleanHost;
+    const id = generateSourceId(url);
+    return {
+      name,
+      id,
+      url: probed.url,
+      homepage: resolvedHomepage,
+      color: pickSourceColor(id),
+      fetchMode: 'rss',
+      articleCount: probed.itemCount,
+      sampleHeadlines: probed.sampleHeadlines,
+      availableFeeds: [
+        {
+          url: probed.url,
+          title: probed.title,
+          itemCount: probed.itemCount,
+          sampleHeadlines: probed.sampleHeadlines,
+        },
+      ],
+    };
+  };
+
   try {
-    const html = await fetchPageHtml(url, options);
-    if (!html) throw new Error('Could not access site');
-
-    // 1. Check for RSS / Atom link tags
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(html, 'text/html');
-    const rssLink = doc.querySelector(
-      'link[type="application/rss+xml"], link[type="application/atom+xml"], link[rel="alternate"][href*="rss"], link[rel="alternate"][href*="feed"]'
-    );
-
-    let rssUrl = null;
-    if (rssLink) {
-      rssUrl = resolveUrl(rssLink.getAttribute('href'), url);
+    // 1. If the URL looks like a direct RSS/Atom feed, try parsing it as a feed first
+    if (looksLikeFeedUrl(url)) {
+      try {
+        return await buildFromDirectFeed();
+      } catch (feedErr) {
+        if (isAbortError(feedErr) || signal?.aborted) throw createAbortError();
+        // Fall through to HTML discovery in case it's a normal page with "/feed" in the path
+      }
     }
 
-    // 2. If no link tag, probe common feed paths concurrently in small batches
-    if (!rssUrl) {
-      const origin = new URL(url).origin;
+    // 2. Fetch page HTML for link-tag discovery & homepage scraping
+    reportStage('ওয়েবসাইট সংযোগ যাচাই করা হচ্ছে...');
+    let html = null;
+    try {
+      html = await fetchPageHtml(url, options);
+    } catch (htmlErr) {
+      if (isAbortError(htmlErr) || signal?.aborted) throw createAbortError();
+      html = null;
+    }
+
+    // 3. If HTML fetch failed (could be an unlabeled direct feed URL OR Cloudflare-blocked site)
+    if (!html) {
+      if (!looksLikeFeedUrl(url)) {
+        try {
+          return await buildFromDirectFeed();
+        } catch (directFeedErr) {
+          if (isAbortError(directFeedErr) || signal?.aborted) throw createAbortError();
+        }
+      }
+
+      // Try Google News RSS fallback for Cloudflare/403-protected sites
+      reportStage('সাইটটি সরাসরি ব্লক করেছে — Google News ফিড পরীক্ষা করা হচ্ছে...');
+      const fallbackSource = {
+        id: baseId,
+        name: cleanHost,
+        url: null,
+        homepage: url,
+        color: defaultColor,
+      };
+      const googleItems = await fetchFromGoogleNewsFallback(fallbackSource, { ...options, allowOld: true });
+      if (googleItems.length > 0) {
+        return {
+          ...fallbackSource,
+          fetchMode: 'google-news',
+          articleCount: googleItems.length,
+          sampleHeadlines: googleItems.slice(0, 3).map((item) => item.title),
+          availableFeeds: [],
+        };
+      }
+
+      throw new Error('সাইটটিতে সংযোগ করা যায়নি এবং Google News-এও এই ডোমেইনের খবর পাওয়া যায়নি।');
+    }
+
+    if (signal?.aborted) throw createAbortError();
+
+    // 4. Parse HTML metadata and collect all candidate RSS/Atom <link> tags
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(html, 'text/html');
+    const name = extractCleanSiteName(doc, hostname);
+    const tempSource = { id: baseId, name, url: null, homepage: url, color: defaultColor };
+
+    reportStage('RSS ফিড খোঁজা হচ্ছে...');
+    const linkEls = Array.from(
+      doc.querySelectorAll(
+        'link[type="application/rss+xml"], link[type="application/atom+xml"], link[rel="alternate"][href*="rss"], link[rel="alternate"][href*="feed"]'
+      )
+    );
+
+    const seenCandidates = new Set();
+    const linkCandidates = [];
+    for (const el of linkEls) {
+      const rawHref = el.getAttribute('href');
+      const resolved = resolveUrl(rawHref, url);
+      const title = (el.getAttribute('title') || '').trim();
+      if (!resolved || seenCandidates.has(resolved) || isJunkFeedLink(resolved, title)) continue;
+      seenCandidates.add(resolved);
+      linkCandidates.push({ url: resolved, title });
+      if (linkCandidates.length >= 6) break;
+    }
+
+    const validFeeds = [];
+
+    if (linkCandidates.length > 0) {
+      reportStage(`${linkCandidates.length}টি RSS ফিড যাচাই করা হচ্ছে...`);
+      const linkResults = await Promise.allSettled(
+        linkCandidates.map((cand) => probeFeedCandidate(cand.url, cand.title, tempSource, options))
+      );
+      if (signal?.aborted) throw createAbortError();
+
+      for (const res of linkResults) {
+        if (res.status === 'fulfilled') {
+          validFeeds.push(res.value);
+        }
+      }
+    }
+
+    // 5. If no valid <link> feeds found, probe section-relative + common origin feed paths
+    if (validFeeds.length === 0) {
+      reportStage('সাধারণ RSS পাথ পরীক্ষা করা হচ্ছে...');
+      const origin = parsedUrl.origin;
+      const trimmedPath = parsedUrl.pathname.replace(/\/+$/, '');
+      const candidateUrls = [];
+
+      if (trimmedPath && trimmedPath !== '/') {
+        candidateUrls.push(
+          `${origin}${trimmedPath}/feed`,
+          `${origin}${trimmedPath}/rss.xml`,
+          `${origin}${trimmedPath}/feed/`
+        );
+      }
+
       const commonPaths = [
         '/rss/rss.xml',
         '/feed/',
@@ -138,38 +600,162 @@ export const discoverSource = async (initialUrl, options = {}) => {
         '/rss',
         '/feed.xml',
         '/atom.xml',
-        '/feeds/posts/default'
+        '/feeds/posts/default',
       ];
+      for (const p of commonPaths) {
+        candidateUrls.push(origin + p);
+      }
 
-      for (let i = 0; i < commonPaths.length && !rssUrl; i += 4) {
-        const batch = commonPaths.slice(i, i + 4);
+      const uniquePaths = Array.from(new Set(candidateUrls)).filter((u) => !seenCandidates.has(u));
+
+      for (let i = 0; i < uniquePaths.length && validFeeds.length === 0; i += 4) {
+        if (signal?.aborted) throw createAbortError();
+        const batch = uniquePaths.slice(i, i + 4);
         const results = await Promise.allSettled(
-          batch.map(async (path) => {
-            const testUrl = origin + path;
-            const text = await fetchFeedText(testUrl, { ...options, timeoutMs: 4500 });
-            if (text && isValidFeedPayload(text)) return testUrl;
-            throw new Error('Not a feed');
-          })
+          batch.map((testUrl) => probeFeedCandidate(testUrl, '', tempSource, { ...options, probeTimeoutMs: 4500 }))
         );
-        const hit = results.find((r) => r.status === 'fulfilled');
-        if (hit) rssUrl = hit.value;
+        if (signal?.aborted) throw createAbortError();
+        for (const res of results) {
+          if (res.status === 'fulfilled') {
+            validFeeds.push(res.value);
+          }
+        }
       }
     }
 
-    const hostname = new URL(url).hostname;
-    const rawTitle = doc.querySelector('title')?.textContent?.split(/[|–—-]/)[0]?.trim();
-    const name = rawTitle && rawTitle.length >= 2 ? rawTitle : hostname;
-    const cleanId = hostname.replace(/^www\./, '').replace(/\.(com|org|net|tv|bd|info|co\.uk)$/i, '').replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').toLowerCase();
+    // Sort valid feeds: prefer higher item count (and non-tag/category feeds implicitly)
+    validFeeds.sort((a, b) => b.itemCount - a.itemCount);
+
+    if (validFeeds.length > 0) {
+      const primary = validFeeds[0];
+      return {
+        name,
+        id: baseId,
+        url: primary.url,
+        homepage: url,
+        color: defaultColor,
+        fetchMode: 'rss',
+        articleCount: primary.itemCount,
+        sampleHeadlines: primary.sampleHeadlines,
+        availableFeeds: validFeeds.map((f) => ({
+          url: f.url,
+          title: f.title,
+          itemCount: f.itemCount,
+          sampleHeadlines: f.sampleHeadlines,
+        })),
+      };
+    }
+
+    // 6. No valid RSS feed: verify homepage scraping yields headlines
+    reportStage('ওয়েবপেজ থেকে খবর পরীক্ষা করা হচ্ছে...');
+    const homeItems = parseHomepageHtml(html, tempSource);
+    if (homeItems.length > 0) {
+      return {
+        name,
+        id: baseId,
+        url: null,
+        homepage: url,
+        color: defaultColor,
+        fetchMode: 'scrape',
+        articleCount: homeItems.length,
+        sampleHeadlines: homeItems.slice(0, 3).map((item) => item.title),
+        availableFeeds: [],
+      };
+    }
+
+    // 7. Last resort: Google News RSS fallback
+    reportStage('Google News ফিড পরীক্ষা করা হচ্ছে...');
+    const googleItems = await fetchFromGoogleNewsFallback(tempSource, { ...options, allowOld: true });
+    if (googleItems.length > 0) {
+      return {
+        name,
+        id: baseId,
+        url: null,
+        homepage: url,
+        color: defaultColor,
+        fetchMode: 'google-news',
+        articleCount: googleItems.length,
+        sampleHeadlines: googleItems.slice(0, 3).map((item) => item.title),
+        availableFeeds: [],
+      };
+    }
+
+    throw new Error('এই সাইট থেকে কোনো খবর বা RSS ফিড পাওয়া যায়নি। সঠিক সংবাদ ওয়েবসাইট বা সরাসরি RSS লিংক দিন।');
+  } catch (e) {
+    if (isAbortError(e) || signal?.aborted) {
+      throw createAbortError();
+    }
+    throw e instanceof Error ? e : new Error('সংবাদ উৎস যাচাই করতে ব্যর্থ হয়েছে।');
+  }
+};
+
+// Test a single configured source and return live diagnostics
+export const testSource = async (source, options = {}) => {
+  if (!source) {
+    return { ok: false, count: 0, fetchMode: null, sampleHeadlines: [], error: 'অবৈধ সংবাদ উৎস' };
+  }
+  const { signal } = options;
+  if (signal?.aborted) throw createAbortError();
+
+  try {
+    const [rssResult, homeResult] = await Promise.allSettled([
+      fetchFromRSS(source, { ...options, allowOld: true }),
+      scrapeHomepage(source, options),
+    ]);
+    if (signal?.aborted) throw createAbortError();
+
+    const rssItems = rssResult.status === 'fulfilled' ? rssResult.value : [];
+    const homeItems = homeResult.status === 'fulfilled' ? homeResult.value : [];
+
+    if (rssItems.length > 0) {
+      return {
+        ok: true,
+        count: rssItems.length,
+        fetchMode: 'rss',
+        sampleHeadlines: rssItems.slice(0, 3).map((item) => item.title),
+        error: null,
+      };
+    }
+
+    if (homeItems.length > 0) {
+      return {
+        ok: true,
+        count: homeItems.length,
+        fetchMode: 'scrape',
+        sampleHeadlines: homeItems.slice(0, 3).map((item) => item.title),
+        error: null,
+      };
+    }
+
+    const googleItems = await fetchFromGoogleNewsFallback(source, { ...options, allowOld: true });
+    if (signal?.aborted) throw createAbortError();
+
+    if (googleItems.length > 0) {
+      return {
+        ok: true,
+        count: googleItems.length,
+        fetchMode: 'google-news',
+        sampleHeadlines: googleItems.slice(0, 3).map((item) => item.title),
+        error: null,
+      };
+    }
 
     return {
-      name,
-      id: cleanId || hostname,
-      url: rssUrl,
-      homepage: url,
-      color: '#' + Math.floor(Math.random() * 0xcccccc + 0x222222).toString(16).padStart(6, '0')
+      ok: false,
+      count: 0,
+      fetchMode: null,
+      sampleHeadlines: [],
+      error: 'কোনো খবর পাওয়া যায়নি',
     };
-  } catch (e) {
-    throw new Error('Failed to analyze site: ' + e.message);
+  } catch (err) {
+    if (isAbortError(err) || signal?.aborted) throw createAbortError();
+    return {
+      ok: false,
+      count: 0,
+      fetchMode: null,
+      sampleHeadlines: [],
+      error: err?.message || 'পরীক্ষা ব্যর্থ হয়েছে',
+    };
   }
 };
 

@@ -21,8 +21,16 @@ import {
     normalizeBanglaText,
     isFooterOrBoilerplate,
     stripBoilerplateBlocksFromRoot,
+    trimToMainProseIsland,
+    deduplicateBlocksInRoot,
+    cleanInlineNoiseInRoot,
+    extractFingerprintableBlocks,
     formatArticleHtmlForReadability,
 } from '../utils/articleCleaner';
+import {
+    getLearnedBoilerplateHashes,
+    recordArticleBlockFingerprints,
+} from './database/repositories/boilerplateRepository';
 
 export { isFooterOrBoilerplate, formatArticleHtmlForReadability };
 
@@ -939,9 +947,11 @@ const removeIfEmptyWrapper = (el, root) => {
 };
 
 // Semantic DOM cleaner: removes Google News/follow banners, inline "Read More" cards,
-// trailing Popular/Latest/Related/Tag widgets, duplicate leading metadata, and empty wrappers.
-export const cleanArticleDom = (html) => {
+// trailing Popular/Latest/Related/Tag widgets, duplicate leading metadata, learned
+// cross-article boilerplate, title echoes, inline noise, and non-prose edge chrome.
+export const cleanArticleDom = (html, options = {}) => {
     if (!html || typeof html !== 'string') return html;
+    const { title = null, learnedHashes = null } = options;
 
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
@@ -1148,10 +1158,19 @@ export const cleanArticleDom = (html) => {
     });
 
     // 7. Intelligent block-level news vs. non-news classifier (strips mastheads,
-    //    imprints, contact/phone/fax/email footers, copyright & promo clusters)
-    stripBoilerplateBlocksFromRoot(root);
+    //    imprints, contact/phone/fax/email footers, learned source boilerplate & promo clusters)
+    stripBoilerplateBlocksFromRoot(root, { learnedHashes });
 
-    // 8. Final sweep of empty wrapper elements
+    // 8. Main prose island trimmer (prunes leading/trailing low-prose chrome outside the story)
+    trimToMainProseIsland(root);
+
+    // 9. Title-echo & duplicate paragraph deduplication
+    deduplicateBlocksInRoot(root, { title });
+
+    // 10. Surgical inline noise cleanup (glued reporter initials, inline Read More tails, datelines)
+    cleanInlineNoiseInRoot(root);
+
+    // 11. Final sweep of empty wrapper elements
     Array.from(root.querySelectorAll('p, div, figure, section, span')).forEach((el) => {
         if (!root.contains(el)) return;
         if (!normalizeBanglaText(el.textContent) && !el.querySelector('img, video, audio, table, br')) {
@@ -1163,8 +1182,9 @@ export const cleanArticleDom = (html) => {
 };
 
 // Pure HTML -> Article extraction pipeline (exported for direct unit testing)
-export const extractArticleFromHtml = async (html, url, sourceId) => {
+export const extractArticleFromHtml = async (html, url, sourceId, options = {}) => {
     if (!html) return null;
+    const { learnedHashes = null, recordFingerprints = false } = options;
 
     const parser = new DOMParser();
     const metaDoc = parser.parseFromString(html, 'text/html');
@@ -1201,13 +1221,22 @@ export const extractArticleFromHtml = async (html, url, sourceId) => {
 
     const leadImage = meta.leadImage || winner.image || null;
     const deduplicatedHtml = deduplicateImages(winner.contentHtml, leadImage, sourceId);
+    const articleTitle = winner.title || meta.title || null;
+
+    // Record raw candidate blocks into SQLite so recurring source boilerplate is auto-learned
+    if (recordFingerprints && sourceId && url) {
+        const fingerprintBlocks = extractFingerprintableBlocks(deduplicatedHtml);
+        recordArticleBlockFingerprints(sourceId, url, fingerprintBlocks).catch(() => {});
+    }
+
     const cleanedHtml = cleanArticleDom(
-        postProcessContent(deduplicatedHtml, sourceId)
+        postProcessContent(deduplicatedHtml, sourceId),
+        { title: articleTitle, learnedHashes }
     );
     const processedHtml = formatArticleHtmlForReadability(cleanedHtml);
     const cleanText = stripTags(processedHtml) || winner.content;
 
-    if (isFooterOrBoilerplate(cleanText) || cleanText.length < 100) {
+    if (isFooterOrBoilerplate(cleanText, { learnedHashes }) || cleanText.length < 100) {
         return { ampUrl: meta.ampUrl, meta, best: null };
     }
 
@@ -1286,10 +1315,16 @@ export const scrapeArticle = async (url, sourceId, options = {}) => {
     const work = (async () => {
         try {
             console.log(`📄 Scraping: ${url}`);
+            // Load any cross-article learned boilerplate hashes for this source (0ms when cached)
+            const learnedHashes = sourceId
+                ? await getLearnedBoilerplateHashes(sourceId).catch(() => null)
+                : null;
+            const extractOpts = { learnedHashes, recordFingerprints: Boolean(sourceId && !fetcher) };
+
             const html = await fetchHtml(url, signal);
             if (signal?.aborted) return null;
 
-            const primary = html ? await extractArticleFromHtml(html, url, sourceId) : null;
+            const primary = html ? await extractArticleFromHtml(html, url, sourceId, extractOpts) : null;
             if (signal?.aborted) return null;
 
             let best = primary?.best || null;
@@ -1299,7 +1334,7 @@ export const scrapeArticle = async (url, sourceId, options = {}) => {
                 console.log(`⚡ Primary content thin/missing, trying AMP URL: ${primary.ampUrl}`);
                 const ampHtml = await fetchHtml(primary.ampUrl, signal);
                 if (ampHtml && !signal?.aborted) {
-                    const ampExtracted = await extractArticleFromHtml(ampHtml, primary.ampUrl, sourceId);
+                    const ampExtracted = await extractArticleFromHtml(ampHtml, primary.ampUrl, sourceId, extractOpts);
                     if (ampExtracted?.best && (!best || ampExtracted.best.content.length > best.content.length)) {
                         best = {
                             ...ampExtracted.best,
@@ -1317,7 +1352,7 @@ export const scrapeArticle = async (url, sourceId, options = {}) => {
                 console.log(`🌐 Falling back to rendered-HTML reader for: ${url}`);
                 const renderedHtml = await (renderedFetcher || fetchRenderedReaderHtml)(url, signal);
                 if (renderedHtml && !signal?.aborted) {
-                    const renderedExtracted = await extractArticleFromHtml(renderedHtml, url, sourceId);
+                    const renderedExtracted = await extractArticleFromHtml(renderedHtml, url, sourceId, extractOpts);
                     if (renderedExtracted?.best && (!best || renderedExtracted.best.content.length > best.content.length)) {
                         best = {
                             ...renderedExtracted.best,

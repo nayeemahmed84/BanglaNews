@@ -494,3 +494,39 @@ export function clusterArticles(articles, thresholdOrOptions = DEFAULT_CLUSTER_T
         };
     });
 }
+
+/**
+ * Finds newly arrived unread articles that cluster with a story the user has
+ * already read, so they can be automatically marked as read instead of
+ * flipping an already-read story card back to unread.
+ *
+ * @param {Array} articles - Full merged article list
+ * @param {Set<string>} readIds - Already-read article IDs
+ * @param {Set<string>} newlyArrivedIds - IDs of articles that just arrived in this refresh/fetch
+ * @param {Object} [options] - Optional clustering options
+ * @returns {Array} Newly arrived articles to auto-mark as read
+ */
+export function findNewlyArrivedRelatedReadArticles(articles, readIds, newlyArrivedIds, options = {}) {
+    if (!Array.isArray(articles) || articles.length < 2) return [];
+    const readSet = readIds instanceof Set ? readIds : new Set(readIds || []);
+    const arrivalSet = newlyArrivedIds instanceof Set ? newlyArrivedIds : new Set(newlyArrivedIds || []);
+    if (readSet.size === 0 || arrivalSet.size === 0) return [];
+
+    const clusters = clusterArticles(articles, options);
+    const toAutoRead = [];
+
+    for (const cluster of clusters) {
+        if (!cluster.isCluster) continue;
+        const members = [cluster.primary, ...(cluster.related || [])].filter(Boolean);
+        const hasAlreadyRead = members.some((article) => article?.id && readSet.has(article.id));
+        if (!hasAlreadyRead) continue;
+
+        for (const article of members) {
+            if (article?.id && !readSet.has(article.id) && arrivalSet.has(article.id)) {
+                toAutoRead.push(article);
+            }
+        }
+    }
+
+    return toAutoRead;
+}

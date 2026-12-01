@@ -1,12 +1,20 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import {
     classifyTextBlock,
+    scoreJournalisticProse,
     isFooterOrBoilerplate,
+    hashArticleBlock,
     splitIntoSentences,
     formatPlainTextForReadability,
     formatArticleHtmlForReadability,
 } from './articleCleaner';
 import { cleanArticleDom, extractArticleFromHtml, scrapeArticle } from '../services/articleScraper';
+import { setupTestDatabase } from '../services/database/testHelpers';
+import {
+    recordArticleBlockFingerprints,
+    getLearnedBoilerplateHashes,
+    clearLearnedBoilerplateCache,
+} from '../services/database/repositories/boilerplateRepository';
 
 const KALBELA_MASTHEAD_TEXT = `
 সম্পাদক: সন্তোষ শর্মা । প্রকাশক: মিয়া নুরুদ্দিন আহাম্মেদ অপু
@@ -152,5 +160,117 @@ describe('articleCleaner readability formatting', () => {
         expect(paragraphs.join(' ')).toContain('হালকা বৃষ্টিপাত');
         expect(paragraphs.join(' ')).not.toContain('সন্তোষ শর্মা');
         expect(paragraphs.join(' ')).not.toContain('৫৫১৬১৬৬২');
+    });
+
+    it('splits long <p> elements containing <strong> and <a> without corrupting inline markup, styles lead & pull-quotes', () => {
+        const richWall = `
+            <p>
+                <strong>মেট্রোরেল কর্তৃপক্ষ</strong> জানিয়েছে, রাজধানীর যানজট নিরসনে নতুন রুট চালু হচ্ছে।
+                দ্বিতীয় বাক্যে বলা হয়েছে <a href="https://example.com/metro">বিস্তারিত পরিকল্পনা</a> আগামী সপ্তাহে প্রকাশ করা হবে।
+                তৃতীয় বাক্যে পরিবহন বিশেষজ্ঞরা এই উদ্যোগকে অত্যন্ত ইতিবাচক বলে অভিহিত করেছেন।
+                চতুর্থ বাক্যে উল্লেখ করা হয়েছে যে এতে প্রতিদিন লাখো যাত্রী উপকৃত হবেন।
+            </p>
+            <p>“নতুন মেট্রোরেল রুট চালু হলে রাজধানীর যাতায়াত ব্যবস্থায় যুগান্তকারী পরিবর্তন আসবে এবং মানুষের কর্মঘণ্টা সাশ্রয় হবে।”</p>
+        `;
+
+        const formatted = formatArticleHtmlForReadability(richWall);
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(formatted, 'text/html');
+        const paragraphs = Array.from(doc.querySelectorAll('p'));
+        const pullQuote = doc.querySelector('blockquote.article-pullquote');
+
+        expect(paragraphs.length).toBeGreaterThanOrEqual(2);
+        expect(paragraphs[0].classList.contains('article-lead-p')).toBe(true);
+        expect(doc.querySelector('strong')?.textContent).toBe('মেট্রোরেল কর্তৃপক্ষ');
+        expect(doc.querySelector('a')?.getAttribute('href')).toBe('https://example.com/metro');
+        expect(pullQuote).not.toBeNull();
+        expect(pullQuote.textContent).toContain('যুগান্তকারী পরিবর্তন');
+    });
+});
+
+describe('articleCleaner advanced intelligence (prose island, inline surgery, dedupe, SQLite fingerprinting)', () => {
+    beforeEach(async () => {
+        clearLearnedBoilerplateCache();
+    });
+
+    it('strips headline echoes, duplicate paragraphs, leading/trailing chrome, and glued inline noise while styling datelines', () => {
+        const title = 'উদয়ন উচ্চ মাধ্যমিক বিদ্যালয়ের নাম পরিবর্তনের সিদ্ধান্ত';
+        const dirty = `
+            <div>Home > National > Education</div>
+            <div>Share Tweet Print</div>
+            <h2>উদয়ন উচ্চ মাধ্যমিক বিদ্যালয়ের নাম পরিবর্তনের সিদ্ধান্ত</h2>
+            <p>অনলাইন ডেস্ক: ঢাকা: রাজধানীর ঐতিহ্যবাহী উদয়ন উচ্চ মাধ্যমিক বিদ্যালয়ের নাম পরিবর্তনের সিদ্ধান্ত নিয়েছে কর্তৃপক্ষ।</p>
+            <p>শিক্ষা মন্ত্রণালয়ের এক প্রজ্ঞাপনে জানানো হয়েছে, আগামী শিক্ষাবর্ষ থেকে নতুন নাম কার্যকর হবে এবং শিক্ষার্থীরা এতে উপকৃত হবেন বলে সংশ্লিষ্ট কর্মকর্তারা জানিয়েছেন।</p>
+            <p>শিক্ষা মন্ত্রণালয়ের এক প্রজ্ঞাপনে জানানো হয়েছে, আগামী শিক্ষাবর্ষ থেকে নতুন নাম কার্যকর হবে এবং শিক্ষার্থীরা এতে উপকৃত হবেন বলে সংশ্লিষ্ট কর্মকর্তারা জানিয়েছেন।</p>
+            <p>বিদ্যালয়ের পরিচালনা পর্ষদের বৈঠকে এ বিষয়ে চূড়ান্ত অনুমোদন দেওয়া হয় বলে জানা গেছে। /এসএনআর/এএসএম</p>
+            <div>Comments (0)</div>
+            <div><a href="/next">পরবর্তী সংবাদ</a></div>
+        `;
+
+        const cleaned = cleanArticleDom(dirty, { title });
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(cleaned, 'text/html');
+
+        // Breadcrumb, share bar, headline echo, trailing comment & link removed
+        expect(cleaned).not.toContain('Home > National');
+        expect(cleaned).not.toContain('Share Tweet Print');
+        expect(doc.querySelector('h2')).toBeNull();
+        expect(cleaned).not.toContain('Comments (0)');
+        expect(cleaned).not.toContain('পরবর্তী সংবাদ');
+
+        // Inline surgery: desk prefix & trailing reporter initials removed, dateline styled
+        expect(cleaned).not.toContain('অনলাইন ডেস্ক:');
+        expect(cleaned).not.toContain('/এসএনআর/এএসএম');
+        expect(doc.querySelector('strong.article-dateline')?.textContent).toBe('ঢাকা:');
+
+        // Duplicate paragraph appears only once
+        const matches = cleaned.match(/শিক্ষা মন্ত্রণালয়ের এক প্রজ্ঞাপনে/g) || [];
+        expect(matches).toHaveLength(1);
+    });
+
+    it('scores positive journalistic prose higher than non-sentence widget chrome', () => {
+        const newsScore = scoreJournalisticProse(
+            'আবহাওয়া অধিদপ্তর জানিয়েছে, আগামী ২৪ ঘণ্টায় দেশের বিভিন্ন স্থানে হালকা বৃষ্টি হতে পারে। এতে তাপমাত্রা কিছুটা কমবে বলে কর্মকর্তারা জানান।'
+        );
+        const chromeScore = scoreJournalisticProse('Share on Facebook | Follow us', {
+            dominantScript: 'bangla',
+            linkRatio: 0.9,
+        });
+        expect(newsScore).toBeGreaterThan(4);
+        expect(chromeScore).toBe(0);
+    });
+
+    it('learns unseen site boilerplate across 3 distinct articles in SQLite and strips it automatically', async () => {
+        await setupTestDatabase();
+        clearLearnedBoilerplateCache();
+
+        const customBoilerplate = 'এই পোর্টালের যেকোনো লেখা বা ছবি বিনা অনুমতিতে পুনঃপ্রকাশ করা সম্পূর্ণ নিষিদ্ধ বলে গণ্য হবে।';
+        const uniqueNews1 = 'খুলনায় নতুন শিল্পাঞ্চল স্থাপনের কাজ দ্রুত এগিয়ে চলছে বলে জানিয়েছেন সংশ্লিষ্ট কর্মকর্তারা।';
+        const uniqueNews2 = 'সিলেটে চা উৎপাদনে চলতি মৌসুমে নতুন রেকর্ড গড়েছে বাগান মালিকরা।';
+        const uniqueNews3 = 'রাজশাহীতে আমের বাম্পার ফলনের আশা করছেন স্থানীয় চাষিরা।';
+
+        // Reopening article-1 twice must NOT inflate seen_count
+        await recordArticleBlockFingerprints('custom-portal', 'art-1', [uniqueNews1, customBoilerplate]);
+        await recordArticleBlockFingerprints('custom-portal', 'art-1', [uniqueNews1, customBoilerplate]);
+        let learned = await getLearnedBoilerplateHashes('custom-portal');
+        expect(learned.has(hashArticleBlock(customBoilerplate))).toBe(false);
+
+        // Seen across 3 distinct articles -> automatically learned as boilerplate!
+        await recordArticleBlockFingerprints('custom-portal', 'art-2', [uniqueNews2, customBoilerplate]);
+        await recordArticleBlockFingerprints('custom-portal', 'art-3', [uniqueNews3, customBoilerplate]);
+
+        learned = await getLearnedBoilerplateHashes('custom-portal');
+        expect(learned.has(hashArticleBlock(customBoilerplate))).toBe(true);
+        expect(learned.has(hashArticleBlock(uniqueNews1))).toBe(false);
+
+        const articleHtml = `
+            <article>
+                <p>${uniqueNews3}</p>
+                <p>${customBoilerplate}</p>
+            </article>
+        `;
+        const cleaned = cleanArticleDom(articleHtml, { learnedHashes: learned });
+        expect(cleaned).toContain('রাজশাহীতে আমের বাম্পার ফলনের');
+        expect(cleaned).not.toContain('বিনা অনুমতিতে পুনঃপ্রকাশ');
     });
 });

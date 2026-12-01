@@ -1,5 +1,14 @@
 import { describe, it, expect, vi } from 'vitest';
-import { fetchNewsWithStatus, SOURCE_CONCURRENCY_LIMIT } from './newsService';
+import {
+    fetchNewsWithStatus,
+    SOURCE_CONCURRENCY_LIMIT,
+    discoverSource,
+    testSource,
+    generateSourceId,
+    findDuplicateSource,
+    normalizeSourceUrl,
+    POPULAR_BANGLA_SOURCES
+} from './newsService';
 
 const makeSources = (count) =>
     Array.from({ length: count }, (_, idx) => ({
@@ -134,5 +143,175 @@ describe('fetchNewsWithStatus bounded concurrency & cancellation', () => {
         await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
         expect(started.length).toBeLessThanOrEqual(2);
         expect(onProgress).not.toHaveBeenCalled();
+    });
+});
+
+
+const makeResponse = (body, contentType = 'text/html; charset=utf-8', status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: {
+        get: (key) => (key.toLowerCase() === 'content-type' ? contentType : null)
+    },
+    text: async () => body,
+    arrayBuffer: async () => new TextEncoder().encode(body).buffer
+});
+
+const SAMPLE_RSS = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>দৈনিক পরীক্ষা | বাংলা খবর</title>
+    <link>https://testportal.com.bd</link>
+    <item>
+      <title>ঢাকায় নতুন মেট্রোরেল স্টেশন চালু হয়েছে আজ</title>
+      <link>https://testportal.com.bd/news/1</link>
+      <pubDate>${new Date().toUTCString()}</pubDate>
+      <description>বিস্তারিত সংবাদ এখানে রয়েছে।</description>
+    </item>
+    <item>
+      <title>বাংলাদেশ ক্রিকেট দলের নতুন স্কোয়াড ঘোষণা</title>
+      <link>https://testportal.com.bd/news/2</link>
+      <pubDate>${new Date().toUTCString()}</pubDate>
+      <description>খেলাধুলার খবর।</description>
+    </item>
+  </channel>
+</rss>`;
+
+describe('source URL normalization, ID generation & deduplication', () => {
+    it('normalizes valid URLs and rejects invalid non-URL text', () => {
+        expect(normalizeSourceUrl('kalerkantho.com')).toBe('https://kalerkantho.com/');
+        expect(normalizeSourceUrl('https://www.prothomalo.com/sports')).toBe('https://www.prothomalo.com/sports');
+        expect(normalizeSourceUrl('কালের কণ্ঠ')).toBeNull();
+        expect(normalizeSourceUrl('')).toBeNull();
+    });
+
+    it('generates distinct IDs for subdomains and section pages', () => {
+        expect(generateSourceId('https://bangla.bdnews24.com')).toBe('bangla-bdnews24');
+        expect(generateSourceId('https://en.prothomalo.com')).toBe('en-prothomalo');
+        expect(generateSourceId('https://www.prothomalo.com/sports')).toBe('prothomalo-sports');
+        expect(generateSourceId('https://www.prothomalo.com/feed/')).toBe('prothomalo');
+    });
+
+    it('deduplicates by ID, normalized feed URL, or homepage', () => {
+        const existing = [
+            { id: 'prothom-alo', name: 'প্রথম আলো', url: 'https://www.prothomalo.com/feed/', homepage: 'https://www.prothomalo.com' }
+        ];
+        expect(findDuplicateSource(existing, { id: 'other', url: 'https://prothomalo.com/feed' })).toBeTruthy();
+        expect(findDuplicateSource(existing, { id: 'prothom-alo', url: 'https://other.com/rss' })).toBeTruthy();
+        expect(findDuplicateSource(existing, { id: 'prothomalo-sports', url: 'https://prothomalo.com/sports/feed', homepage: 'https://prothomalo.com/sports' })).toBeNull();
+    });
+
+    it('exposes curated popular Bangla news sources', () => {
+        expect(POPULAR_BANGLA_SOURCES.length).toBeGreaterThanOrEqual(10);
+        for (const src of POPULAR_BANGLA_SOURCES) {
+            expect(src.id).toBeTruthy();
+            expect(src.name).toBeTruthy();
+            expect(src.homepage).toMatch(/^https?:\/\//);
+        }
+    });
+});
+
+describe('discoverSource & testSource enhancements', () => {
+    it('supports direct RSS feed URLs and extracts channel title, homepage, and sample headlines', async () => {
+        const fetchImpl = vi.fn(async () => makeResponse(SAMPLE_RSS, 'application/rss+xml'));
+        const stages = [];
+
+        const result = await discoverSource('https://testportal.com.bd/rss.xml', {
+            fetchImpl,
+            onStage: (s) => stages.push(s)
+        });
+
+        expect(result.fetchMode).toBe('rss');
+        expect(result.url).toBe('https://testportal.com.bd/rss.xml');
+        expect(result.homepage).toBe('https://testportal.com.bd/');
+        expect(result.name).toBe('দৈনিক পরীক্ষা');
+        expect(result.articleCount).toBe(2);
+        expect(result.sampleHeadlines).toHaveLength(2);
+        expect(stages.length).toBeGreaterThan(0);
+    });
+
+    it('filters out comments feeds and returns multiple valid discovered feeds', async () => {
+        const html = `<!doctype html>
+        <html>
+          <head>
+            <meta property="og:site_name" content="বাংলা পোর্টাল" />
+            <link rel="alternate" type="application/rss+xml" title="Comments Feed" href="/comments/feed/" />
+            <link rel="alternate" type="application/rss+xml" title="মূল ফিড" href="/feed/" />
+            <link rel="alternate" type="application/rss+xml" title="খেলাধুলা" href="/sports/feed/" />
+          </head>
+          <body><main><p>হোমপেজ</p></main></body>
+        </html>`;
+
+        const sportsRss = `<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>খেলাধুলা</title>
+          <item><title>বিশ্বকাপ ফুটবলের প্রস্তুতি শুরু</title><link>https://portal.bd/s/1</link><pubDate>${new Date().toUTCString()}</pubDate></item>
+        </channel></rss>`;
+
+        const fetchImpl = vi.fn(async (reqUrl) => {
+            const u = decodeURIComponent(String(reqUrl));
+            if (u.includes('/comments/feed')) {
+                throw new Error('Should not probe comments feed');
+            }
+            if (u.includes('/sports/feed')) {
+                return makeResponse(sportsRss, 'application/rss+xml');
+            }
+            if (u.includes('/feed')) {
+                return makeResponse(SAMPLE_RSS, 'application/rss+xml');
+            }
+            return makeResponse(html, 'text/html');
+        });
+
+        const result = await discoverSource('portal.bd', { fetchImpl });
+
+        expect(result.name).toBe('বাংলা পোর্টাল');
+        expect(result.fetchMode).toBe('rss');
+        expect(result.availableFeeds).toHaveLength(2);
+        expect(result.url).toBe('https://portal.bd/feed/');
+        expect(result.articleCount).toBe(2);
+    });
+
+    it('falls back to Google News RSS when direct site access is blocked (Cloudflare/403)', async () => {
+        const googleRss = `<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>Google News</title>
+          <item><title>ব্লকড সাইটের গুরুত্বপূর্ণ খবর - Blocked Portal</title><link>https://news.google.com/articles/1</link><pubDate>${new Date().toUTCString()}</pubDate></item>
+        </channel></rss>`;
+
+        const fetchImpl = vi.fn(async (reqUrl) => {
+            const u = decodeURIComponent(String(reqUrl));
+            if (u.includes('news.google.com/rss/search')) {
+                return makeResponse(googleRss, 'application/rss+xml');
+            }
+            return makeResponse('<html><title>Just a moment...</title>cf-browser-verification</html>', 'text/html', 403);
+        });
+
+        const result = await discoverSource('blockedportal.com.bd', { fetchImpl });
+
+        expect(result.fetchMode).toBe('google-news');
+        expect(result.url).toBeNull();
+        expect(result.articleCount).toBe(1);
+        expect(result.sampleHeadlines[0]).toBe('ব্লকড সাইটের গুরুত্বপূর্ণ খবর');
+    });
+
+    it('rejects invalid input with a clear Bengali error message', async () => {
+        await expect(discoverSource('not a valid url')).rejects.toThrow(/সঠিক ওয়েবসাইট বা RSS/);
+    });
+
+    it('supports live testSource diagnostics', async () => {
+        const fetchImpl = vi.fn(async (reqUrl) => {
+            if (String(reqUrl).includes('rss.xml')) {
+                return makeResponse(SAMPLE_RSS, 'application/rss+xml');
+            }
+            return makeResponse('<html><body></body></html>', 'text/html');
+        });
+
+        const diag = await testSource(
+            { id: 'test', name: 'টেস্ট', url: 'https://testportal.com.bd/rss.xml', homepage: 'https://testportal.com.bd' },
+            { fetchImpl }
+        );
+
+        expect(diag.ok).toBe(true);
+        expect(diag.fetchMode).toBe('rss');
+        expect(diag.count).toBe(2);
+        expect(diag.sampleHeadlines).toHaveLength(2);
     });
 });

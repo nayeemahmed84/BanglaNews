@@ -47,7 +47,7 @@ import {
 import ProgressBar from './components/ProgressBar';
 import { scrapeImagesForArticles } from './services/imageScraper';
 import { getOfflineArticles } from './services/offlineStorage';
-import { clusterArticles } from './utils/storyClustering';
+import { clusterArticles, findNewlyArrivedRelatedReadArticles } from './utils/storyClustering';
 import StoryCluster from './components/StoryCluster';
 import { getTrendingTopics } from './utils/textAnalysis';
 import NewsTicker from './components/NewsTicker';
@@ -106,6 +106,7 @@ function App() {
   const [backgroundRefreshing, setBackgroundRefreshing] = useState(false);
   const [error, setError] = useState(null);
   const [failedSources, setFailedSources] = useState([]);
+  const [sourceStatuses, setSourceStatuses] = useState([]);
   const refreshAbortRef = useRef(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState(() => normalizeCategoryId(DEFAULT_SETTINGS.defaultCategory));
@@ -363,6 +364,60 @@ function App() {
     stateRef.current = { readIds, settings, allNews, readingHistory };
   }, [readIds, settings, allNews, readingHistory]);
 
+  // Auto-mark newly arrived articles as read if they cluster with a story the user already read
+  const applyAutoReadForRelatedArrivals = useCallback(async (prevNews, mergedData) => {
+    const {
+      readIds: latestReadIds,
+      readingHistory: currentHistory,
+      settings: latestSettings,
+    } = stateRef.current;
+
+    if (
+      !latestSettings?.enableClustering ||
+      !latestSettings?.trackReadArticles ||
+      !latestReadIds ||
+      latestReadIds.size === 0
+    ) {
+      return mergedData;
+    }
+
+    const prevIds = new Set((prevNews || []).map((a) => a?.id).filter(Boolean));
+    const newlyArrivedIds = new Set(
+      (mergedData || [])
+        .filter((a) => a?.id && !prevIds.has(a.id))
+        .map((a) => a.id)
+    );
+
+    if (newlyArrivedIds.size === 0) return mergedData;
+
+    const autoReadArticles = findNewlyArrivedRelatedReadArticles(
+      mergedData,
+      latestReadIds,
+      newlyArrivedIds
+    );
+
+    if (autoReadArticles.length === 0) return mergedData;
+
+    const autoReadIdSet = new Set(autoReadArticles.map((a) => a.id));
+
+    try {
+      const nextHistory = await recordArticlesReadAsync(currentHistory, autoReadArticles);
+      setReadingHistoryState((prev) => ({
+        ...prev,
+        corrupted: false,
+        history: nextHistory,
+      }));
+    } catch (err) {
+      console.error('Failed to auto-mark related arrivals as read:', err);
+    }
+
+    return mergedData.map((article) =>
+      autoReadIdSet.has(article.id)
+        ? { ...article, isNew: false, isCached: true, isRead: true }
+        : article
+    );
+  }, []);
+
   const loadNews = useCallback(async (showLoading = true, isAutoRefresh = false) => {
     if (refreshAbortRef.current) {
       refreshAbortRef.current.abort();
@@ -408,7 +463,7 @@ function App() {
       setProgress({ current: 0, total: enabledSourcesList.length });
       setFailedSources([]);
 
-      const { items: data, failedSources: failed } = await fetchNewsWithStatus(
+      const { items: data, sourceStatuses: statuses, failedSources: failed } = await fetchNewsWithStatus(
         enabledSourcesList,
         (current, total) => {
           if (!controller.signal.aborted && refreshAbortRef.current === controller) {
@@ -426,6 +481,7 @@ function App() {
         settings.enabledSources.includes(item.sourceId)
       );
 
+      setSourceStatuses(statuses || []);
       setFailedSources(failed);
 
       if (filteredBySource.length === 0 && failed.length > 0 && !hasCachedRows) {
@@ -437,13 +493,14 @@ function App() {
           readIds: latestReadIds,
           isAutoRefresh,
         });
+        const finalMergedData = await applyAutoReadForRelatedArrivals(prevNews, mergedData);
 
         try {
-          await upsertArticles(mergedData);
+          await upsertArticles(finalMergedData);
           if (controller.signal.aborted || refreshAbortRef.current !== controller) {
             return;
           }
-          setAllNews(mergedData);
+          setAllNews(finalMergedData);
           setStorageWriteError(null);
           setError(null);
           setLastUpdated(new Date());
@@ -451,7 +508,7 @@ function App() {
             setUnreadPage(1);
             setReadPage(1);
           }
-          setTimeout(() => scrapeImages(mergedData), 1000);
+          setTimeout(() => scrapeImages(finalMergedData), 1000);
         } catch (dbWriteErr) {
           console.error('SQLite feed upsert failed:', dbWriteErr);
           setStorageWriteError('নতুন সংবাদ ডেটাবেসে সংরক্ষণ করা যায়নি।');
@@ -475,7 +532,45 @@ function App() {
         setProgress({ current: 0, total: 0 });
       }
     }
-  }, [scrapeImages, settings.sources, settings.enabledSources]);
+  }, [scrapeImages, settings.sources, settings.enabledSources, applyAutoReadForRelatedArrivals]);
+
+  // Targeted background fetch for newly added or edited sources
+  const handleSourcesAdded = useCallback(async (addedSources = []) => {
+    const list = Array.isArray(addedSources) ? addedSources.filter(Boolean) : [];
+    if (list.length === 0) return;
+
+    try {
+      setBackgroundRefreshing(true);
+      const { items: freshItems, sourceStatuses: newStatuses } = await fetchNewsWithStatus(list);
+
+      if (Array.isArray(newStatuses) && newStatuses.length > 0) {
+        setSourceStatuses((prev) => {
+          const byId = new Map((prev || []).map((st) => [st.sourceId, st]));
+          for (const st of newStatuses) {
+            if (st && st.sourceId) byId.set(st.sourceId, st);
+          }
+          return Array.from(byId.values());
+        });
+      }
+
+      if (freshItems.length > 0) {
+        const { readIds: latestReadIds, allNews: latestAllNews } = stateRef.current;
+        const mergedData = mergeFetchedArticles(latestAllNews, freshItems, {
+          readIds: latestReadIds,
+          isAutoRefresh: true,
+        });
+        const finalMergedData = await applyAutoReadForRelatedArrivals(latestAllNews, mergedData);
+        await upsertArticles(finalMergedData);
+        setAllNews(finalMergedData);
+        setLastUpdated(new Date());
+        setTimeout(() => scrapeImages(freshItems), 500);
+      }
+    } catch (err) {
+      console.warn('Targeted fetch for added sources failed:', err);
+    } finally {
+      setBackgroundRefreshing(false);
+    }
+  }, [scrapeImages, applyAutoReadForRelatedArrivals]);
 
   // Initial load (gated on SQLite hydration completing)
   useEffect(() => {
@@ -1263,6 +1358,8 @@ function App() {
             currentSettings={settings}
             onSettingsChange={handleSettingsChange}
             onClearHistory={handleClearHistory}
+            sourceStatuses={sourceStatuses}
+            onSourcesAdded={handleSourcesAdded}
           />
         </LazyFeatureBoundary>
       )}

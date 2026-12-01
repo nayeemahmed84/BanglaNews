@@ -293,6 +293,24 @@
     margin-bottom: 1.35em;
 }
 
+.modal-description p.article-lead-p {
+    font-size: 1.06em;
+    font-weight: 500;
+    line-height: 1.85;
+    color: var(--text-main);
+}
+
+.modal-description .article-dateline {
+    font-weight: 700;
+    color: var(--primary);
+    letter-spacing: 0.01em;
+}
+
+.modal-description blockquote.article-pullquote {
+    font-size: 1.04em;
+    line-height: 1.8;
+}
+
 .modal-description h2,
 .modal-description h3,
 .modal-description h4 {
@@ -478,26 +496,30 @@
     color: #fde68a;
 }
 
-/* Offline saved active state */
-.modal-action-btn.is-offline-saved {
+/* Offline saved & copied link active states */
+.modal-action-btn.is-offline-saved,
+.modal-action-btn.is-link-copied {
     background: rgba(16, 185, 129, 0.12);
     border-color: rgba(16, 185, 129, 0.35);
     color: #047857;
 }
 
-.modal-action-btn.is-offline-saved:hover {
+.modal-action-btn.is-offline-saved:hover,
+.modal-action-btn.is-link-copied:hover {
     background: rgba(16, 185, 129, 0.2);
     border-color: rgba(16, 185, 129, 0.5);
     color: #065f46;
 }
 
-[data-theme='dark'] .modal-action-btn.is-offline-saved {
+[data-theme='dark'] .modal-action-btn.is-offline-saved,
+[data-theme='dark'] .modal-action-btn.is-link-copied {
     background: rgba(16, 185, 129, 0.15);
     border-color: rgba(52, 211, 153, 0.35);
     color: #34d399;
 }
 
-[data-theme='dark'] .modal-action-btn.is-offline-saved:hover {
+[data-theme='dark'] .modal-action-btn.is-offline-saved:hover,
+[data-theme='dark'] .modal-action-btn.is-link-copied:hover {
     background: rgba(16, 185, 129, 0.24);
     border-color: rgba(52, 211, 153, 0.55);
     color: #6ee7b7;

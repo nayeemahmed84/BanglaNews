@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, lazy } from 'react';
-import { X, ExternalLink, Clock, Share2, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff } from 'lucide-react';
+import { X, ExternalLink, Clock, Link2, Check, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff } from 'lucide-react';
 import { scrapeArticle, cleanArticleDom, isFooterOrBoilerplate } from '../services/articleScraper';
 import { formatArticleHtmlForReadability, formatPlainTextForReadability } from '../utils/articleCleaner';
 import { estimateReadingTime } from '../utils/readingTime';
@@ -62,6 +62,8 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     const [showShareCard, setShowShareCard] = useState(false);
     const [savedOffline, setSavedOffline] = useState(false);
     const [showRevisions, setShowRevisions] = useState(false);
+    const [linkCopied, setLinkCopied] = useState(false);
+    const copyTimerRef = useRef(null);
 
     // Check offline status on mount
     useEffect(() => {
@@ -138,6 +140,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         setScraped(false);
         setLoading(false);
         setShowShareCard(false);
+        setLinkCopied(false);
         const modalContent = document.querySelector('.modal-content');
         if (modalContent) modalContent.scrollTop = 0;
 
@@ -158,7 +161,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                     try {
                         const cached = await getArticleById(news.id);
                         if (!cancelled && cached?.contentHtml) {
-                            const cleanedCached = cleanArticleDom(cached.contentHtml);
+                            const cleanedCached = cleanArticleDom(cached.contentHtml, { title });
                             const plainCached = cleanedCached.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
                             if (plainCached.length >= 100 && !isFooterOrBoilerplate(plainCached)) {
                                 setFullContentHtml(cleanedCached);
@@ -236,16 +239,44 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         }
     };
 
-    const handleShare = async () => {
-        if (navigator.share) {
-            try {
-                await navigator.share({ title, url: link });
-            } catch {
-                console.log('Share cancelled');
+    useEffect(() => {
+        return () => {
+            if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        };
+    }, []);
+
+    const handleCopyLink = async () => {
+        if (!link) return;
+        let copied = false;
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await navigator.clipboard.writeText(link);
+                copied = true;
             }
-        } else {
-            navigator.clipboard.writeText(link);
-            alert('লিংক কপি করা হয়েছে!');
+        } catch {
+            // Fall through to execCommand fallback
+        }
+
+        if (!copied) {
+            try {
+                const textarea = document.createElement('textarea');
+                textarea.value = link;
+                textarea.setAttribute('readonly', '');
+                textarea.style.position = 'fixed';
+                textarea.style.opacity = '0';
+                document.body.appendChild(textarea);
+                textarea.select();
+                copied = document.execCommand('copy');
+                document.body.removeChild(textarea);
+            } catch {
+                copied = false;
+            }
+        }
+
+        if (copied) {
+            setLinkCopied(true);
+            if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+            copyTimerRef.current = setTimeout(() => setLinkCopied(false), 2200);
         }
     };
 
@@ -321,10 +352,10 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     const sanitizedMainResult = useMemo(() => {
         const result = sanitizeArticleHtmlResult(displayContentHtml);
         if (!result.ok || !result.html) return result;
-        const cleaned = cleanArticleDom(result.html);
+        const cleaned = cleanArticleDom(result.html, { title });
         const formatted = formatArticleHtmlForReadability(cleaned);
         return { ...result, html: formatted };
-    }, [displayContentHtml]);
+    }, [displayContentHtml, title]);
 
     // Hide broken in-article images (and their enclosing <figure>/<figcaption>) if a remote photo fails to load
     useEffect(() => {
@@ -580,11 +611,12 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
                             <button
                                 type="button"
-                                className="modal-action-btn"
-                                onClick={handleShare}
+                                className={`modal-action-btn ${linkCopied ? 'is-link-copied' : ''}`}
+                                onClick={handleCopyLink}
+                                title={linkCopied ? 'লিংক কপি হয়েছে' : 'সংবাদের লিংক কপি করুন'}
                             >
-                                <Share2 size={16} strokeWidth={2} />
-                                <span>শেয়ার</span>
+                                {linkCopied ? <Check size={16} strokeWidth={2} /> : <Link2 size={16} strokeWidth={2} />}
+                                <span>{linkCopied ? 'কপি হয়েছে' : 'লিংক কপি'}</span>
                             </button>
 
                             <button

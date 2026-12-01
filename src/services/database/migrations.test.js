@@ -173,37 +173,39 @@ describe('SQLite schema and migrations (Action 2)', () => {
         });
 
         try {
-            // Start at version 1
+            // Start at latest built-in schema version
             await runMigrations(adapter, MIGRATIONS);
-            expect(await adapter.getSchemaVersion()).toBe(1);
+            expect(await adapter.getSchemaVersion()).toBe(LATEST_SCHEMA_VERSION);
 
-            // Upgrade from 1 -> 2
-            const withV2 = [
+            // Upgrade from LATEST_SCHEMA_VERSION -> nextVer
+            const nextVer = LATEST_SCHEMA_VERSION + 1;
+            const brokenVer = LATEST_SCHEMA_VERSION + 2;
+            const withNext = [
                 ...MIGRATIONS,
                 {
-                    version: 2,
-                    name: '002_add_test_table',
-                    sql: 'CREATE TABLE test_v2 (id TEXT PRIMARY KEY);',
+                    version: nextVer,
+                    name: `00${nextVer}_add_test_table`,
+                    sql: 'CREATE TABLE test_v_next (id TEXT PRIMARY KEY);',
                 },
             ];
-            const res = await runMigrations(adapter, withV2);
-            expect(res).toEqual({ fromVersion: 1, toVersion: 2, appliedCount: 1 });
-            expect(await adapter.getSchemaVersion()).toBe(2);
+            const res = await runMigrations(adapter, withNext);
+            expect(res).toEqual({ fromVersion: LATEST_SCHEMA_VERSION, toVersion: nextVer, appliedCount: 1 });
+            expect(await adapter.getSchemaVersion()).toBe(nextVer);
 
-            // Attempt broken migration 3: creates a table then hits invalid SQL
-            const withBrokenV3 = [
-                ...withV2,
+            // Attempt broken migration: creates a table then hits invalid SQL
+            const withBroken = [
+                ...withNext,
                 {
-                    version: 3,
-                    name: '003_broken',
+                    version: brokenVer,
+                    name: `00${brokenVer}_broken`,
                     sql: 'CREATE TABLE should_rollback (id TEXT PRIMARY KEY); INVALID SQL SYNTAX HERE;',
                 },
             ];
 
-            await expect(runMigrations(adapter, withBrokenV3)).rejects.toThrow(DatabaseError);
+            await expect(runMigrations(adapter, withBroken)).rejects.toThrow(DatabaseError);
 
-            // Version remains 2 and partial table was rolled back
-            expect(await adapter.getSchemaVersion()).toBe(2);
+            // Version remains at nextVer and partial table was rolled back
+            expect(await adapter.getSchemaVersion()).toBe(nextVer);
             const tables = (
                 await adapter.select("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'should_rollback'")
             );

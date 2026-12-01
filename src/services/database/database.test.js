@@ -11,6 +11,7 @@ import {
 import { createSqlJsAdapter } from './sqlJsAdapter.js';
 import { createTauriSqlAdapter, translatePositionalPlaceholders } from './tauriSqlAdapter.js';
 import { IndexedDbImageStore } from './idbImageStore.js';
+import { LATEST_SCHEMA_VERSION } from './migrations/index.js';
 
 /**
  * Helper: builds an in-memory mock of @tauri-apps/plugin-sql backed by real sql.js
@@ -101,7 +102,7 @@ describe('SQLite foundation (Action 1)', () => {
         const health = await getDatabaseHealth();
         expect(health.ready).toBe(true);
         expect(health.backend).toBe('sql.js');
-        expect(health.schemaVersion).toBe(1);
+        expect(health.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
         expect(health.error).toBeNull();
     });
 

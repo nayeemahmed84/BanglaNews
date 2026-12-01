@@ -1,15 +1,21 @@
-// Intelligent Article Cleaner & Readability Formatter
+// Intelligent Article Cleaner & Readability Engine
 //
-// Two-stage intelligence for Bangla & English news articles:
-// 1. News vs. Non-News Block Classifier:
-//    Scores every DOM block using semantic + structural features (imprint/masthead,
-//    contact/address/phone/email density, copyright/legal, social/app CTAs, link-card
-//    ratios, and adjacent-block cluster reinforcement) to strip non-news clutter
-//    without losing real journalistic prose.
-// 2. Readability Formatter:
-//    Breaks giant "wall-of-text" paragraphs (both HTML <p> and plain text) into
-//    scannable 2-sentence / ~220-320 char chunks at natural Bangla (।) & English
-//    sentence boundaries while preserving quotes, abbreviations, and inline markup.
+// Multi-layer intelligence for Bangla & English news articles (100% local, offline, < 5ms):
+// 1. Cross-Article Boilerplate Fingerprinting (`hashArticleBlock` + `learnedHashes`):
+//    Matches normalized block hashes learned across 3+ distinct articles from the same source.
+// 2. News vs. Non-News Classifier + Main Prose Island (`classifyTextBlock`, `scoreJournalisticProse`,
+//    `stripBoilerplateBlocksFromRoot`, `trimToMainProseIsland`):
+//    Balances negative boilerplate signals against positive journalistic prose signals,
+//    with adjacent-cluster reinforcement and leading/trailing chrome trimming.
+// 3. Inline & Trailing Noise Surgery + Dateline Styling (`cleanInlineNoiseInRoot`):
+//    Strips glued reporter initials, inline "Read More" tails, and redundant desk prefixes;
+//    cleanly formats city datelines like print journalism.
+// 4. Title-Echo & Duplicate Paragraph Deduplication (`deduplicateBlocksInRoot`):
+//    Removes repeated headlines and near-identical duplicate paragraphs.
+// 5. DOM-Aware Smart Paragraph Chunking & Visual Readability (`formatArticleHtmlForReadability`):
+//    Splits long walls-of-text <p> elements (even those containing <a>, <strong>, <em>)
+//    into scannable 2-sentence / ~280-char chunks, styles the lead paragraph, and promotes
+//    standalone direct quotes into clean blockquotes.
 
 // Normalize Bengali text across NFC/NFD composition differences (ড়, ঢ়, য়) and zero-width chars
 export const normalizeBanglaText = (str) =>
@@ -25,11 +31,57 @@ export const normalizeBanglaText = (str) =>
 export const stripHtmlTags = (html) =>
     normalizeBanglaText(String(html || '').replace(/<[^>]+>/g, ' '));
 
-// --- Weighted Boilerplate / Non-News Signal Definitions ---
-// Each signal carries a weight representing how strongly it indicates non-news content.
-// Strong standalone signals (e.g. Cloudflare [email protected], copyright notice, imprint)
-// score >= 3; supporting signals (e.g. phone label, address marker) score 1-2 and combine.
+/**
+ * Deterministic 64-bit hex fingerprint (double FNV-1a) for cross-article boilerplate detection.
+ * Strips digits & punctuation so "© ২০২৫ ..." and "© ২০২৬ ..." produce the same fingerprint.
+ */
+export const hashArticleBlock = (rawText) => {
+    const canonical = normalizeBanglaText(rawText)
+        .toLowerCase()
+        .replace(/[0-9০-৯]+/g, '#')
+        .replace(/[^\u0980-\u09FFa-z#]+/g, ' ')
+        .trim();
 
+    if (canonical.length < 18) return '';
+
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < canonical.length; i++) {
+        const ch = canonical.charCodeAt(i);
+        h1 ^= ch;
+        h1 = Math.imul(h1, 0x01000193);
+        h2 ^= ch;
+        h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+};
+
+/**
+ * Extract normalized leaf block texts from raw HTML for cross-article fingerprint learning.
+ */
+export const extractFingerprintableBlocks = (html) => {
+    if (!html || typeof html !== 'string') return [];
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(html, 'text/html');
+    const root = doc.body;
+    if (!root) return [];
+
+    const blocks = [];
+    const elements = Array.from(root.querySelectorAll('p, div, li, blockquote, address, footer, aside'));
+    for (const el of elements) {
+        if (el.querySelector('img, video, audio, table, figure')) continue;
+        const hasNestedBlocks = Array.from(el.querySelectorAll('p, div, blockquote, ul, ol, section'))
+            .some((child) => normalizeBanglaText(child.textContent).length > 15);
+        if (hasNestedBlocks) continue;
+        const text = normalizeBanglaText(el.textContent);
+        if (text.length >= 25 && text.length <= 600) {
+            blocks.push(text);
+        }
+    }
+    return blocks;
+};
+
+// --- Weighted Boilerplate / Non-News Signal Definitions ---
 const IMPRINT_AND_MASTHEAD_SIGNALS = [
     // Editorial / publisher masthead lines
     { weight: 3, regex: /(?:^|[\s।|,-])(?:প্রধান\s*সম্পাদক|ভারপ্রাপ্ত\s*সম্পাদক|নির্বাহী\s*সম্পাদক|বার্তা\s*সম্পাদক|সম্পাদক\s*ও\s*প্রকাশক|সম্পাদক)\s*:/i },
@@ -64,31 +116,85 @@ const IMPRINT_AND_MASTHEAD_SIGNALS = [
     { weight: 2, regex: /(?:নিউজলেটার\s*সাবস্ক্রাইব|sign\s*up\s*for\s*(?:our\s*)?newsletter)/i },
 ];
 
-// Phone number patterns (Bangladesh landline/mobile in Bengali or ASCII digits)
 const PHONE_NUMBER_REGEX = /(?:\+?\s*[৮8]{2}\s*[০0]?\s*[১২৩৪৫৬৭৮৯1-9][\s\-০-৯0-9]{6,13}|(?:^|[^\d০-৯])[০0][১1][৩-৯3-9][\s\-]?[০-৯0-9]{4}[\s\-]?[০-৯0-9]{4}(?:[^\d০-৯]|$))/g;
-
-// Dhaka / Bangladesh street address markers (only used as supporting evidence, never alone)
 const ADDRESS_MARKER_REGEX = /(?:সিটি\s*কমপ্লেক্স|রহিম\s*স্কয়ার|সার্কুলার\s*রোড|প্রিন্টিং\s*প্রেস|মতিঝিল|কাওরান\s*বাজার|কারওয়ান\s*বাজার|বসুন্ধরা\s*আবাসিক|সেগুনবাগিচা|নিউমার্কেট|বাণিজ্যিক\s*এলাকা|ঢাকা[\s\-–]*[১০-৯10-9]{4})/gi;
-
-// Short reporter/desk credit or timestamp lines (e.g. "নিজস্ব প্রতিবেদক", "এসএনআর/এএসএম")
 const SHORT_CREDIT_LINE_REGEX = /^(?:(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|ক্রীড়া\s*প্রতিবেদক|বিনোদন\s*ডেস্ক|আন্তর্জাতিক\s*ডেস্ক)(?:\s*[,।|–-]\s*[\u0980-\u09FF\w.\s]{0,30})?$|[\u0980-\u09FF]{1,5}\s*\/\s*[\u0980-\u09FF]{1,5}(?:\s*\/\s*[\u0980-\u09FF]{1,5})?$|প্রকাশ(?:িত)?\s*:\s*[০-৯0-9\s,:\-–/]+$|আপডেট\s*:\s*[০-৯0-9\s,:\-–/]+$)/i;
 
+// Positive journalistic prose signals (attribution verbs, reporting phrases, quoted speech)
+const JOURNALISTIC_VERB_REGEX = /(?:বলেন|জানান|জানিয়েছেন|উল্লেখ\s*করেন|বলা\s*হয়|জানা\s*গেছে|অভিযোগ\s*করেন|দাবি\s*করেন|নিশ্চিত\s*করেছেন|জানানো\s*হয়েছে|ঘোষণা\s*করেছেন|ব্যাখ্যা\s*করেন|জানিয়েছে|হয়েছে|করেছে|করেন|রয়েছে|said|told|reported|according\s+to|stated|announced|confirmed)/i;
+const DIRECT_QUOTE_REGEX = /(?:“[^”]{12,}”|‘[^’]{12,}’|"[^"]{16,}")/;
+
 /**
- * Score a single text block for how likely it is to be non-news boilerplate
- * (site footer, newspaper imprint/masthead, contact info, promo CTA, etc.).
- *
- * Returns { score, isBoilerplate, reasons }.
- * - score >= 3.0 => strong boilerplate (safe to remove anywhere)
- * - score >= 1.5 => weak/moderate boilerplate (removed if adjacent to strong boilerplate
- *   or at the very top/bottom of the article)
+ * Score positive journalistic "news-ness" of a text block (0 to ~8+).
+ * Higher scores mean strong narrative news prose; 0 means nav/label/widget chrome.
+ */
+export const scoreJournalisticProse = (rawText, options = {}) => {
+    const text = normalizeBanglaText(rawText);
+    if (!text) return 0;
+
+    const { linkRatio = 0, dominantScript = null } = options;
+    let score = 0;
+
+    // 1. Narrative length & sentence punctuation
+    const sentenceEndings = (text.match(/[।.?!](?:\s|$|[”"’')\]])/g) || []).length;
+    if (sentenceEndings >= 1) score += 1.5;
+    if (sentenceEndings >= 2) score += 1.5;
+    if (text.length >= 90) score += 1.5;
+    if (text.length >= 180) score += 1.0;
+
+    // 2. Journalistic reporting verbs / attribution
+    if (JOURNALISTIC_VERB_REGEX.test(text)) {
+        score += 1.5;
+    }
+
+    // 3. Direct quoted speech
+    if (DIRECT_QUOTE_REGEX.test(text)) {
+        score += 1.2;
+    }
+
+    // 4. Penalize link-heavy blocks (nav / related headlines)
+    if (linkRatio > 0.6) {
+        score -= 2.5;
+    } else if (linkRatio > 0.35) {
+        score -= 1.0;
+    }
+
+    // 5. Script consistency check (a short English-only widget inside a Bangla article)
+    if (dominantScript === 'bangla' && text.length < 120) {
+        const bnChars = (text.match(/[\u0980-\u09FF]/g) || []).length;
+        const latinChars = (text.match(/[a-zA-Z]/g) || []).length;
+        if (bnChars === 0 && latinChars >= 8 && sentenceEndings === 0) {
+            score -= 2.0;
+        }
+    }
+
+    return Math.max(0, Number(score.toFixed(2)));
+};
+
+/**
+ * Score a single text block for how likely it is to be non-news boilerplate.
  */
 export const classifyTextBlock = (rawText, options = {}) => {
     const text = normalizeBanglaText(rawText);
-    if (!text) return { score: 0, isBoilerplate: false, isSuspect: false, reasons: [] };
+    if (!text) return { score: 0, proseScore: 0, isBoilerplate: false, isSuspect: false, reasons: [] };
 
-    const { position = 'middle', linkRatio = 0 } = options;
+    const { position = 'middle', linkRatio = 0, learnedHashes = null, dominantScript = null } = options;
     let score = 0;
     const reasons = [];
+
+    // 0. Cross-article learned boilerplate fingerprint (highest confidence)
+    if (learnedHashes && learnedHashes.size > 0) {
+        const hash = hashArticleBlock(text);
+        if (hash && learnedHashes.has(hash)) {
+            return {
+                score: 10,
+                proseScore: 0,
+                isBoilerplate: true,
+                isSuspect: true,
+                reasons: ['learned-fingerprint'],
+            };
+        }
+    }
 
     // 1. Semantic pattern hits
     let signalHits = 0;
@@ -100,7 +206,7 @@ export const classifyTextBlock = (rawText, options = {}) => {
         }
     }
 
-    // 2. Structural contact density (phone numbers, colons, pipes)
+    // 2. Structural contact density (phone numbers, addresses, colons)
     const phoneMatches = text.match(PHONE_NUMBER_REGEX) || [];
     if (phoneMatches.length >= 2) {
         score += 3;
@@ -119,7 +225,6 @@ export const classifyTextBlock = (rawText, options = {}) => {
         reasons.push('address-with-signal');
     }
 
-    // High colon/pipe metadata density in short/medium blocks (e.g. "সম্পাদক: ... । প্রকাশক: ...")
     const colonCount = (text.match(/:/g) || []).length;
     if (colonCount >= 2 && text.length < 220 && signalHits >= 1) {
         score += 1.5;
@@ -138,6 +243,8 @@ export const classifyTextBlock = (rawText, options = {}) => {
         reasons.push('link-heavy');
     }
 
+    const proseScore = scoreJournalisticProse(text, { linkRatio, dominantScript });
+
     // Guard: Long narrative prose (> 350 chars with multiple normal sentences and only 1 weak hit)
     // should not be misclassified as boilerplate unless it has overwhelming signals.
     const sentenceCount = (text.match(/[।.?!](?:\s|$)/g) || []).length;
@@ -149,6 +256,7 @@ export const classifyTextBlock = (rawText, options = {}) => {
     const threshold = position === 'middle' ? 3.0 : 2.5;
     return {
         score,
+        proseScore,
         isBoilerplate: score >= threshold,
         isSuspect: score >= 1.5,
         reasons,
@@ -159,19 +267,19 @@ export const classifyTextBlock = (rawText, options = {}) => {
  * Determine whether an entire extracted text payload is predominantly site footer,
  * newspaper masthead/imprint, or non-news boilerplate rather than an actual article.
  */
-export const isFooterOrBoilerplate = (text) => {
+export const isFooterOrBoilerplate = (text, options = {}) => {
     if (!text) return true;
     const raw = String(text);
     const normalized = normalizeBanglaText(raw);
     if (normalized.length < 80) return true;
 
-    // 1. Check whole-text classification for compact payloads (< 1800 chars)
+    const { learnedHashes = null } = options;
+
     if (normalized.length < 1800) {
-        const whole = classifyTextBlock(normalized, { position: 'edge' });
+        const whole = classifyTextBlock(normalized, { position: 'edge', learnedHashes });
         if (whole.score >= 4.5) return true;
     }
 
-    // 2. Split into logical lines/sentences and measure boilerplate character ratio
     const chunks = raw
         .split(/\n+/)
         .map((c) => normalizeBanglaText(c))
@@ -182,7 +290,7 @@ export const isFooterOrBoilerplate = (text) => {
         let totalChars = 0;
         const results = chunks.map((chunk, idx) => {
             const pos = idx === 0 || idx === chunks.length - 1 ? 'edge' : 'middle';
-            return { chunk, ...classifyTextBlock(chunk, { position: pos }) };
+            return { chunk, ...classifyTextBlock(chunk, { position: pos, learnedHashes }) };
         });
 
         for (let i = 0; i < results.length; i++) {
@@ -202,25 +310,37 @@ export const isFooterOrBoilerplate = (text) => {
     return false;
 };
 
-/**
- * Remove non-news / boilerplate blocks from a parsed DOM root using block-level
- * classification + adjacent-cluster reinforcement.
- */
-export const stripBoilerplateBlocksFromRoot = (root) => {
-    if (!root) return;
-
-    // Collect leaf-ish block elements (skip wrapper divs that contain nested paragraphs/blocks)
-    const candidates = Array.from(root.querySelectorAll('p, div, li, blockquote, address, section, footer, aside'))
+const collectLeafTextBlocks = (root) =>
+    Array.from(root.querySelectorAll('p, div, li, blockquote, address, section, footer, aside'))
         .filter((el) => {
             if (!root.contains(el)) return false;
             if (el.querySelector('img, video, audio, table, figure')) return false;
-            // Only evaluate leaf blocks (no nested block children with substantial text)
             const hasNestedBlocks = Array.from(el.querySelectorAll('p, div, blockquote, ul, ol, section'))
                 .some((child) => normalizeBanglaText(child.textContent).length > 15);
             return !hasNestedBlocks;
         });
 
+const detectDominantScript = (root) => {
+    const all = normalizeBanglaText(root?.textContent || '');
+    const bn = (all.match(/[\u0980-\u09FF]/g) || []).length;
+    const en = (all.match(/[a-zA-Z]/g) || []).length;
+    if (bn >= en && bn > 30) return 'bangla';
+    if (en > bn && en > 30) return 'english';
+    return null;
+};
+
+/**
+ * Remove non-news / boilerplate blocks from a parsed DOM root using block-level
+ * classification + learned cross-article fingerprints + adjacent-cluster reinforcement.
+ */
+export const stripBoilerplateBlocksFromRoot = (root, options = {}) => {
+    if (!root) return;
+
+    const { learnedHashes = null } = options;
+    const candidates = collectLeafTextBlocks(root);
     if (candidates.length === 0) return;
+
+    const dominantScript = detectDominantScript(root);
 
     const evaluated = candidates.map((el, idx) => {
         const text = normalizeBanglaText(el.textContent);
@@ -229,13 +349,10 @@ export const stripBoilerplateBlocksFromRoot = (root) => {
             .reduce((sum, a) => sum + normalizeBanglaText(a.textContent).length, 0);
         const linkRatio = totalLen > 0 ? linkLen / totalLen : 0;
         const position = idx <= 1 || idx >= candidates.length - 2 ? 'edge' : 'middle';
-        const classification = classifyTextBlock(text, { position, linkRatio });
-        return { el, text, ...classification };
+        const classification = classifyTextBlock(text, { position, linkRatio, learnedHashes, dominantScript });
+        return { el, text, linkRatio, ...classification };
     });
 
-    // Cluster reinforcement: a suspect block sandwiched next to a confirmed boilerplate block
-    // (common in multi-line newspaper footers where the address line sits between Editor and Phone)
-    // is promoted to boilerplate.
     const toRemove = new Set();
     for (let i = 0; i < evaluated.length; i++) {
         if (evaluated[i].isBoilerplate) {
@@ -243,6 +360,7 @@ export const stripBoilerplateBlocksFromRoot = (root) => {
         }
     }
 
+    // Cluster reinforcement: suspect blocks adjacent to confirmed boilerplate are also pruned
     let changed = true;
     while (changed) {
         changed = false;
@@ -264,17 +382,223 @@ export const stripBoilerplateBlocksFromRoot = (root) => {
     }
 };
 
-// --- Intelligent Sentence Splitting & Readability Paragraph Chunking ---
+/**
+ * Main Prose Island Trimmer:
+ * Scores blocks with `netScore = proseScore - boilerplateScore` and trims stray
+ * non-sentence leading chrome (breadcrumbs, stray labels, English-only share bars)
+ * and trailing low-prose tails (comment prompts, short link cards, stray badges)
+ * outside the contiguous news prose island.
+ */
+export const trimToMainProseIsland = (root) => {
+    if (!root) return;
 
-// Common abbreviations that end with a dot but do NOT end a sentence
-const ABBREVIATION_END_REGEX = /(?:^|\s)(?:ড|মো|মি|প্র|অধ্যা|ইঞ্জি|ব্রি|মে|ক্যা|লে|সে|নং|খ্রি|Dr|Mr|Mrs|Ms|Prof|St|Sr|Jr|Lt|Col|Gen|Rev|No|vs|etc|e\.g|i\.e|U\.S|U\.K)\.$/i;
+    const blocks = collectLeafTextBlocks(root);
+    if (blocks.length < 3) return;
+
+    const dominantScript = detectDominantScript(root);
+
+    const scored = blocks.map((el, idx) => {
+        const text = normalizeBanglaText(el.textContent);
+        const totalLen = text.length;
+        const linkLen = Array.from(el.querySelectorAll('a'))
+            .reduce((sum, a) => sum + normalizeBanglaText(a.textContent).length, 0);
+        const linkRatio = totalLen > 0 ? linkLen / totalLen : 0;
+        const position = idx <= 1 || idx >= blocks.length - 2 ? 'edge' : 'middle';
+        const bp = classifyTextBlock(text, { position, linkRatio, dominantScript });
+        const hasSentence = /[।?!.]$/.test(text) && text.length >= 45;
+        const isStrongProse = bp.proseScore >= 3.0 && !bp.isBoilerplate;
+        return { el, text, linkRatio, proseScore: bp.proseScore, bpScore: bp.score, hasSentence, isStrongProse };
+    });
+
+    const firstProseIdx = scored.findIndex((b) => b.isStrongProse);
+    let lastProseIdx = -1;
+    for (let i = scored.length - 1; i >= 0; i--) {
+        if (scored[i].isStrongProse) {
+            lastProseIdx = i;
+            break;
+        }
+    }
+
+    if (firstProseIdx === -1 || lastProseIdx === -1) return;
+
+    // Trim leading non-prose chrome before the first strong prose block
+    for (let i = 0; i < firstProseIdx; i++) {
+        const b = scored[i];
+        if (!b.hasSentence && b.proseScore < 1.5 && b.text.length < 95) {
+            if (root.contains(b.el)) b.el.remove();
+        }
+    }
+
+    // Trim trailing non-prose clutter after the last strong prose block
+    for (let i = lastProseIdx + 1; i < scored.length; i++) {
+        const b = scored[i];
+        const isTrailingJunk =
+            (!b.hasSentence && b.proseScore < 1.5 && b.text.length < 110) ||
+            (b.linkRatio >= 0.7 && b.proseScore < 2.0);
+        if (isTrailingJunk && root.contains(b.el)) {
+            b.el.remove();
+        }
+    }
+};
+
+// --- Title-Echo & Duplicate Paragraph Deduplication ---
+
+const tokenizeForSimilarity = (rawText) => {
+    const normalized = normalizeBanglaText(rawText)
+        .toLowerCase()
+        .replace(/[^\u0980-\u09FFa-z0-9০-৯\s]/g, ' ');
+    return new Set(
+        normalized
+            .split(/\s+/)
+            .filter((w) => w.length >= 2)
+    );
+};
+
+const computeTokenOverlap = (setA, setB) => {
+    if (setA.size === 0 || setB.size === 0) return 0;
+    let intersection = 0;
+    for (const token of setA) {
+        if (setB.has(token)) intersection++;
+    }
+    const minSize = Math.min(setA.size, setB.size);
+    const unionSize = setA.size + setB.size - intersection;
+    return {
+        jaccard: intersection / unionSize,
+        containment: intersection / minSize,
+    };
+};
 
 /**
- * Split a block of Bangla/English prose into clean sentences, respecting:
- * - Bengali danda (।), question mark (?), exclamation mark (!)
- * - English periods (.) while protecting abbreviations (ড., মো., Mr., U.S.) and decimals (৫.৫, 3.14)
- * - Balanced quotation marks so we don't split mid-quote awkwardly
+ * Removes:
+ * 1. Leading blocks that echo the article title (already shown in the modal header)
+ * 2. Repeated / near-identical paragraphs (>= 85% token overlap) inside the same article
  */
+export const deduplicateBlocksInRoot = (root, options = {}) => {
+    if (!root) return;
+    const { title = null } = options;
+
+    const titleTokens = title ? tokenizeForSimilarity(title) : null;
+    const blocks = Array.from(root.querySelectorAll('h1, h2, h3, h4, p, div, blockquote'))
+        .filter((el) => {
+            if (!root.contains(el)) return false;
+            if (el.querySelector('img, video, audio, table, figure')) return false;
+            const hasNested = Array.from(el.querySelectorAll('p, div, blockquote'))
+                .some((child) => normalizeBanglaText(child.textContent).length > 15);
+            return !hasNested;
+        });
+
+    const seenProseTokens = [];
+
+    blocks.forEach((el, idx) => {
+        if (!root.contains(el)) return;
+        const text = normalizeBanglaText(el.textContent);
+        if (text.length < 15) return;
+
+        const tokens = tokenizeForSimilarity(text);
+        if (tokens.size < 3) return;
+
+        // 1. Check first 3 blocks (or any heading in the first 4) for headline echo
+        const isHeading = /^H[1-4]$/.test(el.tagName);
+        if ((idx < 3 || (isHeading && idx < 4)) && titleTokens && titleTokens.size >= 3 && text.length <= (title.length * 1.6 + 30)) {
+            const { jaccard, containment } = computeTokenOverlap(tokens, titleTokens);
+            if (jaccard >= 0.72 || (containment >= 0.85 && tokens.size <= titleTokens.size + 3)) {
+                el.remove();
+                return;
+            }
+        }
+
+        // 2. Check for duplicate / near-identical paragraphs anywhere in the article
+        if (text.length >= 45) {
+            for (const prevTokens of seenProseTokens) {
+                const { jaccard } = computeTokenOverlap(tokens, prevTokens);
+                if (jaccard >= 0.85) {
+                    el.remove();
+                    return;
+                }
+            }
+            seenProseTokens.push(tokens);
+        }
+    });
+};
+
+// --- Inline & Trailing Noise Surgery + Dateline Styling ---
+
+const TRAILING_INLINE_NOISE_PATTERNS = [
+    // Glued inline "Read More: ..." or video CTA tails at the end of a paragraph
+    /\s*(?:আর[োও]\s*প\u09DCুন|এছা\u09DCাও\s*প\u09DCুন|ভিডিও(?:টি)?\s*দেখতে\s*এখানে\s*ক্লিক\s*করুন)\s*:?.*$/i,
+    // Trailing reporter/editor initials glued to the last sentence (e.g. "/এসএনআর/এএসএম" or "(এসআর/এমএইচ)")
+    /\s*(?:\(\s*[\u0980-\u09FF]{1,5}\s*\/\s*[\u0980-\u09FF]{1,5}(?:\s*\/\s*[\u0980-\u09FF]{1,5})?\s*\)|\/?\s*[\u0980-\u09FF]{1,5}\s*\/\s*[\u0980-\u09FF]{1,5}(?:\s*\/\s*[\u0980-\u09FF]{1,5})?)\s*$/,
+    // Trailing desk signature glued with dash (e.g. "—নিজস্ব প্রতিবেদক", "- অনলাইন ডেস্ক")
+    /\s*[—–-]\s*(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি)\.?\s*$/i,
+];
+
+// Redundant desk prefixes at the very start of paragraph 1
+const LEADING_DESK_PREFIX_REGEX = /^(?:(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|ক্রীড়া\s*প্রতিবেদক|বিনোদন\s*ডেস্ক)(?:\s*,\s*[\u0980-\u09FF]+)?\s*[:\-–—|]+\s*)/i;
+
+// Clean print-style city datelines at the start of paragraph 1
+const CITY_DATELINE_REGEX = /^((?:ঢাকা|চট্টগ্রাম|সিলেট|রাজশাহী|খুলনা|বরিশাল|রংপুর|ময়মনসিংহ|কুমিল্লা|গাজীপুর|নারায়ণগঞ্জ|কক্সবাজার|যশোর|বগুড়া|লন্ডন|ওয়াশিংটন|নিউইয়র্ক|নয়াদিল্লি|কলকাতা|বেইজিং|মস্কো|কিয়েভ|জেনেভা|প্যারিস|টোকিও|দোহা|রিয়াদ|দুবাই)\s*[:\-–—])\s*/i;
+
+/**
+ * Performs surgical inline cleanup inside real news paragraphs without deleting them:
+ * - Strips glued trailing reporter initials, desk signatures, and inline "Read More" tails
+ * - Strips redundant desk prefixes at paragraph 1 and styles city datelines cleanly
+ */
+export const cleanInlineNoiseInRoot = (root) => {
+    if (!root) return;
+
+    const paragraphs = Array.from(root.querySelectorAll('p'));
+    if (paragraphs.length === 0) return;
+
+    // 1. Clean trailing inline noise on text nodes of paragraphs
+    for (const p of paragraphs) {
+        if (!root.contains(p)) continue;
+        // Walk from the last child text node backwards
+        const lastNode = p.lastChild;
+        if (lastNode && lastNode.nodeType === 3) {
+            let txt = normalizeBanglaText(lastNode.textContent);
+            let modified = false;
+            for (const pattern of TRAILING_INLINE_NOISE_PATTERNS) {
+                const nextTxt = txt.replace(pattern, '').trim();
+                if (nextTxt !== txt && nextTxt.length >= 15) {
+                    txt = nextTxt;
+                    modified = true;
+                }
+            }
+            if (modified) {
+                lastNode.textContent = txt;
+            }
+        }
+    }
+
+    // 2. Clean leading desk prefix & style city dateline on the first substantive paragraph
+    const firstP = paragraphs.find((p) => root.contains(p) && normalizeBanglaText(p.textContent).length >= 40);
+    if (firstP && firstP.firstChild && firstP.firstChild.nodeType === 3) {
+        let leadText = normalizeBanglaText(firstP.firstChild.textContent);
+
+        // Strip redundant desk prefix like "অনলাইন ডেস্ক: "
+        const withoutDesk = leadText.replace(LEADING_DESK_PREFIX_REGEX, '').trim();
+        if (withoutDesk !== leadText && withoutDesk.length >= 15) {
+            leadText = withoutDesk;
+            firstP.firstChild.textContent = leadText;
+        }
+
+        // Style recognized city dateline (e.g. "ঢাকা: ...") as <strong class="article-dateline">ঢাকা:</strong>
+        const datelineMatch = leadText.match(CITY_DATELINE_REGEX);
+        if (datelineMatch && leadText.length > datelineMatch[0].length + 15) {
+            const doc = root.ownerDocument;
+            const strong = doc.createElement('strong');
+            strong.className = 'article-dateline';
+            strong.textContent = datelineMatch[1].replace(/\s*[:\-–—]$/, ':');
+            firstP.firstChild.textContent = ' ' + leadText.slice(datelineMatch[0].length).trimStart();
+            firstP.insertBefore(strong, firstP.firstChild);
+        }
+    }
+};
+
+// --- Intelligent Sentence Splitting & DOM-Aware Readability Chunking ---
+
+const ABBREVIATION_END_REGEX = /(?:^|\s)(?:ড|মো|মি|প্র|অধ্যা|ইঞ্জি|ব্রি|মে|ক্যা|লে|সে|নং|খ্রি|Dr|Mr|Mrs|Ms|Prof|St|Sr|Jr|Lt|Col|Gen|Rev|No|vs|etc|e\.g|i\.e|U\.S|U\.K)\.$/i;
+
 export const splitIntoSentences = (rawText) => {
     const text = normalizeBanglaText(rawText);
     if (!text) return [];
@@ -295,20 +619,13 @@ export const splitIntoSentences = (rawText) => {
         if (ch === '“') inCurlyDoubleQuote = true;
         if (ch === '”') inCurlyDoubleQuote = false;
 
-        // Check sentence-ending punctuation
         const isTerminalPunct = ch === '।' || ch === '?' || ch === '!' || ch === '.';
         if (!isTerminalPunct) continue;
 
-        // Skip decimals like 5.5 or ৫.৫
         if (ch === '.' && /[0-9০-৯]/.test(prev) && /[0-9০-৯]/.test(next)) continue;
-
-        // Skip ellipsis (...)
         if (ch === '.' && (next === '.' || prev === '.')) continue;
-
-        // Skip abbreviations like ড. / মো. / Mr. / U.S.
         if (ch === '.' && ABBREVIATION_END_REGEX.test(current)) continue;
 
-        // Consume any immediately closing quotes or parentheses attached to the punctuation
         let j = i + 1;
         while (j < text.length && /[”"’')\]]/.test(text[j])) {
             const closeCh = text[j];
@@ -321,7 +638,6 @@ export const splitIntoSentences = (rawText) => {
         const nextAfterClosing = text[j] || '';
         const atBoundary = j >= text.length || /\s/.test(nextAfterClosing);
 
-        // Don't split while inside an open quote unless the quote itself is very long (> 260 chars)
         if ((inDoubleQuote || inCurlyDoubleQuote) && current.length < 260) {
             i = j - 1;
             continue;
@@ -331,7 +647,6 @@ export const splitIntoSentences = (rawText) => {
             const trimmed = current.trim();
             if (trimmed) sentences.push(trimmed);
             current = '';
-            // Skip following whitespace
             while (j < text.length && /\s/.test(text[j])) j++;
             i = j - 1;
         } else {
@@ -346,10 +661,6 @@ export const splitIntoSentences = (rawText) => {
     return sentences;
 };
 
-/**
- * Group sentences into reader-friendly paragraph chunks (default: ~2 sentences
- * or ~280 chars max per chunk) for effortless scanning on desktop and mobile.
- */
 export const chunkSentencesForReadability = (sentences, options = {}) => {
     const {
         maxSentencesPerParagraph = 2,
@@ -375,7 +686,6 @@ export const chunkSentencesForReadability = (sentences, options = {}) => {
         const s = sentence.trim();
         if (!s) continue;
 
-        // If adding this sentence would exceed the comfortable reading width, flush first
         if (
             buffer.length > 0 &&
             (buffer.length >= maxSentencesPerParagraph || bufferLen + s.length + 1 > targetMaxChars)
@@ -395,22 +705,17 @@ export const chunkSentencesForReadability = (sentences, options = {}) => {
     return chunks;
 };
 
-/**
- * Clean & format plain-text article content into readable, boilerplate-free paragraphs.
- */
-export const formatPlainTextForReadability = (text) => {
+export const formatPlainTextForReadability = (text, options = {}) => {
     if (!text) return [];
 
-    // Split on explicit blank lines or single newlines first
     const rawBlocks = String(text)
         .split(/\n+/)
         .map((b) => normalizeBanglaText(b))
         .filter(Boolean);
 
-    // Filter out non-news boilerplate blocks
     const filteredBlocks = rawBlocks.filter((block, idx) => {
         const pos = idx === 0 || idx === rawBlocks.length - 1 ? 'edge' : 'middle';
-        return !classifyTextBlock(block, { position: pos }).isBoilerplate;
+        return !classifyTextBlock(block, { position: pos, ...options }).isBoilerplate;
     });
 
     const result = [];
@@ -428,13 +733,128 @@ export const formatPlainTextForReadability = (text) => {
     return result;
 };
 
+// Safe inline tags that can be preserved intact during DOM-aware paragraph splitting
+const SAFE_INLINE_TAGS = new Set(['A', 'STRONG', 'B', 'EM', 'I', 'SPAN', 'MARK', 'U', 'SMALL', 'SUP', 'SUB']);
+
+/**
+ * Splits a `<p>` element that may contain inline elements (`<a>`, `<strong>`, `<em>`, etc.)
+ * into smaller readable `<p>` elements at sentence boundaries without corrupting markup.
+ */
+const splitParagraphNodeDomAware = (p, doc) => {
+    const childNodes = Array.from(p.childNodes);
+    const hasUnsafeChild = childNodes.some(
+        (node) => node.nodeType === 1 && !SAFE_INLINE_TAGS.has(node.tagName)
+    );
+    if (hasUnsafeChild) return null;
+
+    // Build an array of "sentence groups", where each group is an array of DOM nodes
+    const sentenceGroups = [[]];
+    let currentGroup = sentenceGroups[0];
+
+    for (const node of childNodes) {
+        if (node.nodeType === 3) {
+            const raw = node.textContent || '';
+            if (!raw.trim()) {
+                if (currentGroup.length > 0) {
+                    currentGroup.push(doc.createTextNode(' '));
+                }
+                continue;
+            }
+            const sentences = splitIntoSentences(raw);
+            if (sentences.length <= 1) {
+                currentGroup.push(doc.createTextNode(raw));
+                // If this text node ends with terminal sentence punctuation, start a new sentence group
+                if (/[।?!.][”"’')\]]*\s*$/.test(raw) && !ABBREVIATION_END_REGEX.test(raw.trim())) {
+                    currentGroup = [];
+                    sentenceGroups.push(currentGroup);
+                }
+            } else {
+                // First sentence continues the current group (in case an inline <strong> preceded it)
+                currentGroup.push(doc.createTextNode(sentences[0]));
+                for (let i = 1; i < sentences.length; i++) {
+                    currentGroup = [doc.createTextNode(sentences[i])];
+                    sentenceGroups.push(currentGroup);
+                }
+                // If the last piece ended cleanly with sentence punctuation, prepare next group
+                if (/[।?!.][”"’')\]]*$/.test(sentences[sentences.length - 1])) {
+                    currentGroup = [];
+                    sentenceGroups.push(currentGroup);
+                }
+            }
+        } else if (node.nodeType === 1) {
+            currentGroup.push(node.cloneNode(true));
+        }
+    }
+
+    const nonEmptySentences = sentenceGroups.filter(
+        (grp) => grp.map((n) => n.textContent || '').join('').trim().length > 0
+    );
+
+    if (nonEmptySentences.length < 2) return null;
+
+    // Group sentences into chunks of up to 2 sentences / ~300 chars
+    const chunks = [];
+    let buffer = [];
+    let bufferSentences = 0;
+    let bufferChars = 0;
+
+    const flush = () => {
+        if (buffer.length > 0) {
+            chunks.push(buffer);
+            buffer = [];
+            bufferSentences = 0;
+            bufferChars = 0;
+        }
+    };
+
+    for (const sentNodes of nonEmptySentences) {
+        const sentText = sentNodes.map((n) => n.textContent || '').join('').trim();
+        if (
+            bufferSentences > 0 &&
+            (bufferSentences >= 2 || bufferChars + sentText.length + 1 > 300)
+        ) {
+            flush();
+        }
+        if (buffer.length > 0) {
+            buffer.push(doc.createTextNode(' '));
+        }
+        buffer.push(...sentNodes);
+        bufferSentences++;
+        bufferChars += sentText.length + 1;
+        if (bufferChars >= 460) flush();
+    }
+    flush();
+
+    if (chunks.length <= 1) return null;
+
+    const fragment = doc.createDocumentFragment();
+    for (const nodes of chunks) {
+        const newP = doc.createElement('p');
+        nodes.forEach((n) => newP.appendChild(n));
+        // Trim leading/trailing whitespace on the new paragraph
+        if (newP.firstChild?.nodeType === 3) {
+            newP.firstChild.textContent = newP.firstChild.textContent.replace(/^\s+/, '');
+        }
+        if (newP.lastChild?.nodeType === 3) {
+            newP.lastChild.textContent = newP.lastChild.textContent.replace(/\s+$/, '');
+        }
+        if (normalizeBanglaText(newP.textContent).length > 0) {
+            fragment.appendChild(newP);
+        }
+    }
+
+    return fragment;
+};
+
+const STANDALONE_QUOTE_REGEX = /^(?:“[^”]{50,340}”|‘[^’]{50,340}’)$/;
+
 /**
  * Format cleaned article HTML for optimal readability:
- * 1. Converts `<br><br>` inside `<p>` or leaf `<div>` into proper separate `<p>` tags.
- * 2. Splits overly long plain-text `<p>` walls-of-text (> 300 chars and >= 3 sentences)
- *    into smaller, scannable `<p>` chunks (2 sentences / ~280 chars each).
- * 3. Leaves `<p>` elements with complex inline markup (links, images, spans) untouched
- *    unless they are pure text, so we never corrupt links or formatting.
+ * 1. Converts `<br><br>` inside `<p>` into separate `<p>` elements.
+ * 2. Splits overly long `<p>` walls-of-text (BOTH plain-text AND inline-formatted `<p>` with
+ *    `<a>`/`<strong>`/`<em>`) into scannable 2-sentence / ~280-char `<p>` chunks.
+ * 3. Promotes standalone direct-quote paragraphs into styled `<blockquote class="article-pullquote">`.
+ * 4. Marks the opening lead paragraph with `class="article-lead-p"` for editorial hierarchy.
  */
 export const formatArticleHtmlForReadability = (html) => {
     if (!html || typeof html !== 'string') return html;
@@ -466,13 +886,10 @@ export const formatArticleHtmlForReadability = (html) => {
         p.replaceWith(fragment);
     });
 
-    // Step 2: Split long wall-of-text <p> elements into bite-sized readable paragraphs
+    // Step 2: Split long wall-of-text <p> elements (DOM-aware — preserves <a>, <strong>, <em>)
     Array.from(root.querySelectorAll('p')).forEach((p) => {
         if (!root.contains(p)) return;
-        // Skip paragraphs inside blockquotes or figures
         if (p.closest('blockquote, figure, figcaption')) return;
-        // Skip paragraphs with child elements (links, images, bold spans) to avoid breaking inline markup
-        if (p.children.length > 0) return;
 
         const text = normalizeBanglaText(p.textContent);
         if (text.length <= 200) return;
@@ -481,17 +898,48 @@ export const formatArticleHtmlForReadability = (html) => {
         const shouldSplit = sentences.length >= 3 || (sentences.length >= 2 && text.length > 320);
         if (!shouldSplit) return;
 
-        const chunks = chunkSentencesForReadability(sentences);
-        if (chunks.length <= 1) return;
-
-        const fragment = doc.createDocumentFragment();
-        for (const chunk of chunks) {
-            const newP = doc.createElement('p');
-            newP.textContent = chunk;
-            fragment.appendChild(newP);
+        if (p.children.length === 0) {
+            const chunks = chunkSentencesForReadability(sentences);
+            if (chunks.length <= 1) return;
+            const fragment = doc.createDocumentFragment();
+            for (const chunk of chunks) {
+                const newP = doc.createElement('p');
+                newP.textContent = chunk;
+                fragment.appendChild(newP);
+            }
+            p.replaceWith(fragment);
+        } else {
+            const fragment = splitParagraphNodeDomAware(p, doc);
+            if (fragment) {
+                p.replaceWith(fragment);
+            }
         }
-        p.replaceWith(fragment);
     });
+
+    // Step 3: Promote standalone direct-quote paragraphs into clean pull-quotes
+    Array.from(root.querySelectorAll('p')).forEach((p, idx) => {
+        if (idx === 0 || !root.contains(p)) return;
+        if (p.closest('blockquote, figure')) return;
+        if (p.children.length > 0) return;
+        const text = normalizeBanglaText(p.textContent);
+        if (STANDALONE_QUOTE_REGEX.test(text)) {
+            const bq = doc.createElement('blockquote');
+            bq.className = 'article-pullquote';
+            const innerP = doc.createElement('p');
+            innerP.textContent = text;
+            bq.appendChild(innerP);
+            p.replaceWith(bq);
+        }
+    });
+
+    // Step 4: Mark the opening substantive paragraph as the editorial lead paragraph
+    const allP = Array.from(root.querySelectorAll('p'));
+    const leadP = allP.find(
+        (p) => !p.closest('blockquote, figure, figcaption') && normalizeBanglaText(p.textContent).length >= 50
+    );
+    if (leadP && allP.length >= 2) {
+        leadP.classList.add('article-lead-p');
+    }
 
     return root.innerHTML;
 };
