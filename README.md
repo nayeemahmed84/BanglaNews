@@ -16,7 +16,6 @@
   - **Resilient image extraction** (`src/services/imageScraper.js`): Extracts lead images from OpenGraph/Twitter meta tags, JSON-LD, `<picture>`/`srcset`, and lazy-loaded attributes with bounded LRU SQLite caching.
 - **Full-article reader** with synchronous DOMPurify HTML sanitization, revision history, adjustable font size, and offline saving (SQLite).
 - **Smart categorization & clustering** across Politics, Sports, Entertainment, Business, Technology, Health, World, Lifestyle, and General, plus truthful multi-source coverage badges.
-- **Phonetic Bangla search** powered by the locally bundled Avro Phonetic library (no external CDN scripts).
 - **Daily Digest & Photo Share Cards** with native Web Share API, clipboard fallback, print support, and PNG card export (`html2canvas`).
 - **Reading statistics & activity heatmap** persisted independently of the live feed cache, with legacy migration and corruption recovery.
 - **Versioned backup & restore (v2)** for settings, sources, reading history, bookmarks, followed topics, view preferences, and offline articles with pre-write validation and atomic rollback.

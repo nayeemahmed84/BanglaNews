@@ -9,11 +9,4 @@ declare module '*.sql?raw' {
 interface Window {
   __TAURI_INTERNALS__?: unknown;
   __TAURI__?: unknown;
-  OmicronLab?: {
-    Avro?: {
-      Phonetic?: {
-        parse: (input: string) => string;
-      };
-    };
-  };
 }

@@ -22,9 +22,30 @@ export const useServiceWorker = (): void => {
     if (
       typeof window === 'undefined' ||
       !('serviceWorker' in navigator) ||
-      import.meta.env?.MODE === 'test' ||
-      window.__TAURI_INTERNALS__
+      import.meta.env?.MODE === 'test'
     ) {
+      return;
+    }
+
+    // Never run a PWA service worker inside the Tauri desktop WebView.
+    // If an older build registered one, unregister it and clear stale caches
+    // so new Tauri builds always serve fresh embedded assets.
+    if (window.__TAURI_INTERNALS__) {
+      void navigator.serviceWorker
+        .getRegistrations()
+        .then(async (registrations) => {
+          if (registrations.length === 0) return;
+          const hadController = Boolean(navigator.serviceWorker.controller);
+          await Promise.all(registrations.map((reg) => reg.unregister()));
+          if ('caches' in window) {
+            const keys = await caches.keys();
+            await Promise.all(keys.map((key) => caches.delete(key)));
+          }
+          if (hadController) {
+            window.location.reload();
+          }
+        })
+        .catch(() => {});
       return;
     }
 

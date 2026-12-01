@@ -21,6 +21,7 @@ export default defineConfig({
       : []),
     VitePWA({
       registerType: 'autoUpdate',
+      injectRegister: false,
       includeAssets: ['favicon-32x32.png', 'placeholder-news.jpg', 'icon.png'],
       manifest: {
         name: 'বাংলার খবর - BanglaNews',
