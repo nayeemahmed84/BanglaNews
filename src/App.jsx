@@ -6,6 +6,7 @@ import TrendingBar from './components/TrendingBar';
 import LazyFeatureBoundary from './components/LazyFeatureBoundary';
 import { fetchNewsWithStatus, searchAllSources, DEFAULT_SOURCES } from './services/newsService';
 import { getValidTimestamp } from './utils/dateUtils';
+import { partitionAndSortFeedEntries } from './utils/feedSections';
 import { applyDocumentTheme } from './utils/themeUtils';
 import { DIGEST_CATEGORY_IDS, normalizeCategoryId } from './utils/categories';
 import {
@@ -48,7 +49,7 @@ import { clusterArticles } from './utils/storyClustering';
 import StoryCluster from './components/StoryCluster';
 import { getTrendingTopics } from './utils/textAnalysis';
 import NewsTicker from './components/NewsTicker';
-import { RefreshCw, LayoutGrid, Wifi, WifiOff, Loader, Image, ChevronUp, Layers, BookOpen } from 'lucide-react';
+import { RefreshCw, LayoutGrid, Wifi, WifiOff, Loader, Image, ChevronUp, Layers, BookOpen, Newspaper, CheckCircle2, Clock } from 'lucide-react';
 import './App.css';
 
 // Lazy-loaded user-triggered features (keeps Recharts, html2canvas, Readability, etc. out of the initial bundle)
@@ -97,7 +98,6 @@ function App() {
 
   const [allNews, setAllNews] = useState([]);
   const [filteredNews, setFilteredNews] = useState([]);
-  const [displayedNews, setDisplayedNews] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadingImages, setLoadingImages] = useState(false);
@@ -110,8 +110,8 @@ function App() {
   const [selectedNews, setSelectedNews] = useState(null);
   const [autoRefresh, setAutoRefresh] = useState(DEFAULT_SETTINGS.autoRefresh);
   const [lastUpdated, setLastUpdated] = useState(null);
-  const [page, setPage] = useState(1);
-  const [hasMore, setHasMore] = useState(true);
+  const [unreadPage, setUnreadPage] = useState(1);
+  const [readPage, setReadPage] = useState(1);
   const [remoteSearching, setRemoteSearching] = useState(false);
   const [progress, setProgress] = useState({ current: 0, total: 0 });
   const [showScrollTop, setShowScrollTop] = useState(false);
@@ -333,26 +333,6 @@ function App() {
     };
   }, [hydrationAttempt]);
 
-  const loadMoreRef = useCallback(node => {
-    if (loading || loadingMore) return;
-
-    const observer = new IntersectionObserver(entries => {
-      if (entries[0].isIntersecting && hasMore) {
-        setLoadingMore(true);
-        setTimeout(() => {
-          setPage(prev => prev + 1);
-          setLoadingMore(false);
-        }, 300);
-      }
-    }, { threshold: 0.1, rootMargin: '200px' });
-
-    if (node) observer.observe(node);
-
-    return () => {
-      if (node) observer.unobserve(node);
-    };
-  }, [loading, loadingMore, hasMore]);
-
   // Update a single article's image in SQLite and runtime state
   const handleImageFound = useCallback((articleId, imageUrl) => {
     setAllNews(prev =>
@@ -466,7 +446,8 @@ function App() {
           setError(null);
           setLastUpdated(new Date());
           if (!isAutoRefresh) {
-            setPage(1);
+            setUnreadPage(1);
+            setReadPage(1);
           }
           setTimeout(() => scrapeImages(mergedData), 1000);
         } catch (dbWriteErr) {
@@ -591,8 +572,8 @@ function App() {
 
   // Handle pagination reset on filter change
   useEffect(() => {
-    setPage(1);
-    setHasMore(true);
+    setUnreadPage(1);
+    setReadPage(1);
     // If user switches to Following and has no topics, prompt them
     if (selectedCategory === 'Following' && followedTopics.length === 0) {
       setShowTopicManager(true);
@@ -626,13 +607,57 @@ function App() {
     });
   }, [filteredNews, settings.enableClustering, selectedCategory, searchQuery, settings.showSourceReliability]);
 
-  // Paginate displayed news
-  useEffect(() => {
-    const start = 0;
-    const end = page * settings.itemsPerPage;
-    setDisplayedNews(clusteredNews.slice(start, end));
-    setHasMore(end < clusteredNews.length);
-  }, [clusteredNews, page, settings.itemsPerPage]);
+  // Partition into Unread (top) and Read (bottom), both sorted by latest first
+  const { unread: unreadNews, read: readNews } = useMemo(
+    () => partitionAndSortFeedEntries(clusteredNews, readIds),
+    [clusteredNews, readIds]
+  );
+
+  // Paginate Unread and Read sections independently
+  const displayedUnread = useMemo(
+    () => unreadNews.slice(0, unreadPage * settings.itemsPerPage),
+    [unreadNews, unreadPage, settings.itemsPerPage]
+  );
+  const hasMoreUnread = displayedUnread.length < unreadNews.length;
+
+  const displayedRead = useMemo(
+    () => readNews.slice(0, readPage * settings.itemsPerPage),
+    [readNews, readPage, settings.itemsPerPage]
+  );
+  const hasMoreRead = displayedRead.length < readNews.length;
+
+  // Combined visible list in visual order for keyboard navigation & modal prev/next
+  const displayedNews = useMemo(
+    () => [...displayedUnread, ...displayedRead],
+    [displayedUnread, displayedRead]
+  );
+
+  const loadMoreRef = useCallback(node => {
+    if (loading || loadingMore) return;
+    const canAutoLoadRead = hasMoreRead;
+    const canAutoLoadUnread = !hasMoreRead && readNews.length === 0 && hasMoreUnread;
+    if (!canAutoLoadRead && !canAutoLoadUnread) return;
+
+    const observer = new IntersectionObserver(entries => {
+      if (entries[0].isIntersecting) {
+        setLoadingMore(true);
+        setTimeout(() => {
+          if (canAutoLoadRead) {
+            setReadPage(prev => prev + 1);
+          } else if (canAutoLoadUnread) {
+            setUnreadPage(prev => prev + 1);
+          }
+          setLoadingMore(false);
+        }, 300);
+      }
+    }, { threshold: 0.1, rootMargin: '200px' });
+
+    if (node) observer.observe(node);
+
+    return () => {
+      if (node) observer.unobserve(node);
+    };
+  }, [loading, loadingMore, hasMoreRead, hasMoreUnread, readNews.length]);
 
   useEffect(() => {
     const handleScroll = () => {
@@ -771,9 +796,9 @@ function App() {
     setRemoteSearching(false);
     setSearchQuery('');
     setFilteredNews(allNews);
-    setPage(1);
-    setHasMore(allNews.length > settings.itemsPerPage);
-  }, [allNews, settings.itemsPerPage]);
+    setUnreadPage(1);
+    setReadPage(1);
+  }, [allNews]);
 
   const handleSearchSubmit = async (query) => {
     if (!query || String(query).trim().length === 0) return;
@@ -781,8 +806,8 @@ function App() {
     try {
       const results = await searchAllSources(query, settings.sources);
       setFilteredNews(results);
-      setPage(1);
-      setHasMore(results.length > settings.itemsPerPage);
+      setUnreadPage(1);
+      setReadPage(1);
     } catch (e) {
       console.error('Remote search failed', e);
     } finally {
@@ -970,57 +995,165 @@ function App() {
             <p>{error}</p>
             <button onClick={() => loadNews()} className="retry-btn">আবার চেষ্টা করুন</button>
           </div>
-        ) : displayedNews.length > 0 ? (
+        ) : clusteredNews.length > 0 ? (
           <>
-            <div className={`news-grid view-density-${settings.viewDensity} ${viewMode}-view`}>
-              {displayedNews.map((item, index) => {
-                const itemTs = getValidTimestamp(item);
-                const prevTs = index > 0 ? getValidTimestamp(displayedNews[index - 1]) : null;
-                const isItemOlderThanVisit = itemTs !== null && itemTs < lastVisitTime;
-                const prevItemOlder = prevTs !== null && prevTs < lastVisitTime;
-                const showSeparator = index > 0 && isItemOlderThanVisit && !prevItemOlder;
+            <section className="feed-section unread-section" aria-labelledby="unread-section-heading">
+              <div className="feed-section-header">
+                <div className="feed-section-title">
+                  <Newspaper size={18} className="feed-section-icon unread-icon" />
+                  <h3 id="unread-section-heading">অপঠিত সংবাদ</h3>
+                  <span className="section-count unread-count">{unreadNews.length} টি</span>
+                </div>
+                <span className="sort-indicator">
+                  <Clock size={13} />
+                  সর্বশেষ আগে
+                </span>
+              </div>
 
-                return (
-                  <React.Fragment key={item.id + '-' + index}>
-                    {showSeparator && (
-                      <div className="new-separator">
-                        <span>আগের খবর</span>
-                      </div>
-                    )}
+              {displayedUnread.length > 0 ? (
+                <>
+                  <div className={`news-grid view-density-${settings.viewDensity} ${viewMode}-view`}>
+                    {displayedUnread.map((item, index) => {
+                      const itemTs = getValidTimestamp(item.primary);
+                      const prevTs = index > 0 ? getValidTimestamp(displayedUnread[index - 1].primary) : null;
+                      const isItemOlderThanVisit = itemTs !== null && itemTs < lastVisitTime;
+                      const prevItemOlder = prevTs !== null && prevTs < lastVisitTime;
+                      const showSeparator = index > 0 && isItemOlderThanVisit && !prevItemOlder;
 
-                    {item.isCluster ? (
-                      <StoryCluster
-                        cluster={item}
-                        isRead={readIds.has(item.primary.id)}
-                        isBookmarked={bookmarks.has(item.primary.id)}
-                        onToggleBookmark={(e) => {
-                          e.stopPropagation();
-                          toggleBookmark(item.primary.id);
-                        }}
-                        onArticleClick={handleCardClick}
-                      />
-                    ) : (
-                      <div
-                        onClick={() => { setFocusedIndex(index); handleCardClick(item.primary); }}
-                        style={{ cursor: 'pointer' }}
-                        className={focusedIndex === index ? 'keyboard-focus-wrapper' : ''}
+                      return (
+                        <React.Fragment key={`unread-${item.id}-${index}`}>
+                          {showSeparator && (
+                            <div className="new-separator">
+                              <span>আগের খবর</span>
+                            </div>
+                          )}
+
+                          {item.isCluster ? (
+                            <StoryCluster
+                              cluster={item}
+                              isRead={false}
+                              isBookmarked={bookmarks.has(item.primary.id)}
+                              onToggleBookmark={(e) => {
+                                e.stopPropagation();
+                                toggleBookmark(item.primary.id);
+                              }}
+                              onArticleClick={handleCardClick}
+                            />
+                          ) : (
+                            <div
+                              onClick={() => { setFocusedIndex(index); handleCardClick(item.primary); }}
+                              style={{ cursor: 'pointer' }}
+                              className={focusedIndex === index ? 'keyboard-focus-wrapper' : ''}
+                            >
+                              <NewsCard
+                                news={item.primary}
+                                isRead={false}
+                                isBookmarked={bookmarks.has(item.primary.id)}
+                                isFocused={focusedIndex === index}
+                                onToggleBookmark={(e) => {
+                                  e.stopPropagation();
+                                  toggleBookmark(item.primary.id);
+                                }}
+                              />
+                            </div>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </div>
+
+                  {hasMoreUnread && (
+                    <div className="section-load-more">
+                      <button
+                        type="button"
+                        className="section-load-more-btn"
+                        onClick={() => setUnreadPage(prev => prev + 1)}
                       >
-                        <NewsCard
-                          news={item.primary}
-                          isRead={readIds.has(item.primary.id)}
-                          isBookmarked={bookmarks.has(item.primary.id)}
-                          isFocused={focusedIndex === index}
-                          onToggleBookmark={(e) => {
-                            e.stopPropagation();
-                            toggleBookmark(item.primary.id);
-                          }}
-                        />
-                      </div>
-                    )}
-                  </React.Fragment>
-                );
-              })}
-            </div>
+                        আরো অপঠিত খবর দেখুন (বাকি {unreadNews.length - displayedUnread.length}টি)
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="section-empty">
+                  <span>সব খবর পড়া হয়েছে — কোনো অপঠিত খবর নেই।</span>
+                </div>
+              )}
+            </section>
+
+            <section className="feed-section read-section" aria-labelledby="read-section-heading">
+              <div className="feed-section-header">
+                <div className="feed-section-title">
+                  <CheckCircle2 size={18} className="feed-section-icon read-icon" />
+                  <h3 id="read-section-heading">পঠিত সংবাদ</h3>
+                  <span className="section-count read-count">{readNews.length} টি</span>
+                </div>
+                <span className="sort-indicator">
+                  <Clock size={13} />
+                  সর্বশেষ আগে
+                </span>
+              </div>
+
+              {displayedRead.length > 0 ? (
+                <>
+                  <div className={`news-grid view-density-${settings.viewDensity} ${viewMode}-view`}>
+                    {displayedRead.map((item, index) => {
+                      const globalIndex = displayedUnread.length + index;
+
+                      return (
+                        <React.Fragment key={`read-${item.id}-${index}`}>
+                          {item.isCluster ? (
+                            <StoryCluster
+                              cluster={item}
+                              isRead={true}
+                              isBookmarked={bookmarks.has(item.primary.id)}
+                              onToggleBookmark={(e) => {
+                                e.stopPropagation();
+                                toggleBookmark(item.primary.id);
+                              }}
+                              onArticleClick={handleCardClick}
+                            />
+                          ) : (
+                            <div
+                              onClick={() => { setFocusedIndex(globalIndex); handleCardClick(item.primary); }}
+                              style={{ cursor: 'pointer' }}
+                              className={focusedIndex === globalIndex ? 'keyboard-focus-wrapper' : ''}
+                            >
+                              <NewsCard
+                                news={item.primary}
+                                isRead={true}
+                                isBookmarked={bookmarks.has(item.primary.id)}
+                                isFocused={focusedIndex === globalIndex}
+                                onToggleBookmark={(e) => {
+                                  e.stopPropagation();
+                                  toggleBookmark(item.primary.id);
+                                }}
+                              />
+                            </div>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </div>
+
+                  {hasMoreRead && (
+                    <div className="section-load-more">
+                      <button
+                        type="button"
+                        className="section-load-more-btn"
+                        onClick={() => setReadPage(prev => prev + 1)}
+                      >
+                        আরো পঠিত খবর দেখুন (বাকি {readNews.length - displayedRead.length}টি)
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="section-empty">
+                  <span>এখনো কোনো খবর পড়া হয়নি। কোনো খবর পড়লে তা এখানে চলে আসবে।</span>
+                </div>
+              )}
+            </section>
 
             <div ref={loadMoreRef} className="load-more-trigger">
               {loadingMore && (
@@ -1029,7 +1162,7 @@ function App() {
                   <span>আরো খবর লোড হচ্ছে...</span>
                 </div>
               )}
-              {!hasMore && displayedNews.length > 0 && (
+              {!hasMoreUnread && !hasMoreRead && displayedNews.length > 0 && (
                 <div className="end-of-feed">
                   <span>সব খবর দেখা হয়েছে</span>
                 </div>
