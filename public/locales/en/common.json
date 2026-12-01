@@ -1,0 +1,168 @@
+{
+  "app": {
+    "name": "BanglaNews",
+    "tagline": "Bengali News Aggregator"
+  },
+  "common": {
+    "loading": "Loading...",
+    "error": "An error occurred",
+    "retry": "Try again",
+    "save": "Save",
+    "cancel": "Cancel",
+    "delete": "Delete",
+    "edit": "Edit",
+    "add": "Add",
+    "search": "Search",
+    "filter": "Filter",
+    "settings": "Settings",
+    "close": "Close",
+    "confirm": "Confirm",
+    "yes": "Yes",
+    "no": "No",
+    "ok": "OK",
+    "today": "Today",
+    "yesterday": "Yesterday",
+    "daysAgo": "{{count}} days ago",
+    "hoursAgo": "{{count}} hours ago",
+    "minutesAgo": "{{count}} minutes ago",
+    "justNow": "Just now",
+    "read": "Read",
+    "unread": "Unread",
+    "bookmark": "Bookmark",
+    "bookmarked": "Bookmarked",
+    "share": "Share",
+    "copy": "Copy",
+    "copied": "Copied",
+    "openOriginal": "Open original",
+    "offline": "Offline",
+    "online": "Online",
+    "refresh": "Refresh",
+    "refreshing": "Refreshing...",
+    "noNews": "No news",
+    "allRead": "All caught up",
+    "source": "Source",
+    "category": "Category",
+    "published": "Published",
+    "updated": "Updated",
+    "readingTime": "Read time",
+    "minRead": "{{count}} min read",
+    "sentiment": {
+      "positive": "Positive",
+      "neutral": "Neutral",
+      "negative": "Negative"
+    }
+  },
+  "navigation": {
+    "home": "Home",
+    "all": "All",
+    "saved": "Saved",
+    "offline": "Offline",
+    "following": "Following",
+    "categories": {
+      "Politics": "Politics",
+      "Sports": "Sports",
+      "Entertainment": "Entertainment",
+      "Business": "Business",
+      "Technology": "Technology",
+      "Health": "Health",
+      "World": "World",
+      "Lifestyle": "Lifestyle",
+      "General": "General"
+    }
+  },
+  "settings": {
+    "title": "Settings",
+    "tabs": {
+      "sources": "Sources",
+      "appearance": "Appearance",
+      "behavior": "Behavior",
+      "data": "Data"
+    },
+    "sources": {
+      "addSource": "Add new source",
+      "placeholder": "Website or direct RSS link",
+      "verify": "Verify",
+      "discovering": "Discovering...",
+      "sourceFound": "Source found",
+      "addSourceBtn": "Add source",
+      "manageSources": "Manage sources",
+      "enabled": "Enabled",
+      "disabled": "Disabled",
+      "testSource": "Test",
+      "deleteSource": "Delete",
+      "editSource": "Edit",
+      "fetchMode": {
+        "rss": "RSS",
+        "scrape": "Web Scrape",
+        "googleNews": "Google News"
+      },
+      "popularSources": "Popular Bangla Sources",
+      "restoreDefaults": "Restore deleted defaults",
+      "importExport": "Import/Export",
+      "exportOpml": "Export OPML",
+      "importOpml": "Import OPML"
+    },
+    "appearance": {
+      "language": "Language",
+      "theme": "Theme",
+      "light": "Light",
+      "dark": "Dark",
+      "fontSize": "Font Size",
+      "fontFamily": "Font Family",
+      "viewDensity": "View Density",
+      "compact": "Compact",
+      "comfortable": "Comfortable",
+      "spacious": "Spacious"
+    },
+    "behavior": {
+      "autoRefresh": "Auto Refresh",
+      "refreshInterval": "Refresh Interval",
+      "enableClustering": "Enable Clustering",
+      "showSourceReliability": "Show Source Reliability",
+      "trackReadArticles": "Track Read Articles",
+      "itemsPerPage": "Items Per Page"
+    },
+    "data": {
+      "clearCache": "Clear News Cache",
+      "clearDerivedCaches": "Clear Image & Summary Cache",
+      "clearHistory": "Clear Reading History",
+      "exportBackup": "Export Backup",
+      "importBackup": "Import Backup",
+      "exportLogs": "Export Logs",
+      "resetSettings": "Reset Settings"
+    }
+  },
+  "modal": {
+    "fontSize": "Font Size",
+    "saveOffline": "Save Offline",
+    "savedOffline": "Saved Offline",
+    "removeOffline": "Remove Offline",
+    "photoCard": "Photo Card",
+    "copyLink": "Copy Link",
+    "linkCopied": "Link Copied",
+    "openOriginal": "Open Original",
+    "revisions": "Revisions",
+    "bookmark": "Bookmark",
+    "bookmarked": "Saved",
+    "relatedNews": "Related News"
+  },
+  "errors": {
+    "databaseInitFailed": "Database initialization failed",
+    "fetchFailed": "Failed to load news",
+    "sourceNotFound": "Source not found",
+    "sourceBlocked": "Site blocked",
+    "noInternet": "No internet connection",
+    "backupImportFailed": "Backup import failed",
+    "backupExportFailed": "Backup export failed",
+    "settingsSaveFailed": "Settings save failed",
+    "offlineSaveFailed": "Offline save failed",
+    "imageLoadFailed": "Image load failed"
+  },
+  "dailyDigest": {
+    "title": "Daily Digest",
+    "generate": "Generate Digest",
+    "share": "Share",
+    "download": "Download",
+    "print": "Print"
+  }
+}

@@ -1,0 +1,46 @@
+.error-notifications {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 1300;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 360px;
+}
+
+.error-notification-toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  color: #ffffff;
+  font-size: 0.875rem;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+}
+
+.error-notification-toast.error {
+  background: #b91c1c;
+}
+
+.error-notification-toast.warning {
+  background: #b45309;
+}
+
+.error-notification-toast.info {
+  background: #0369a1;
+}
+
+.error-notification-toast .notification-content p {
+  margin: 0;
+}
+
+.error-notification-toast .notification-dismiss {
+  margin-left: auto;
+  background: transparent;
+  border: none;
+  color: #ffffff;
+  cursor: pointer;
+  padding: 2px;
+}

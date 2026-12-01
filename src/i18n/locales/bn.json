@@ -1,0 +1,168 @@
+{
+  "app": {
+    "name": "বাংলার খবর",
+    "tagline": "বাংলা খবরের সমাধান"
+  },
+  "common": {
+    "loading": "লোড হচ্ছে...",
+    "error": "ত্রুটি হয়েছে",
+    "retry": "আবার চেষ্টা করুন",
+    "save": "সংরক্ষণ",
+    "cancel": "বাতিল",
+    "delete": "মুছুন",
+    "edit": "সম্পাদনা",
+    "add": "যোগ করুন",
+    "search": "সন্ধান",
+    "filter": "ফিল্টার",
+    "settings": "সেটিংস",
+    "close": "বন্ধ করুন",
+    "confirm": "নিশ্চিত করুন",
+    "yes": "হ্যাঁ",
+    "no": "না",
+    "ok": "ঠিক আছে",
+    "today": "আজ",
+    "yesterday": "গতকাল",
+    "daysAgo": "{{count}} দিন আগে",
+    "hoursAgo": "{{count}} ঘন্টা আগে",
+    "minutesAgo": "{{count}} মিনিট আগে",
+    "justNow": "এইমাত্র",
+    "read": "পড়া",
+    "unread": "অপঠিত",
+    "bookmark": "বুকমার্ক",
+    "bookmarked": "বুকমার্ক করা হয়েছে",
+    "share": "শেয়ার",
+    "copy": "কপি",
+    "copied": "কপি হয়েছে",
+    "openOriginal": "মূল সাইটে খুলুন",
+    "offline": "অফলাইন",
+    "online": "অনলাইন",
+    "refresh": "রিফ্রেশ",
+    "refreshing": "রিফ্রেশ হচ্ছে...",
+    "noNews": "কোনো খবর নেই",
+    "allRead": "সব খবর পড়া হয়েছে",
+    "source": "উৎস",
+    "category": "শ্রেণি",
+    "published": "প্রকাশিত",
+    "updated": "আপডেট",
+    "readingTime": "পড়ার সময়",
+    "minRead": "{{count}} মিনিট পড়া",
+    "sentiment": {
+      "positive": "ইতিবাচক",
+      "neutral": "নিরপেক্ষ",
+      "negative": "নেতিবাচক"
+    }
+  },
+  "navigation": {
+    "home": "হোম",
+    "all": "সব",
+    "saved": "সেভ করা",
+    "offline": "অফলাইন",
+    "following": "ফলো করা",
+    "categories": {
+      "Politics": "রাজনীতি",
+      "Sports": "খেলাধুলা",
+      "Entertainment": "বিনোদন",
+      "Business": "ব্যবসা",
+      "Technology": "প্রযুক্তি",
+      "Health": "স্বাস্থ্য",
+      "World": "বিশ্ব",
+      "Lifestyle": "লাইফস্টাইল",
+      "General": "সাধারণ"
+    }
+  },
+  "settings": {
+    "title": "সেটিংস",
+    "tabs": {
+      "sources": "সংবাদ উৎস",
+      "appearance": "চেহারা",
+      "behavior": "আচরণ",
+      "data": "ডেটা"
+    },
+    "sources": {
+      "addSource": "নতুন সংবাদ উৎস যোগ করুন",
+      "placeholder": "ওয়েবসাইট বা সরাসরি RSS লিংক",
+      "verify": "যাচাই করুন",
+      "discovering": "খোঁজা হচ্ছে...",
+      "sourceFound": "উৎস পাওয়া গেছে",
+      "addSourceBtn": "উৎস যোগ করুন",
+      "manageSources": "উৎসপত্র পরিচালনা",
+      "enabled": "সক্রিয়",
+      "disabled": "নিষ্ক্রিয়",
+      "testSource": "পরীক্ষা করুন",
+      "deleteSource": "মুছুন",
+      "editSource": "সম্পাদনা",
+      "fetchMode": {
+        "rss": "RSS",
+        "scrape": "Web Scrape",
+        "googleNews": "Google News"
+      },
+      "popularSources": "জনপ্রিয় বাংলা সংবাদ উৎস",
+      "restoreDefaults": "মুছে ফেলা ডিফল্ট উৎস পুনরুদ্ধার করুন",
+      "importExport": "আমদানি/রপ্তানি",
+      "exportOpml": "OPML রপ্তানি",
+      "importOpml": "OPML আমদানি"
+    },
+    "appearance": {
+      "language": "ভাষা",
+      "theme": "থিম",
+      "light": "লাইট",
+      "dark": "ডার্ক",
+      "fontSize": "ফন্ট সাইজ",
+      "fontFamily": "ফন্ট ফ্যামিলি",
+      "viewDensity": "ভিউ ডেন্সিটি",
+      "compact": "কম্প্যাক্ট",
+      "comfortable": "কমফোর্টেবল",
+      "spacious": "স্পেশিয়াস"
+    },
+    "behavior": {
+      "autoRefresh": "অটো রিফ্রেশ",
+      "refreshInterval": "রিফ্রেশ ইন্টারভাল",
+      "enableClustering": "গোষ্ঠীবদ্ধ করুন",
+      "showSourceReliability": "উৎস বিশ্বাসযোগ্যতা দেখান",
+      "trackReadArticles": "পড়া আর্টিকেল ট্র্যাক করুন",
+      "itemsPerPage": "প্রতি পেজ আইটেম"
+    },
+    "data": {
+      "clearCache": "খবর ক্যাশ মুছুন",
+      "clearDerivedCaches": "ছবি ও সারসংক্ষেপ ক্যাশ মুছুন",
+      "clearHistory": "পঠিত ইতিহাস মুছুন",
+      "exportBackup": "ব্যাকআপ রপ্তানি",
+      "importBackup": "ব্যাকআপ আমদানি",
+      "exportLogs": "লগ এক্সপোর্ট করুন",
+      "resetSettings": "সেটিংস রিসেট"
+    }
+  },
+  "modal": {
+    "fontSize": "ফন্ট সাইজ",
+    "saveOffline": "অফলাইনে সেভ",
+    "savedOffline": "অফলাইনে আছে",
+    "removeOffline": "অফলাইন থেকে সরান",
+    "photoCard": "ফটো কার্ড",
+    "copyLink": "লিংক কপি",
+    "linkCopied": "লিংক কপি হয়েছে",
+    "openOriginal": "মূল সাইট",
+    "revisions": "পূর্বের ভার্সন",
+    "bookmark": "বুকমার্ক",
+    "bookmarked": "সংরক্ষিত",
+    "relatedNews": "সম্পর্কিত খবর"
+  },
+  "errors": {
+    "databaseInitFailed": "ডেটাবেস চালু করা যায়নি",
+    "fetchFailed": "খবর লোড করতে সমস্যা হয়েছে",
+    "sourceNotFound": "সংবাদ উৎস পাওয়া যায়নি",
+    "sourceBlocked": "সাইটটি ব্লক করেছে",
+    "noInternet": "ইন্টারনেট সংযোগ নেই",
+    "backupImportFailed": "ব্যাকআপ আমদানি ব্যর্থ",
+    "backupExportFailed": "ব্যাকআপ রপ্তানি ব্যর্থ",
+    "settingsSaveFailed": "সেটিংস সংরক্ষণ ব্যর্থ",
+    "offlineSaveFailed": "অফলাইন সেভ ব্যর্থ",
+    "imageLoadFailed": "ছবি লোড ব্যর্থ"
+  },
+  "dailyDigest": {
+    "title": "আজকের বিশেষ সংস্করণ",
+    "generate": "ডাইজেস্ট তৈরি করুন",
+    "share": "শেয়ার করুন",
+    "download": "ডাউনলোড",
+    "print": "প্রিন্ট"
+  }
+}

@@ -11,6 +11,31 @@ pub struct SqliteState {
     pools: Mutex<HashMap<String, Pool<Sqlite>>>,
 }
 
+impl SqliteState {
+    pub(crate) async fn get_pool(&self, db_name: &str) -> Option<Pool<Sqlite>> {
+        let pools = self.pools.lock().await;
+        if let Some(pool) = pools.get(db_name) {
+            return Some(pool.clone());
+        }
+        // Also match canonical Tauri DB URL variants (e.g. "banglanews" -> "sqlite:banglanews.db")
+        let with_ext = if db_name.ends_with(".db") {
+            db_name.to_string()
+        } else {
+            format!("{db_name}.db")
+        };
+        let with_prefix = if with_ext.starts_with("sqlite:") {
+            with_ext.clone()
+        } else {
+            format!("sqlite:{with_ext}")
+        };
+        pools
+            .get(&with_prefix)
+            .or_else(|| pools.get(&with_ext))
+            .or_else(|| pools.values().next())
+            .cloned()
+    }
+}
+
 impl Default for SqliteState {
     fn default() -> Self {
         Self {
@@ -48,7 +73,7 @@ fn resolve_sqlite_path(app: &AppHandle, db_url: &str) -> Result<PathBuf, String>
     Ok(base_dir.join(path))
 }
 
-fn bind_json_value<'q>(
+pub(crate) fn bind_json_value<'q>(
     query: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
     value: &'q JsonValue,
 ) -> sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
@@ -75,7 +100,7 @@ fn bind_json_value<'q>(
     }
 }
 
-fn sqlite_row_to_json(row: &SqliteRow) -> Map<String, JsonValue> {
+pub(crate) fn sqlite_row_to_json(row: &SqliteRow) -> Map<String, JsonValue> {
     let mut obj = Map::new();
     for (idx, col) in row.columns().iter().enumerate() {
         let name = col.name().to_string();

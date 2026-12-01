@@ -1,0 +1,435 @@
+import { describe, it, expect, beforeEach } from 'vitest';
+import {
+    fetchResilientText,
+    isBlockedOrErrorHtml,
+    isValidFeedPayload,
+    isValidHtmlPayload,
+    resolveUrl,
+    pickBestSrcsetUrl,
+    resetProxyHealth,
+} from './scraperHttp';
+import {
+    extractArticleFromHtml,
+    scrapeArticle,
+    postProcessContent,
+    cleanArticleDom,
+} from './articleScraper';
+import { parseFeedXml, parseHomepageHtml } from './newsService';
+import { extractImageFromHtml } from './imageScraper';
+
+describe('scraperHttp resilience', () => {
+    beforeEach(() => {
+        resetProxyHealth();
+    });
+
+    it('detects Cloudflare/bot challenge pages and proxy JSON errors as blocked', () => {
+        const cfChallenge = `
+            <html><head><title>Just a moment...</title></head>
+            <body><div id="cf-browser-verification">Checking your browser before accessing... Ray ID: 1234abcd</div></body></html>
+        `;
+        expect(isBlockedOrErrorHtml(cfChallenge)).toBe(true);
+        expect(isValidHtmlPayload(cfChallenge)).toBe(false);
+
+        const proxyJsonErr = JSON.stringify({ error: 'Rate limit exceeded', message: 'Too many requests' });
+        expect(isBlockedOrErrorHtml(proxyJsonErr)).toBe(true);
+
+        const realArticle = `<html><body><article><p>${'বাংলাদেশের সংবাদ প্রতিবেদন। '.repeat(20)}</p></article></body></html>`;
+        expect(isBlockedOrErrorHtml(realArticle)).toBe(false);
+        expect(isValidHtmlPayload(realArticle)).toBe(true);
+    });
+
+    it('rejects blocked proxy responses during proxy race and resolves with the valid proxy', async () => {
+        const validHtml = `<html><head><title>Valid News</title></head><body><article><p>${'বিস্তারিত সংবাদ প্রতিবেদন এখানে রয়েছে। '.repeat(15)}</p></article></body></html>`;
+        const blockedHtml = `<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing Ray ID: 9999aa</body></html>`;
+
+        const providers = [
+            {
+                id: 'fast-blocked',
+                buildUrl: (u: string) => `https://proxy-a.test/?${encodeURIComponent(u)}`,
+                extractText: async (r: Response) => r.text(),
+            },
+            {
+                id: 'slow-valid',
+                buildUrl: (u: string) => `https://proxy-b.test/?${encodeURIComponent(u)}`,
+                extractText: async (r: Response) => r.text(),
+            },
+        ];
+
+        const fetchImpl = (async (url: string) => {
+            if (url.startsWith('https://proxy-a.test/')) {
+                return { ok: true, status: 200, text: async () => blockedHtml };
+            }
+            await new Promise((r) => setTimeout(r, 20));
+            return { ok: true, status: 200, text: async () => validHtml };
+        }) as unknown as typeof fetch;
+
+        const result = await fetchResilientText('https://news.example.com/story/1', {
+            providers,
+            fetchImpl,
+            validate: isValidHtmlPayload,
+        });
+
+        expect(result).toBe(validHtml);
+    });
+
+    it('resolves relative URLs and picks highest-resolution srcset image', () => {
+        expect(resolveUrl('/images/news.jpg', 'https://example.com/bangla/123')).toBe('https://example.com/images/news.jpg');
+        expect(resolveUrl('//cdn.example.com/pic.webp', 'https://example.com')).toBe('https://cdn.example.com/pic.webp');
+        expect(resolveUrl('data:image/gif;base64,R0lGOD', 'https://example.com')).toBeNull();
+
+        const best = pickBestSrcsetUrl(
+            '/img/small.jpg 400w, /img/large.jpg 1200w, /img/medium.jpg 800w',
+            'https://example.com/article'
+        );
+        expect(best).toBe('https://example.com/img/large.jpg');
+    });
+});
+
+describe('newsService robust RSS & homepage parsing', () => {
+    const source = {
+        id: 'test-news',
+        name: 'টেস্ট নিউজ',
+        url: 'https://testnews.example.com/rss.xml',
+        homepage: 'https://testnews.example.com',
+        color: '#123456',
+    };
+
+    it('parses malformed RSS with BOM, unescaped ampersands, undeclared media/dc namespaces, and extensionless CDN enclosures', () => {
+        const nowRfc = new Date().toUTCString();
+        const dirtyRss = `\uFEFF  <!-- stray comment -->
+        <rss version="2.0">
+          <channel>
+            <title>Test & News</title>
+            <item>
+              <title>অর্থনীতি & বাজার বিশ্লেষণ: নতুন রেকর্ড</title>
+              <link>/economy/story-1?a=1&b=2</link>
+              <dc:date>${nowRfc}</dc:date>
+              <enclosure url="https://cdn.testnews.example.com/img/889922?w=800" type="image/jpeg" />
+              <description><![CDATA[<p>দেশের অর্থনীতিতে নতুন গতির সঞ্চার হয়েছে।</p>]]></description>
+            </item>
+          </channel>
+        </rss>`;
+
+        expect(isValidFeedPayload(dirtyRss)).toBe(true);
+        const items = parseFeedXml(dirtyRss, source);
+
+        expect(items).toHaveLength(1);
+        expect(items[0].title).toBe('অর্থনীতি & বাজার বিশ্লেষণ: নতুন রেকর্ড');
+        expect(items[0].link).toBe('https://testnews.example.com/economy/story-1?a=1&b=2');
+        expect(items[0].image).toBe('https://cdn.testnews.example.com/img/889922?w=800');
+        expect(items[0].isDateUnknown).toBe(false);
+    });
+
+    it('parses homepage headlines from wrapped <a><h2> links, JSON-LD ItemList, and strips nav chrome', () => {
+        const html = `
+        <html>
+          <head>
+            <script type="application/ld+json">
+              {
+                "@context": "https://schema.org",
+                "@type": "ItemList",
+                "itemListElement": [
+                  {
+                    "@type": "ListItem",
+                    "item": {
+                      "headline": "জাতীয় সংসদে নতুন বাজেট প্রস্তাবনা পেশ করা হয়েছে",
+                      "url": "/politics/budget-2026",
+                      "image": "/uploads/budget.jpg"
+                    }
+                  }
+                ]
+              }
+            </script>
+          </head>
+          <body>
+            <nav><a href="/about">আমাদের সম্পর্কে বিস্তারিত জানতে ক্লিক করুন</a></nav>
+            <main>
+              <article class="story-card">
+                <a href="sports/cricket-win-2026">
+                  <img data-lazy-src="/uploads/cricket.jpg" src="data:image/gif;base64,R0lGOD" />
+                  <h2>বাংলাদেশ ক্রিকেট দলের ঐতিহাসিক জয় উদযাপন</h2>
+                </a>
+              </article>
+            </main>
+          </body>
+        </html>`;
+
+        const items = parseHomepageHtml(html, source);
+        expect(items).toHaveLength(2);
+        expect(items.some((i) => i.link === 'https://testnews.example.com/politics/budget-2026' && i.image === 'https://testnews.example.com/uploads/budget.jpg')).toBe(true);
+        expect(items.some((i) => i.link === 'https://testnews.example.com/sports/cricket-win-2026' && i.image === 'https://testnews.example.com/uploads/cricket.jpg')).toBe(true);
+        // Nav link must be excluded
+        expect(items.some((i) => i.link.includes('/about'))).toBe(false);
+    });
+});
+
+describe('articleScraper multi-strategy extraction', () => {
+    it('extracts lead image from og:image and hydrates lazy images & relative URLs inside content', async () => {
+        const longPara = 'বাংলাদেশের প্রযুক্তি খাতে উল্লেখযোগ্য অগ্রগতি সাধিত হয়েছে এবং নতুন উদ্যোক্তারা বিশ্ববাজারে নিজেদের অবস্থান শক্ত করছেন। '.repeat(6);
+        const html = `
+        <html>
+          <head>
+            <meta property="og:image" content="/media/hero-lead.jpg" />
+            <meta name="author" content="নিজস্ব প্রতিবেদক" />
+          </head>
+          <body>
+            <article class="article-content">
+              <h1>প্রযুক্তি খাতে নতুন দিগন্ত</h1>
+              <p>${longPara}</p>
+              <figure>
+                <img src="data:image/gif;base64,R0lGOD" data-src="/media/inline-photo.jpg" alt="Tech" />
+              </figure>
+              <p>দ্বিতীয় অনুচ্ছেদে আরও বিস্তারিত আলোচনা করা হয়েছে। <a href="/related/tech">সম্পর্কিত প্রতিবেদন</a></p>
+            </article>
+          </body>
+        </html>`;
+
+        const extracted = await extractArticleFromHtml(html, 'https://example.com/tech/story-1', 'custom-site');
+        expect(extracted?.best).toBeTruthy();
+        expect(extracted!.best!.image).toBe('https://example.com/media/hero-lead.jpg');
+        expect(extracted!.best!.byline).toBe('নিজস্ব প্রতিবেদক');
+        expect(extracted!.best!.contentHtml).toContain('https://example.com/media/inline-photo.jpg');
+        expect(extracted!.best!.contentHtml).toContain('https://example.com/related/tech');
+    });
+
+    it('extracts full article from __NEXT_DATA__ Quintype story-elements when DOM is an empty SPA shell', async () => {
+        const storyText1 = 'ঢাকায় আজ সকাল থেকে বৃষ্টিপাত শুরু হয়েছে এবং বিভিন্ন এলাকায় জলাবদ্ধতা দেখা দিয়েছে। আবহাওয়া অধিদপ্তর জানিয়েছে আগামী চব্বিশ ঘণ্টায় আরও বৃষ্টি হতে পারে।';
+        const storyText2 = 'নগরবাসী অফিস ও স্কুলে যাতায়াতে ভোগান্তির সম্মুখীন হচ্ছেন। সিটি কর্পোরেশনের কর্মীরা পানি নিষ্কাশনে কাজ করছেন।';
+        const nextData = {
+            props: {
+                pageProps: {
+                    story: {
+                        headline: 'ঢাকায় ভারী বৃষ্টিপাতে জলাবদ্ধতা',
+                        'story-elements': [
+                            { type: 'text', text: `<p>${storyText1}</p>` },
+                            { type: 'text', text: `<p>${storyText2}</p>` },
+                        ],
+                    },
+                },
+            },
+        };
+        const spaHtml = `
+        <html>
+          <head>
+            <meta property="og:image" content="https://cdn.prothomalo.com/rain.jpg" />
+            <script id="__NEXT_DATA__" type="application/json">${JSON.stringify(nextData)}</script>
+          </head>
+          <body><div id="__next">Loading...</div></body>
+        </html>`;
+
+        const extracted = await extractArticleFromHtml(spaHtml, 'https://www.prothomalo.com/bangladesh/rain', 'prothom-alo');
+        expect(extracted?.best).toBeTruthy();
+        expect(extracted!.best!.strategy).toBe('embedded-json');
+        expect(extracted!.best!.content).toContain('আবহাওয়া অধিদপ্তর জানিয়েছে');
+        expect(extracted!.best!.image).toBe('https://cdn.prothomalo.com/rain.jpg');
+    });
+
+    it('falls back to AMP URL automatically when primary page content is thin', async () => {
+        const thinPrimaryHtml = `
+        <html>
+          <head>
+            <link rel="amphtml" href="/news/story-42/amp" />
+            <meta property="og:image" content="https://news.test/lead.jpg" />
+          </head>
+          <body><article><p>সাবস্ক্রাইব করুন পূর্ণ প্রতিবেদন পড়তে।</p></article></body>
+        </html>`;
+
+        const richAmpHtml = `
+        <html>
+          <body>
+            <article>
+              <p>${'এটি একটি সম্পূর্ণ এবং বিস্তারিত সংবাদ প্রতিবেদন যা এএমপি সংস্করণ থেকে সফলভাবে সংগ্রহ করা হয়েছে। '.repeat(8)}</p>
+            </article>
+          </body>
+        </html>`;
+
+        const requestedUrls: string[] = [];
+        const fetcher = async (url: string) => {
+            requestedUrls.push(url);
+            if (url.endsWith('/amp')) return richAmpHtml;
+            return thinPrimaryHtml;
+        };
+
+        const result = await scrapeArticle('https://news.test/news/story-42', 'custom', { fetcher });
+        expect(requestedUrls).toEqual([
+            'https://news.test/news/story-42',
+            'https://news.test/news/story-42/amp',
+        ]);
+        expect(result).toBeTruthy();
+        expect(result!.content).toContain('এএমপি সংস্করণ থেকে সফলভাবে সংগ্রহ');
+        expect(result!.image).toBe('https://news.test/lead.jpg');
+    });
+
+    it('preserves common 2-3 character Bangla words in postProcessContent', () => {
+        const input = '<p>এই দেশে সব কাজ ঠিকমতো হয় এবং দিন শেষে মানুষ খুশি করে।</p>';
+        const processed = postProcessContent(input, 'prothom-alo');
+        expect(processed).toContain('হয়');
+        expect(processed).toContain('করে');
+        expect(processed).toContain('দিন');
+        expect(processed).toContain('সব');
+    });
+
+    it('trims duplicate top metadata, Google News banners, inline Read More cards, and Popular/Latest/Tag footers', () => {
+        const clutteredHtml = `
+            <div>
+                <p>প্রকাশিত: ০২:০৬, ১ ডিসেম্বর ২০২৬ , ১ ডিসেম্বর ২০২৬</p>
+                <p>নিজস্ব প্রতিবেদক || রাইজিংবিডি.কম</p>
+                <p>ফাইল ছবি</p>
+                <p><a href="https://news.google.com/publications/CAAq123"><img src="https://cdn.risingbd.com/google-news-follow.png" alt="Follow Google News" /></a></p>
+                <p>রাজশাহী বিভাগে গত এক বছরে ৮৬ হাজার ১৫ জনের এইচআইভি পরীক্ষা করে ১২৭ জনের শরীরে ভাইরাসটি শনাক্ত হয়েছে।</p>
+                <p>মঙ্গলবার ১ ডিসেম্বর বিশ্ব এইডস দিবস। রাজশাহী বিভাগের এইচআইভি সংক্রমণের পরিসংখ্যান বিশ্লেষণে দেখা যায়, আক্রান্ত শনাক্তের সংখ্যায় রাজশাহী জেলা অন্য জেলাগুলোর তুলনায় অনেক এগিয়ে।</p>
+                <div class="inline-related">
+                    <h3>আরো পড়ুন</h3>
+                    <a href="https://www.risingbd.com/health/1"><img src="https://cdn.risingbd.com/thumb1.jpg" /><span>বিষণ্নতা নিয়ে নতুন তথ্য দিলেন বিজ্ঞানীরা</span></a>
+                    <a href="https://www.risingbd.com/health/2"><img src="https://cdn.risingbd.com/thumb2.jpg" /><span>নোবিপ্রবিতে ১৩১ প্রজাতি বন্যপ্রাণী শনাক্ত</span></a>
+                </div>
+                <p>চিকিৎসকরা বলছেন, নিয়মিত পরীক্ষা ও সচেতনতা বাড়ালে সংক্রমণ অনেকটাই নিয়ন্ত্রণে আনা সম্ভব।</p>
+                <h3><a href="/popular">জনপ্রিয় খবর</a></h3>
+                <div><a href="/news/1"><img src="https://cdn.risingbd.com/pop1.jpg" />ঝিনাইদহে বিএনপি কর্মীকে মামলা</a></div>
+                <h3><a href="/latest">সর্বশেষ</a></h3>
+                <div><a href="/news/2"><img src="https://cdn.risingbd.com/lat1.jpg" />আ. লীগ নেতাকে ছাড়াতে গিয়ে বিপাকে</a></div>
+                <p>Source: <a href="https://www.risingbd.com/bangladesh/news/673574">https://www.risingbd.com/bangladesh/news/673574</a></p>
+                <p>সম্পর্কিত বিষয়:</p>
+                <ul>
+                    <li><a href="/tag/1">শনাক্ত</a></li>
+                    <li><a href="/tag/2">রাজশাহী</a></li>
+                </ul>
+            </div>
+        `;
+
+        const cleaned = cleanArticleDom(clutteredHtml);
+
+        // Real article paragraphs must remain intact (including paragraph AFTER inline Read More!)
+        expect(cleaned).toContain('রাজশাহী বিভাগে গত এক বছরে ৮৬ হাজার ১৫ জনের');
+        expect(cleaned).toContain('মঙ্গলবার ১ ডিসেম্বর বিশ্ব এইডস দিবস');
+        expect(cleaned).toContain('নিয়মিত পরীক্ষা ও সচেতনতা বাড়ালে');
+
+        // Unnecessary elements must all be stripped
+        expect(cleaned).not.toContain('প্রকাশিত:');
+        expect(cleaned).not.toContain('নিজস্ব প্রতিবেদক || রাইজিংবিডি.কম');
+        expect(cleaned).not.toContain('ফাইল ছবি');
+        expect(cleaned).not.toContain('news.google.com');
+        expect(cleaned).not.toContain('google-news-follow.png');
+        expect(cleaned).not.toContain('আরো পড়ুন');
+        expect(cleaned).not.toContain('বিষণ্নতা নিয়ে নতুন তথ্য');
+        expect(cleaned).not.toContain('জনপ্রিয় খবর');
+        expect(cleaned).not.toContain('সর্বশেষ');
+        expect(cleaned).not.toContain('Source:');
+        expect(cleaned).not.toContain('সম্পর্কিত বিষয়');
+        expect(cleaned).not.toContain('href="/tag/1"');
+    });
+
+    it('rejects site footer boilerplate and falls back to rendered HTML (JagoNews24 Next.js case)', async () => {
+        const footerOnlyShell = `
+        <html>
+          <body>
+            <div id="root">Loading...</div>
+            <footer>
+              <h3>Jagonews24: বস্তুনিষ্ঠ সংবাদের অনলাইন ঠিকানা</h3>
+              <p>জাগোনিউজ২৪ বাংলাদেশের শীর্ষস্থানীয় অনলাইন নিউজ পোর্টাল। রাজনীতি, অর্থনীতি, খেলাধুলা ও বিনোদনসহ দেশ-বিদেশের সর্বশেষ ব্রেকিং নিউজ ও নির্ভরযোগ্য সংবাদের জন্য সাথেই থাকুন জাগোনিউজ২৪-এর।</p>
+              <h4>অ্যাপ ডাউনলোড করুন</h4>
+              <p>সম্পাদক: কে. এম. জিয়াউল হক</p>
+              <p>© ২০২৬ সর্বস্বত্ব সংরক্ষিত | জাগোনিউজ২৪.কম</p>
+              <p>একেসি প্রাইভেট লিমিটেডের একটি প্রতিষ্ঠান</p>
+            </footer>
+          </body>
+        </html>`;
+
+        const renderedHtml = `
+        <html>
+          <head><meta property="og:image" content="https://cdn.jagonews24.com/dru.jpg" /></head>
+          <body>
+            <div class="dp2-body">
+              <p>ঢাকা রিপোর্টার্স ইউনিটির (ডিআরইউ) কার্যনির্বাহী সদস্য নির্বাচিত হয়েছেন জাগো নিউজের জ্যেষ্ঠ প্রতিবেদক নাজমুল।</p>
+              <p>রোববার রাজধানীর সেগুনবাগিচায় ডিআরইউ প্রাঙ্গণে দিনব্যাপী উৎসবমুখর পরিবেশে ভোটগ্রহণ অনুষ্ঠিত হয় এবং সন্ধ্যায় ফলাফল ঘোষণা করা হয়।</p>
+            </div>
+          </body>
+        </html>`;
+
+        const extractedPrimary = await extractArticleFromHtml(footerOnlyShell, 'https://www.jagonews24.com/national/news/1185500', 'jago-news');
+        expect(extractedPrimary!.best).toBeNull();
+
+        const result = await scrapeArticle('https://www.jagonews24.com/national/news/1185500', 'jago-news', {
+            fetcher: async () => footerOnlyShell,
+            renderedFetcher: async () => renderedHtml,
+        });
+        expect(result).toBeTruthy();
+        expect(result!.content).toContain('ঢাকা রিপোর্টার্স ইউনিটির');
+        expect(result!.content).not.toContain('সর্বস্বত্ব সংরক্ষিত');
+        expect(result!.image).toBe('https://cdn.jagonews24.com/dru.jpg');
+    });
+
+    it('extracts article body from Next.js App Router self.__next_f.push RSC payloads', async () => {
+        const bodyHtml = '<p>সিরাজগঞ্জ শহরে দুর্বৃত্তের ছুরিকাঘাতে এক তরুণ নিহত হয়েছেন বলে জানিয়েছে পুলিশ।</p><p>পরে স্থানীয়রা গুরুতর আহত অবস্থায় তাকে উদ্ধার করে সিরাজগঞ্জ সদর হাসপাতালে নিয়ে গেলে চিকিৎসক মৃত ঘোষণা করেন।</p>';
+        const payloadChunk = JSON.stringify(`5:["$","div",null,{"details":${JSON.stringify(bodyHtml)}}]`);
+        const rscHtml = `
+        <html>
+          <head>
+            <script>self.__next_f.push([1,${payloadChunk}])</script>
+          </head>
+          <body><div id="__next"></div></body>
+        </html>`;
+
+        const extracted = await extractArticleFromHtml(rscHtml, 'https://www.jagonews24.com/country/news/1185553', 'jago-news');
+        expect(extracted?.best).toBeTruthy();
+        expect(extracted!.best!.strategy).toBe('embedded-json');
+        expect(extracted!.best!.content).toContain('সিরাজগঞ্জ শহরে দুর্বৃত্তের ছুরিকাঘাতে');
+    });
+
+    it('hydrates lazy <noscript> images inside <figure> and strips orphaned captions when no photo exists', async () => {
+        const para = 'মামলার এজাহারে অভিযোগকারী অভিনেত্রী উল্লেখ করেছেন, দীর্ঘদিন ধরে নানা প্রতিশ্রুতি দিয়ে প্রতারণা করা হয়েছে এবং পরবর্তীতে আইনি পদক্ষেপ নেওয়া হয়েছে। '.repeat(2);
+        const html = `
+        <html>
+          <head>
+            <meta property="og:image" content="https://cdn.example.com/lead.jpg" />
+          </head>
+          <body>
+            <article class="article-content">
+              <p>${para}</p>
+              <figure>
+                <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" />
+                <noscript><img src="https://cdn.example.com/real-photo.jpg" alt="Real Photo" /></noscript>
+                <figcaption>সঠিক ছবি<br>ছবি: সংগৃহীত</figcaption>
+              </figure>
+              <figure>
+                <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" />
+                <figcaption>মুশফিক আর ফারহান<br>ছবি: ফেসবুক</figcaption>
+              </figure>
+              <p>${para}</p>
+            </article>
+          </body>
+        </html>`;
+
+        const extracted = await extractArticleFromHtml(html, 'https://example.com/story/1', 'custom-site');
+        expect(extracted?.best).toBeTruthy();
+        // The <noscript>-backed figure should keep its hydrated photo and caption
+        expect(extracted!.best!.contentHtml).toContain('https://cdn.example.com/real-photo.jpg');
+        expect(extracted!.best!.contentHtml).toContain('সঠিক ছবি');
+        // The imageless figure should be stripped completely so no orphan caption remains
+        expect(extracted!.best!.contentHtml).not.toContain('মুশফিক আর ফারহান');
+        expect(extracted!.best!.contentHtml).not.toContain('ছবি: ফেসবুক');
+    });
+
+    it('cleanArticleDom removes orphaned figure/figcaption and standalone photo credit lines without images', () => {
+        const dirty = `
+            <figure><figcaption><p>মুশফিক আর ফারহান</p><p>ছবি: ফেসবুক</p></figcaption></figure>
+            <div>মুশফিক আর ফারহান</div>
+            <div>ছবি: ফেসবুক</div>
+            <p>মামলার এজাহারে অভিযোগকারী অভিনেত্রী বিস্তারিত উল্লেখ করেছেন।</p>
+        `;
+        const cleaned = cleanArticleDom(dirty);
+        expect(cleaned).not.toContain('মুশফিক আর ফারহান');
+        expect(cleaned).not.toContain('ছবি: ফেসবুক');
+        expect(cleaned).toContain('মামলার এজাহারে অভিযোগকারী অভিনেত্রী');
+    });
+});
+
+describe('imageScraper enhanced extraction', () => {
+    it('extracts relative og:image and falls back to JSON-LD and srcset', () => {
+        const html1 = '<html><head><meta property="og:image" content="/assets/pic.jpg"></head><body></body></html>';
+        expect(extractImageFromHtml(html1, 'https://portal.bd/news/1')).toBe('https://portal.bd/assets/pic.jpg');
+
+        const html2 = `<html><head><script type="application/ld+json">{"@type":"NewsArticle","image":{"url":"/ld/photo.webp"}}</script></head><body></body></html>`;
+        expect(extractImageFromHtml(html2, 'https://portal.bd/news/2')).toBe('https://portal.bd/ld/photo.webp');
+    });
+});

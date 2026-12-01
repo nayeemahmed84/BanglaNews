@@ -1,6 +1,10 @@
 # বাংলার খবর (BanglaNews)
 
-**বাংলার খবর (BanglaNews)** is a Bengali-first news aggregator built with React, Vite, and Tauri. It aggregates RSS feeds and headlines from major Bangladeshi and Bengali news outlets into a fast, keyboard-accessible reading experience for both the browser and desktop.
+![CI](https://github.com/banglanews/banglanews/actions/workflows/ci.yml/badge.svg)
+![Release](https://github.com/banglanews/banglanews/actions/workflows/release.yml/badge.svg)
+![CodeQL](https://github.com/banglanews/banglanews/actions/workflows/codeql.yml/badge.svg)
+
+**বাংলার খবর (BanglaNews)** is a Bengali-first news aggregator built with React, TypeScript, Vite, and Tauri. It aggregates RSS feeds and headlines from major Bangladeshi and Bengali news outlets into a fast, keyboard-accessible, offline-first PWA & desktop reading experience.
 
 ## Features
 
