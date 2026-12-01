@@ -1,232 +1,814 @@
-import React, { useRef, useState, useEffect, useCallback } from 'react';
+import React, { useRef, useState, useEffect, useCallback, useMemo } from 'react';
 import html2canvas from 'html2canvas';
 import { saveAs } from 'file-saver';
-import { Download, Share2, X, Image } from 'lucide-react';
+import {
+    Download,
+    Share2,
+    X,
+    Image as ImageIcon,
+    Copy,
+    Check,
+    Sparkles,
+    AlertCircle,
+    Loader2
+} from 'lucide-react';
 import { parsePublicationDate, UNKNOWN_DATE_LABEL } from '../utils/dateUtils';
+import { useModalFocusTrap } from '../utils/useModalFocusTrap';
+import {
+    PHOTO_CARD_TEMPLATES,
+    ASPECT_RATIOS,
+    FOCAL_POSITIONS,
+    parseHeadlineSegments,
+    getHeadlineFontSize,
+    escapeCssUrl
+} from '../utils/photoCardUtils';
 import './ShareCard.css';
 
+const DEFAULT_CTA_TEXT = 'বিস্তারিত পড়ুন বাংলার খবর অ্যাপে';
+
+function PhotoCardSurface({
+    template,
+    ratio,
+    title,
+    imageUrl,
+    hasUsableImage,
+    focalCssValue,
+    source,
+    sourceColor,
+    category,
+    formattedDate,
+    highlightEnabled,
+    showCategory,
+    showCta,
+    ctaText
+}) {
+    const headlineSegments = useMemo(
+        () => parseHeadlineSegments(title, highlightEnabled),
+        [title, highlightEnabled]
+    );
+
+    const headlineFontSize = useMemo(
+        () => getHeadlineFontSize(title, template, ratio.id),
+        [title, template, ratio.id]
+    );
+
+    const safeAccent = sourceColor || '#dc2626';
+    const photoStyle = hasUsableImage
+        ? {
+              backgroundImage: `url("${escapeCssUrl(imageUrl)}")`,
+              backgroundSize: 'cover',
+              backgroundPosition: focalCssValue,
+              backgroundRepeat: 'no-repeat'
+          }
+        : undefined;
+
+    const renderHeadline = () => (
+        <h2
+            className="pc-headline"
+            style={{ fontSize: `${headlineFontSize}px` }}
+        >
+            {headlineSegments.map((seg, idx) =>
+                seg.highlight ? (
+                    <span key={idx} className="pc-headline-highlight">
+                        {seg.text}
+                    </span>
+                ) : (
+                    <React.Fragment key={idx}>{seg.text}</React.Fragment>
+                )
+            )}
+        </h2>
+    );
+
+    const renderBrandMark = (variant = 'light') => (
+        <div className={`pc-brand pc-brand--${variant}`}>
+            <img
+                src="/icon.png"
+                alt=""
+                className="pc-brand-icon"
+                aria-hidden="true"
+            />
+            <span className="pc-brand-name">বাংলার খবর</span>
+        </div>
+    );
+
+    if (template === 'editorial-light') {
+        return (
+            <div
+                className={`pc-canvas pc-tpl-editorial pc-ratio-${ratio.id}`}
+                style={{
+                    width: `${ratio.width}px`,
+                    height: `${ratio.height}px`,
+                    '--pc-accent': safeAccent
+                }}
+            >
+                <div className="pc-editorial-top-rule" />
+                <div className="pc-editorial-header">
+                    {renderBrandMark('dark')}
+                    <span className="pc-editorial-date">{formattedDate}</span>
+                </div>
+
+                <div className="pc-editorial-media-wrap">
+                    {hasUsableImage ? (
+                        <div className="pc-photo-box" style={photoStyle} />
+                    ) : (
+                        <div className="pc-photo-fallback pc-photo-fallback--light">
+                            <span>{source || 'বাংলার খবর'}</span>
+                        </div>
+                    )}
+                    {source && (
+                        <div className="pc-editorial-source-tag">
+                            <span
+                                className="pc-source-dot"
+                                style={{ backgroundColor: safeAccent }}
+                            />
+                            <span>সূত্র: {source}</span>
+                        </div>
+                    )}
+                </div>
+
+                <div className="pc-editorial-body">
+                    {showCategory && category && (
+                        <div className="pc-editorial-kicker">
+                            <span className="pc-kicker-bar" />
+                            <span>{category}</span>
+                        </div>
+                    )}
+                    {renderHeadline()}
+                </div>
+
+                <div className="pc-editorial-footer">
+                    <span className="pc-editorial-cta">
+                        {showCta ? ctaText : (source ? `সংবাদ সূত্র: ${source}` : 'বাংলা সংবাদ সংগ্রাহক')}
+                    </span>
+                    <span className="pc-editorial-pill">ফটো কার্ড</span>
+                </div>
+            </div>
+        );
+    }
+
+    if (template === 'breaking-band') {
+        return (
+            <div
+                className={`pc-canvas pc-tpl-breaking pc-ratio-${ratio.id}`}
+                style={{
+                    width: `${ratio.width}px`,
+                    height: `${ratio.height}px`,
+                    '--pc-accent': safeAccent
+                }}
+            >
+                <div className="pc-breaking-corner-stripes" aria-hidden="true" />
+                <div className="pc-breaking-topbar">
+                    <span className="pc-breaking-badge">
+                        <span className="pc-live-dot" />
+                        {showCategory && category ? category : 'সর্বশেষ'}
+                    </span>
+                    <span className="pc-breaking-date">{formattedDate}</span>
+                </div>
+
+                <div className="pc-breaking-media-wrap">
+                    {hasUsableImage ? (
+                        <div className="pc-photo-box" style={photoStyle} />
+                    ) : (
+                        <div className="pc-photo-fallback pc-photo-fallback--dark">
+                            <span>{source || 'বাংলার খবর'}</span>
+                        </div>
+                    )}
+                    <div className="pc-breaking-photo-accent" />
+                </div>
+
+                <div className="pc-breaking-body">
+                    {renderHeadline()}
+                    {showCta && <p className="pc-breaking-cta">{ctaText}</p>}
+                </div>
+
+                <div className="pc-breaking-footer">
+                    {renderBrandMark('light')}
+                    {source && (
+                        <span className="pc-breaking-source">সূত্র: {source}</span>
+                    )}
+                </div>
+            </div>
+        );
+    }
+
+    if (template === 'quote-card') {
+        return (
+            <div
+                className={`pc-canvas pc-tpl-quote pc-ratio-${ratio.id}`}
+                style={{
+                    width: `${ratio.width}px`,
+                    height: `${ratio.height}px`,
+                    '--pc-accent': safeAccent
+                }}
+            >
+                {hasUsableImage && (
+                    <div className="pc-quote-bg-photo" style={photoStyle} aria-hidden="true" />
+                )}
+                <div className="pc-quote-bg-overlay" aria-hidden="true" />
+                <div className="pc-quote-frame">
+                    <div className="pc-quote-topbar">
+                        {showCategory && category ? (
+                            <span className="pc-quote-category">{category}</span>
+                        ) : (
+                            <span className="pc-quote-category">মন্তব্য / শিরোনাম</span>
+                        )}
+                        <span className="pc-quote-date">{formattedDate}</span>
+                    </div>
+
+                    <div className="pc-quote-center">
+                        <div className="pc-quote-mark" aria-hidden="true">“</div>
+                        {renderHeadline()}
+                        <div className="pc-quote-divider" />
+                        {source && (
+                            <div className="pc-quote-attribution">
+                                <span
+                                    className="pc-source-dot"
+                                    style={{ backgroundColor: safeAccent }}
+                                />
+                                <span>{source}</span>
+                            </div>
+                        )}
+                    </div>
+
+                    <div className="pc-quote-footer">
+                        {renderBrandMark('light')}
+                        {showCta && <span className="pc-quote-cta">{ctaText}</span>}
+                    </div>
+                </div>
+            </div>
+        );
+    }
+
+    // Default: 'tv-dark' (Jamuna TV / Somoy TV Full-Bleed style)
+    return (
+        <div
+            className={`pc-canvas pc-tpl-tv-dark pc-ratio-${ratio.id}`}
+            style={{
+                width: `${ratio.width}px`,
+                height: `${ratio.height}px`,
+                '--pc-accent': safeAccent
+            }}
+        >
+            {hasUsableImage ? (
+                <div className="pc-tv-bg-photo" style={photoStyle} />
+            ) : (
+                <div className="pc-tv-bg-fallback" />
+            )}
+            <div className="pc-tv-scrim" aria-hidden="true" />
+
+            <div className="pc-tv-topbar">
+                {showCategory && category ? (
+                    <span className="pc-tv-ribbon">
+                        <span className="pc-live-dot" />
+                        {category}
+                    </span>
+                ) : (
+                    <span className="pc-tv-ribbon">
+                        <span className="pc-live-dot" />
+                        সংবাদ
+                    </span>
+                )}
+                <span className="pc-tv-date">{formattedDate}</span>
+            </div>
+
+            <div className="pc-tv-bottom">
+                <div className="pc-tv-headline-wrap">
+                    <div className="pc-tv-accent-bar" aria-hidden="true" />
+                    <div className="pc-tv-headline-col">
+                        {renderHeadline()}
+                        {showCta && <p className="pc-tv-cta">{ctaText}</p>}
+                    </div>
+                </div>
+
+                <div className="pc-tv-footer">
+                    {renderBrandMark('light')}
+                    {source && (
+                        <div className="pc-tv-source">
+                            <span
+                                className="pc-source-dot"
+                                style={{ backgroundColor: safeAccent }}
+                            />
+                            <span>সূত্র: {source}</span>
+                        </div>
+                    )}
+                </div>
+            </div>
+        </div>
+    );
+}
+
 const ShareCard = ({ news, onClose }) => {
-    const cardRef = useRef(null);
-    const [generating, setGenerating] = useState(true);
-    const [generatedBlob, setGeneratedBlob] = useState(null);
-    const [previewUrl, setPreviewUrl] = useState(null);
+    const { title = '', image, source = '', sourceColor = '#ed1c24', category = '', pubDate } = news || {};
 
-    const { title, image, source, sourceColor, category, pubDate } = news;
+    const modalRef = useRef(null);
+    const previewStageRef = useRef(null);
+    const exportRef = useRef(null);
+    const statusTimeoutRef = useRef(null);
 
-    const formatDate = (date) => {
-        if (news.isDateUnknown) return UNKNOWN_DATE_LABEL;
-        const parsed = parsePublicationDate(date);
+    const [template, setTemplate] = useState(image ? 'tv-dark' : 'quote-card');
+    const [ratioId, setRatioId] = useState('square');
+    const [focalId, setFocalId] = useState('top');
+    const [highlightEnabled, setHighlightEnabled] = useState(true);
+    const [showCategory, setShowCategory] = useState(true);
+    const [showCta, setShowCta] = useState(true);
+    const [imageBroken, setImageBroken] = useState(false);
+
+    const [previewScale, setPreviewScale] = useState(0.65);
+    const [exportingAction, setExportingAction] = useState(null); // 'download' | 'copy' | 'share' | null
+    const [statusMessage, setStatusMessage] = useState(null); // { type: 'success' | 'error', text: string }
+
+    useModalFocusTrap(true, modalRef, onClose);
+
+    const activeRatio = useMemo(
+        () => ASPECT_RATIOS.find((r) => r.id === ratioId) || ASPECT_RATIOS[0],
+        [ratioId]
+    );
+
+    const activeFocal = useMemo(
+        () => FOCAL_POSITIONS.find((f) => f.id === focalId) || FOCAL_POSITIONS[0],
+        [focalId]
+    );
+
+    const hasUsableImage = Boolean(image && !imageBroken);
+
+    const formattedDate = useMemo(() => {
+        if (news?.isDateUnknown) return UNKNOWN_DATE_LABEL;
+        const parsed = parsePublicationDate(pubDate);
         if (!parsed) return UNKNOWN_DATE_LABEL;
         return parsed.toLocaleDateString('bn-BD', {
             year: 'numeric',
             month: 'long',
             day: 'numeric'
         });
-    };
+    }, [news?.isDateUnknown, pubDate]);
 
-    const previewUrlRef = useRef(null);
-
-    const generateImage = useCallback(async () => {
-        if (!cardRef.current) {
-            console.error('Canvas Ref is null');
+    // Preload image to detect broken URLs cleanly
+    useEffect(() => {
+        if (!image) {
+            setImageBroken(false);
             return;
         }
+        let cancelled = false;
+        const img = new window.Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+            if (!cancelled) setImageBroken(false);
+        };
+        img.onerror = () => {
+            // Retry without crossOrigin in case CDN blocks anonymous CORS header
+            const fallbackImg = new window.Image();
+            fallbackImg.onload = () => {
+                if (!cancelled) setImageBroken(false);
+            };
+            fallbackImg.onerror = () => {
+                if (!cancelled) setImageBroken(true);
+            };
+            fallbackImg.src = image;
+        };
+        img.src = image;
+        return () => {
+            cancelled = true;
+        };
+    }, [image]);
 
-        console.log('Starting image generation for:', title);
-        setGenerating(true);
+    // Keep live preview crisply scaled to the available preview pane
+    useEffect(() => {
+        const updateScale = () => {
+            const el = previewStageRef.current;
+            if (!el) return;
+            const availableWidth = Math.max(240, el.clientWidth - 24);
+            const maxPreviewHeight = ratioId === 'story' ? 460 : 420;
+            const scaleByWidth = availableWidth / activeRatio.width;
+            const scaleByHeight = maxPreviewHeight / activeRatio.height;
+            setPreviewScale(Math.min(1, scaleByWidth, scaleByHeight));
+        };
 
-        // Timeout promise to prevent hanging
-        const timeoutPromise = new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('Timeout after 8s')), 8000)
-        );
+        updateScale();
 
-        try {
-            console.log('Waiting 500ms for images...');
-            await new Promise(resolve => setTimeout(resolve, 500));
-
-            const canvasPromise = html2canvas(cardRef.current, {
-                scale: 2,
-                useCORS: true,
-                allowTaint: true,
-                backgroundColor: '#1e293b',
-                logging: true
-            });
-
-            console.log('Calling html2canvas...');
-            // Race against timeout
-            const canvas = await Promise.race([canvasPromise, timeoutPromise]);
-            console.log('Canvas created:', canvas.width, 'x', canvas.height);
-
-            canvas.toBlob((blob) => {
-                if (blob) {
-                    console.log('Blob created:', blob.size);
-                    if (previewUrlRef.current) {
-                        URL.revokeObjectURL(previewUrlRef.current);
-                    }
-                    const nextUrl = URL.createObjectURL(blob);
-                    previewUrlRef.current = nextUrl;
-                    setGeneratedBlob(blob);
-                    setPreviewUrl(nextUrl);
-                } else {
-                    console.error('Blob is null');
-                }
-                setGenerating(false);
-            }, 'image/png', 1.0);
-        } catch (error) {
-            console.error('Failed to generate image:', error);
-            setGenerating(false);
+        if (typeof ResizeObserver !== 'undefined' && previewStageRef.current) {
+            const observer = new ResizeObserver(updateScale);
+            observer.observe(previewStageRef.current);
+            return () => observer.disconnect();
         }
-    }, [title]);
+
+        window.addEventListener('resize', updateScale);
+        return () => window.removeEventListener('resize', updateScale);
+    }, [activeRatio.width, activeRatio.height, ratioId]);
 
     useEffect(() => {
-        generateImage();
-
-        // Cleanup
         return () => {
-            if (previewUrlRef.current) {
-                URL.revokeObjectURL(previewUrlRef.current);
-                previewUrlRef.current = null;
+            if (statusTimeoutRef.current) {
+                clearTimeout(statusTimeoutRef.current);
             }
         };
-    }, [generateImage]);
+    }, []);
 
-    const downloadImage = async () => {
-        if (!generatedBlob) return;
+    const flashStatus = useCallback((type, text) => {
+        if (statusTimeoutRef.current) {
+            clearTimeout(statusTimeoutRef.current);
+        }
+        setStatusMessage({ type, text });
+        statusTimeoutRef.current = setTimeout(() => {
+            setStatusMessage(null);
+        }, 3500);
+    }, []);
 
-        try {
-            // Check if running in Tauri
-            if (window.__TAURI_INTERNALS__) {
-                const { save } = await import('@tauri-apps/plugin-dialog');
-                const { writeFile, BaseDirectory } = await import('@tauri-apps/plugin-fs');
+    const captureCardBlob = useCallback(async () => {
+        if (!exportRef.current) {
+            throw new Error('কার্ড এলিমেন্ট পাওয়া যায়নি');
+        }
 
-                const filePath = await save({
-                    defaultPath: `bangla-news-card-${Date.now()}.png`,
-                    filters: [{
-                        name: 'Image',
-                        extensions: ['png']
-                    }]
-                });
+        if (document.fonts && document.fonts.ready) {
+            await document.fonts.ready;
+        }
 
-                if (filePath) {
-                    const buffer = await generatedBlob.arrayBuffer();
-                    const uint8Array = new Uint8Array(buffer);
-                    await writeFile(filePath, uint8Array);
-                    alert('সফলবাবে সংরক্ষণ করা হয়েছে!');
+        // Ensure brand icon and any inline <img> inside exportRef are decoded
+        const imgs = Array.from(exportRef.current.querySelectorAll('img'));
+        await Promise.all(
+            imgs.map((img) => {
+                if (img.complete && img.naturalWidth > 0) {
+                    return typeof img.decode === 'function' ? img.decode().catch(() => {}) : Promise.resolve();
                 }
-            } else {
-                // Web fallback
-                saveAs(generatedBlob, `bangla-news-card-${Date.now()}.png`);
+                return new Promise((resolve) => {
+                    img.addEventListener('load', resolve, { once: true });
+                    img.addEventListener('error', resolve, { once: true });
+                    setTimeout(resolve, 400);
+                });
+            })
+        );
+
+        const timeoutPromise = new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('কার্ড তৈরি করতে সময় বেশি লেগেছে')), 10000)
+        );
+
+        const bgColor = template === 'editorial-light' ? '#faf9f6' : '#0b1120';
+
+        const canvasPromise = html2canvas(exportRef.current, {
+            scale: 2,
+            width: activeRatio.width,
+            height: activeRatio.height,
+            windowWidth: activeRatio.width,
+            windowHeight: activeRatio.height,
+            useCORS: true,
+            allowTaint: true,
+            backgroundColor: bgColor,
+            logging: false
+        });
+
+        const canvas = await Promise.race([canvasPromise, timeoutPromise]);
+
+        return new Promise((resolve, reject) => {
+            try {
+                canvas.toBlob((blob) => {
+                    if (blob) resolve(blob);
+                    else reject(new Error('ছবি তৈরি করা যায়নি'));
+                }, 'image/png', 1.0);
+            } catch (err) {
+                reject(err);
+            }
+        });
+    }, [activeRatio.height, activeRatio.width, template]);
+
+    const saveBlobToDisk = useCallback(async (blob) => {
+        const filename = `bangla-news-${template}-${ratioId}-${Date.now()}.png`;
+        if (window.__TAURI_INTERNALS__) {
+            const { save } = await import('@tauri-apps/plugin-dialog');
+            const { writeFile } = await import('@tauri-apps/plugin-fs');
+
+            const filePath = await save({
+                defaultPath: filename,
+                filters: [{ name: 'PNG Image', extensions: ['png'] }]
+            });
+
+            if (filePath) {
+                const buffer = await blob.arrayBuffer();
+                await writeFile(filePath, new Uint8Array(buffer));
+                return true;
+            }
+            return false;
+        }
+
+        saveAs(blob, filename);
+        return true;
+    }, [ratioId, template]);
+
+    const handleDownload = async () => {
+        if (exportingAction) return;
+        setExportingAction('download');
+        try {
+            const blob = await captureCardBlob();
+            const saved = await saveBlobToDisk(blob);
+            if (saved) {
+                flashStatus('success', 'ফটো কার্ড সফলভাবে সংরক্ষণ করা হয়েছে!');
             }
         } catch (error) {
             console.error('Download failed:', error);
-            alert(`সংরক্ষণ ব্যর্থ হয়েছে: ${error.message || error}`);
-            saveAs(generatedBlob, `bangla-news-card-${Date.now()}.png`);
+            flashStatus('error', `সংরক্ষণ ব্যর্থ হয়েছে: ${error.message || 'অজানা ত্রুটি'}`);
+        } finally {
+            setExportingAction(null);
         }
     };
 
-    const shareImage = async () => {
-        if (!generatedBlob) return;
-
+    const handleCopyImage = async () => {
+        if (exportingAction) return;
+        setExportingAction('copy');
         try {
-            const file = new File([generatedBlob], 'bangla-news-card.png', { type: 'image/png' });
-
-            if (navigator.share && navigator.canShare({ files: [file] })) {
-                await navigator.share({
-                    files: [file],
-                    title: title,
-                    text: title
-                });
+            const blob = await captureCardBlob();
+            if (
+                navigator.clipboard &&
+                typeof navigator.clipboard.write === 'function' &&
+                typeof window.ClipboardItem !== 'undefined'
+            ) {
+                await navigator.clipboard.write([
+                    new window.ClipboardItem({ 'image/png': blob })
+                ]);
+                flashStatus('success', 'ছবি ক্লিপবোর্ডে কপি হয়েছে! এখন ফেসবুকে পেস্ট করুন।');
             } else {
-                // Fallback - download instead
-                downloadImage();
+                const saved = await saveBlobToDisk(blob);
+                if (saved) {
+                    flashStatus('success', 'ক্লিপবোর্ড সমর্থিত নয় — ছবি ডাউনলোড করা হয়েছে।');
+                }
             }
         } catch (error) {
-            console.error('Share failed:', error);
-            // It often fails on desktop or if canceling share sheet, no need to alert error always
+            console.error('Copy failed:', error);
+            flashStatus('error', 'ক্লিপবোর্ডে কপি করা যায়নি। ডাউনলোড করে শেয়ার করুন।');
+        } finally {
+            setExportingAction(null);
         }
     };
 
-    // Show source if generating OR if we don't have a preview yet (failure case)
-    const showSource = generating || !previewUrl;
+    const handleShare = async () => {
+        if (exportingAction) return;
+        setExportingAction('share');
+        try {
+            const blob = await captureCardBlob();
+            const file = new File([blob], `bangla-news-${template}.png`, { type: 'image/png' });
+
+            if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+                await navigator.share({
+                    files: [file],
+                    title,
+                    text: title
+                });
+                flashStatus('success', 'শেয়ার করা হয়েছে!');
+            } else {
+                const saved = await saveBlobToDisk(blob);
+                if (saved) {
+                    flashStatus('success', 'ডাউনলোড করা হয়েছে — এখন সরাসরি শেয়ার করুন।');
+                }
+            }
+        } catch (error) {
+            if (error?.name !== 'AbortError') {
+                console.error('Share failed:', error);
+                flashStatus('error', 'শেয়ার করা যায়নি।');
+            }
+        } finally {
+            setExportingAction(null);
+        }
+    };
+
+    const cardProps = {
+        template,
+        ratio: activeRatio,
+        title,
+        imageUrl: image,
+        hasUsableImage,
+        focalCssValue: activeFocal.cssValue,
+        source,
+        sourceColor,
+        category,
+        formattedDate,
+        highlightEnabled,
+        showCategory,
+        showCta,
+        ctaText: DEFAULT_CTA_TEXT
+    };
+
+    const scaledWidth = Math.round(activeRatio.width * previewScale);
+    const scaledHeight = Math.round(activeRatio.height * previewScale);
 
     return (
-        <div className="share-card-overlay">
-            <div className="share-card-container">
-                <button className="share-card-close" onClick={onClose} style={{ zIndex: 3001 }}>
-                    <X size={24} />
-                </button>
+        <div
+            className="share-card-overlay"
+            onClick={(e) => {
+                if (e.target === e.currentTarget) onClose?.();
+            }}
+        >
+            <div
+                className="share-card-studio"
+                ref={modalRef}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="share-card-dialog-title"
+                tabIndex={-1}
+            >
+                <div className="share-card-header">
+                    <div className="share-card-title-group">
+                        <ImageIcon size={20} className="share-card-title-icon" />
+                        <div>
+                            <h3 id="share-card-dialog-title" className="share-card-title">
+                                ফটো কার্ড স্টুডিও
+                            </h3>
+                            <p className="share-card-subtitle">
+                                {activeRatio.width * 2} × {activeRatio.height * 2} px • হাই-রেজোলিউশন PNG
+                            </p>
+                        </div>
+                    </div>
+                    <button
+                        type="button"
+                        className="share-card-close"
+                        onClick={onClose}
+                        aria-label="বন্ধ করুন"
+                    >
+                        <X size={20} />
+                    </button>
+                </div>
 
-                <h3 className="share-card-title">
-                    <Image size={20} />
-                    ফটো কার্ড
-                </h3>
-
-                {/* Container for the DOM element - needed for generation but hidden after */}
-                <div
-                    className="share-card-preview"
-                    style={{
-                        position: showSource ? 'relative' : 'absolute',
-                        opacity: showSource ? 1 : 0,
-                        pointerEvents: 'none',
-                        zIndex: showSource ? 1 : -1
-                    }}
-                >
-                    <div className="photo-card" ref={cardRef}>
-                        {image ? (
-                            <div className="photo-card-image">
-                                <img src={image} alt={title} crossOrigin="anonymous" />
+                <div className="share-card-body">
+                    {/* Live Preview Column */}
+                    <div className="share-card-stage" ref={previewStageRef}>
+                        <div
+                            className="share-card-scaled-frame"
+                            style={{
+                                width: `${scaledWidth}px`,
+                                height: `${scaledHeight}px`
+                            }}
+                        >
+                            <div
+                                className="share-card-scaled-inner"
+                                style={{
+                                    width: `${activeRatio.width}px`,
+                                    height: `${activeRatio.height}px`,
+                                    transform: `scale(${previewScale})`
+                                }}
+                            >
+                                <PhotoCardSurface {...cardProps} />
                             </div>
-                        ) : (
-                            <div className="photo-card-placeholder">
-                                <span>{source}</span>
+                        </div>
+                    </div>
+
+                    {/* Controls Column */}
+                    <div className="share-card-controls">
+                        {/* Template Picker */}
+                        <div className="sc-control-group">
+                            <span className="sc-control-label">টেমপ্লেট</span>
+                            <div className="sc-template-grid" role="radiogroup" aria-label="টেমপ্লেট নির্বাচন">
+                                {PHOTO_CARD_TEMPLATES.map((tpl) => (
+                                    <button
+                                        key={tpl.id}
+                                        type="button"
+                                        role="radio"
+                                        aria-checked={template === tpl.id}
+                                        className={`sc-template-btn ${template === tpl.id ? 'active' : ''}`}
+                                        onClick={() => setTemplate(tpl.id)}
+                                    >
+                                        <span className="sc-template-name">{tpl.label}</span>
+                                        <span className="sc-template-desc">{tpl.description}</span>
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* Aspect Ratio Picker */}
+                        <div className="sc-control-group">
+                            <span className="sc-control-label">সাইজ (ফরম্যাট)</span>
+                            <div className="sc-segmented" role="radiogroup" aria-label="সাইজ নির্বাচন">
+                                {ASPECT_RATIOS.map((ratio) => (
+                                    <button
+                                        key={ratio.id}
+                                        type="button"
+                                        role="radio"
+                                        aria-checked={ratioId === ratio.id}
+                                        className={`sc-seg-btn ${ratioId === ratio.id ? 'active' : ''}`}
+                                        onClick={() => setRatioId(ratio.id)}
+                                    >
+                                        {ratio.label}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* Photo Focal Point */}
+                        {hasUsableImage && (
+                            <div className="sc-control-group">
+                                <span className="sc-control-label">ছবির ফোকাস (ক্রপ)</span>
+                                <div className="sc-segmented" role="radiogroup" aria-label="ছবির ফোকাস">
+                                    {FOCAL_POSITIONS.map((pos) => (
+                                        <button
+                                            key={pos.id}
+                                            type="button"
+                                            role="radio"
+                                            aria-checked={focalId === pos.id}
+                                            className={`sc-seg-btn ${focalId === pos.id ? 'active' : ''}`}
+                                            onClick={() => setFocalId(pos.id)}
+                                        >
+                                            {pos.label}
+                                        </button>
+                                    ))}
+                                </div>
                             </div>
                         )}
 
-                        <div className="photo-card-content">
-                            <div className="photo-card-meta">
-                                <span className="photo-card-source" style={{ backgroundColor: sourceColor }}>
-                                    {source}
-                                </span>
-                                <span className="photo-card-category">{category}</span>
+                        {/* Quick Toggles */}
+                        <div className="sc-control-group">
+                            <span className="sc-control-label">অপশন</span>
+                            <div className="sc-toggles">
+                                <button
+                                    type="button"
+                                    aria-pressed={highlightEnabled}
+                                    className={`sc-chip-toggle ${highlightEnabled ? 'active' : ''}`}
+                                    onClick={() => setHighlightEnabled((v) => !v)}
+                                >
+                                    <Sparkles size={14} />
+                                    <span>হাইলাইট</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    aria-pressed={showCategory}
+                                    className={`sc-chip-toggle ${showCategory ? 'active' : ''}`}
+                                    onClick={() => setShowCategory((v) => !v)}
+                                >
+                                    <span>ক্যাটাগরি</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    aria-pressed={showCta}
+                                    className={`sc-chip-toggle ${showCta ? 'active' : ''}`}
+                                    onClick={() => setShowCta((v) => !v)}
+                                >
+                                    <span>ফুটার বার্তা</span>
+                                </button>
                             </div>
+                        </div>
 
-                            <h2 className="photo-card-headline">{title}</h2>
-
-                            <div className="photo-card-footer">
-                                <span className="photo-card-date">{formatDate(pubDate)}</span>
-                                <span className="photo-card-branding">বাংলার খবর</span>
+                        {/* Status banner */}
+                        {statusMessage && (
+                            <div
+                                className={`sc-status-banner sc-status-${statusMessage.type}`}
+                                role="status"
+                            >
+                                {statusMessage.type === 'success' ? (
+                                    <Check size={16} />
+                                ) : (
+                                    <AlertCircle size={16} />
+                                )}
+                                <span>{statusMessage.text}</span>
                             </div>
+                        )}
+
+                        {/* Export Actions */}
+                        <div className="share-card-actions">
+                            <button
+                                type="button"
+                                className="btn-download"
+                                onClick={handleDownload}
+                                disabled={Boolean(exportingAction)}
+                            >
+                                {exportingAction === 'download' ? (
+                                    <Loader2 size={18} className="sc-spin" />
+                                ) : (
+                                    <Download size={18} />
+                                )}
+                                <span>ডাউনলোড</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                className="btn-copy"
+                                onClick={handleCopyImage}
+                                disabled={Boolean(exportingAction)}
+                            >
+                                {exportingAction === 'copy' ? (
+                                    <Loader2 size={18} className="sc-spin" />
+                                ) : (
+                                    <Copy size={18} />
+                                )}
+                                <span>কপি করুন</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                className="btn-share"
+                                onClick={handleShare}
+                                disabled={Boolean(exportingAction)}
+                            >
+                                {exportingAction === 'share' ? (
+                                    <Loader2 size={18} className="sc-spin" />
+                                ) : (
+                                    <Share2 size={18} />
+                                )}
+                                <span>শেয়ার</span>
+                            </button>
                         </div>
                     </div>
                 </div>
+            </div>
 
-                {/* Show generating state or final result */}
-                {generating ? (
-                    <div className="generating-state">
-                        <div className="loader-spinner"></div>
-                        <p>কার্ড তৈরি হচ্ছে...</p>
-                    </div>
-                ) : (
-                    previewUrl && (
-                        <div className="generated-preview show">
-                            <img src={previewUrl} alt="Generated card" />
-                        </div>
-                    )
-                )}
-
-                {/* Actions - only show when ready */}
-                {!generating && (
-                    <div className="share-card-actions">
-                        <button className="btn-download" onClick={downloadImage}>
-                            <Download size={18} />
-                            ডাউনলোড
-                        </button>
-                        <button className="btn-share" onClick={shareImage}>
-                            <Share2 size={18} />
-                            শেয়ার
-                        </button>
-                    </div>
-                )}
+            {/* Off-screen unscaled export stage for guaranteed crisp 1080px PNG capture */}
+            <div className="share-card-export-stage" aria-hidden="true">
+                <div ref={exportRef}>
+                    <PhotoCardSurface {...cardProps} />
+                </div>
             </div>
         </div>
     );

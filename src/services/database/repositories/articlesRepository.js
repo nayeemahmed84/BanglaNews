@@ -270,6 +270,47 @@ export async function markArticleOpened(articleId) {
 }
 
 /**
+ * Marks multiple cached articles as opened/read in a single transaction.
+ */
+export async function markArticlesOpened(articleIds) {
+    const ids = Array.from(
+        new Set(
+            (Array.isArray(articleIds) ? articleIds : [])
+                .filter((id) => id !== null && id !== undefined && String(id).length > 0)
+                .map((id) => String(id))
+        )
+    );
+    if (ids.length === 0) return 0;
+
+    const db = await getDatabase();
+    return db.transaction(async (tx) => {
+        let updated = 0;
+        for (const id of ids) {
+            const rows = await tx.select(
+                'SELECT payload_json FROM articles WHERE id = ?',
+                [id]
+            );
+            if (!rows.length) continue;
+
+            const payload = parsePayload(rows[0].payload_json, { fallback: {} });
+            const nextPayload = {
+                ...payload,
+                isNew: false,
+                isCached: true,
+                isRead: true,
+            };
+
+            await tx.execute(
+                'UPDATE articles SET payload_json = ? WHERE id = ?',
+                [serializePayload(nextPayload), id]
+            );
+            updated++;
+        }
+        return updated;
+    });
+}
+
+/**
  * Deletes only rebuildable feed rows in `articles`.
  * Never touches bookmarks, reading history, offline saves, preferences, or derived caches.
  */

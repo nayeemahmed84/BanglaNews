@@ -13,6 +13,7 @@ import {
   createEmptyHistory,
   loadReadingHistoryAsync,
   recordArticleReadAsync,
+  recordArticlesReadAsync,
   clearReadingHistoryAsync,
   getReadIdsSet
 } from './services/readingHistory';
@@ -39,6 +40,7 @@ import {
   upsertArticles,
   updateArticleImage,
   markArticleOpened,
+  markArticlesOpened,
   mergeFetchedArticles,
   scheduleGradualArticlePruning,
 } from './services/database/repositories/articlesRepository.js';
@@ -701,6 +703,41 @@ function App() {
     });
   }, []);
 
+  const handleMarkClusterRead = useCallback((cluster) => {
+    if (!cluster) return;
+    const clusterArticlesList = [cluster.primary, ...(cluster.related || [])].filter(
+      (article) => article && article.id
+    );
+    if (clusterArticlesList.length === 0) return;
+
+    const { readIds: currentReadIds, readingHistory: currentHistory } = stateRef.current;
+    const unreadArticles = clusterArticlesList.filter((article) => !currentReadIds.has(article.id));
+
+    if (unreadArticles.length > 0) {
+      recordArticlesReadAsync(currentHistory, unreadArticles)
+        .then((nextHistory) => {
+          setReadingHistoryState((prev) => ({
+            ...prev,
+            corrupted: false,
+            history: nextHistory
+          }));
+          setStorageWriteError(null);
+        })
+        .catch((err) => {
+          console.error('Failed to record cluster articles read in SQLite:', err);
+          setStorageWriteError('পঠিত ইতিহাস সংরক্ষণ করা যায়নি।');
+        });
+    }
+
+    const idSet = new Set(clusterArticlesList.map((article) => article.id));
+    setAllNews((prev) =>
+      prev.map((a) => (idSet.has(a.id) ? { ...a, isNew: false, isCached: true } : a))
+    );
+    markArticlesOpened(Array.from(idSet)).catch((err) => {
+      console.error('Failed to update cluster articles read state in SQLite cache:', err);
+    });
+  }, []);
+
   // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e) => {
@@ -1032,12 +1069,14 @@ function App() {
                             <StoryCluster
                               cluster={item}
                               isRead={false}
+                              readIds={readIds}
                               isBookmarked={bookmarks.has(item.primary.id)}
                               onToggleBookmark={(e) => {
                                 e.stopPropagation();
                                 toggleBookmark(item.primary.id);
                               }}
                               onArticleClick={handleCardClick}
+                              onMarkAllRead={handleMarkClusterRead}
                             />
                           ) : (
                             <div
@@ -1106,12 +1145,14 @@ function App() {
                             <StoryCluster
                               cluster={item}
                               isRead={true}
+                              readIds={readIds}
                               isBookmarked={bookmarks.has(item.primary.id)}
                               onToggleBookmark={(e) => {
                                 e.stopPropagation();
                                 toggleBookmark(item.primary.id);
                               }}
                               onArticleClick={handleCardClick}
+                              onMarkAllRead={handleMarkClusterRead}
                             />
                           ) : (
                             <div

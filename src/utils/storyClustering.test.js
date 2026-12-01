@@ -1,0 +1,173 @@
+import { describe, it, expect } from 'vitest';
+import { clusterArticles, getArticleSimilarity } from './storyClustering';
+
+const makeArticle = (overrides) => ({
+    id: overrides.id,
+    title: overrides.title,
+    shortContent: overrides.shortContent || '',
+    content: overrides.content || '',
+    source: overrides.source,
+    sourceId: overrides.sourceId,
+    category: overrides.category || 'General',
+    pubDate: overrides.pubDate || '2026-11-30T10:00:00Z',
+    isDateUnknown: overrides.isDateUnknown ?? false,
+});
+
+describe('Intelligent multi-source storyClustering', () => {
+    it('clusters similar Bengali news from different sources despite case inflections and punctuation', () => {
+        const articles = [
+            makeArticle({
+                id: 'pa-1',
+                source: 'প্রথম আলো',
+                sourceId: 'prothom-alo',
+                title: 'ঢাকায় মেট্রোরেল চলাচল সাময়িক বন্ধ',
+                pubDate: '2026-11-30T12:00:00Z',
+            }),
+            makeArticle({
+                id: 'bbc-1',
+                source: 'বিবিসি বাংলা',
+                sourceId: 'bbc-bangla',
+                title: 'ঢাকার মেট্রোরেলের চলাচল স্থগিত, ভোগান্তিতে যাত্রীরা',
+                pubDate: '2026-11-30T11:30:00Z',
+            }),
+            makeArticle({
+                id: 'bd-1',
+                source: 'বিডিনিউজ২৪',
+                sourceId: 'bdnews24',
+                title: 'মেট্রোরেল বন্ধ থাকায় ঢাকায় যাত্রীদের ভোগান্তি',
+                pubDate: '2026-11-30T11:00:00Z',
+            }),
+        ];
+
+        const clusters = clusterArticles(articles);
+        expect(clusters).toHaveLength(1);
+        expect(clusters[0].isCluster).toBe(true);
+        expect(clusters[0].count).toBe(3);
+        expect(clusters[0].primary.id).toBe('pa-1');
+        expect(clusters[0].sources).toEqual(['প্রথম আলো', 'বিবিসি বাংলা', 'বিডিনিউজ২৪']);
+    });
+
+    it('clusters articles across Bengali spelling/digit variants and lead-content overlap', () => {
+        const articles = [
+            makeArticle({
+                id: 'src-a',
+                source: 'প্রথম আলো',
+                sourceId: 'prothom-alo',
+                category: 'Bangladesh',
+                title: 'গাজীপুরে পোশাক কারখানায় আগুনে নিহত ৭',
+                shortContent: 'গাজীপুরের কোনাবাড়ী এলাকায় পোশাক কারখানায় ভয়াবহ আগুনে ৭ শ্রমিক নিহত ও ১৫ জন আহত হয়েছেন।',
+                pubDate: '2026-11-30T12:00:00Z',
+            }),
+            makeArticle({
+                id: 'src-b',
+                source: 'ডেইলি স্টার বাংলা',
+                sourceId: 'daily-star',
+                category: 'Bangladesh',
+                title: 'কোনাবাড়ীতে ফ্যাক্টরিতে ভয়াবহ অগ্নিকাণ্ড, 7 শ্রমিকের মৃত্যু',
+                shortContent: 'গাজীপুর কোনাবাড়ী এলাকায় পোশাক কারখানায় অগ্নিকাণ্ডে 7 জন নিহত এবং 15 শ্রমিক আহত হয়েছেন।',
+                pubDate: '2026-11-30T11:45:00Z',
+            }),
+        ];
+
+        const clusters = clusterArticles(articles);
+        expect(clusters).toHaveLength(1);
+        expect(clusters[0].count).toBe(2);
+    });
+
+    it('clusters quote-style and fact-style headlines when lead content describes the same event', () => {
+        const articles = [
+            makeArticle({
+                id: 'q-1',
+                source: 'সময় টিভি',
+                sourceId: 'somoy-tv',
+                category: 'Sports',
+                title: 'এটা আমাদের জন্য বড় ধাক্কা: তামিম',
+                shortContent: 'বিশ্বকাপ স্কোয়াড থেকে বাদ পড়ার পর সংবাদ সম্মেলনে তামিম ইকবাল বলেন, বিসিবির সিদ্ধান্ত অপ্রত্যাশিত।',
+                pubDate: '2026-11-30T10:30:00Z',
+            }),
+            makeArticle({
+                id: 'f-1',
+                source: 'প্রথম আলো',
+                sourceId: 'prothom-alo',
+                category: 'Sports',
+                title: 'বিশ্বকাপ দল থেকে বাদ পড়লেন তামিম ইকবাল',
+                shortContent: 'আসন্ন বিশ্বকাপ স্কোয়াড ঘোষণা করেছে বিসিবি। সংবাদ সম্মেলনে তামিম ইকবাল বলেন এটি অপ্রত্যাশিত সিদ্ধান্ত।',
+                pubDate: '2026-11-30T10:00:00Z',
+            }),
+        ];
+
+        const clusters = clusterArticles(articles);
+        expect(clusters).toHaveLength(1);
+        expect(clusters[0].count).toBe(2);
+    });
+
+    it('does not merge two articles from the same source into one multi-source cluster', () => {
+        const articles = [
+            makeArticle({
+                id: 'pa-a',
+                source: 'প্রথম আলো',
+                sourceId: 'prothom-alo',
+                title: 'ঢাকায় মেট্রোরেল চলাচল সাময়িক বন্ধ',
+                pubDate: '2026-11-30T12:00:00Z',
+            }),
+            makeArticle({
+                id: 'pa-b',
+                source: 'প্রথম আলো',
+                sourceId: 'prothom-alo',
+                title: 'ঢাকায় মেট্রোরেল চলাচল বন্ধে যাত্রীদের ভোগান্তি',
+                pubDate: '2026-11-30T11:30:00Z',
+            }),
+        ];
+
+        const clusters = clusterArticles(articles);
+        expect(clusters).toHaveLength(2);
+        expect(clusters.every((c) => !c.isCluster)).toBe(true);
+    });
+
+    it('does not falsely cluster unrelated stories from different categories or events', () => {
+        const articles = [
+            makeArticle({
+                id: 'sport-1',
+                source: 'প্রথম আলো',
+                sourceId: 'prothom-alo',
+                category: 'Sports',
+                title: 'বাংলাদেশ বনাম ভারত টেস্ট ক্রিকেট ম্যাচ শুরু',
+                pubDate: '2026-11-30T12:00:00Z',
+            }),
+            makeArticle({
+                id: 'biz-1',
+                source: 'বিবিসি বাংলা',
+                sourceId: 'bbc-bangla',
+                category: 'Business',
+                title: 'বাংলাদেশ ও ভারতের বাণিজ্য ও জ্বালানি বৈঠক অনুষ্ঠিত',
+                pubDate: '2026-11-30T11:30:00Z',
+            }),
+        ];
+
+        const clusters = clusterArticles(articles);
+        expect(clusters).toHaveLength(2);
+        expect(getArticleSimilarity(articles[0], articles[1])).toBeLessThan(0.3);
+    });
+
+    it('does not cluster articles published more than 72 hours apart', () => {
+        const articles = [
+            makeArticle({
+                id: 'new-1',
+                source: 'প্রথম আলো',
+                sourceId: 'prothom-alo',
+                title: 'ঢাকায় মেট্রোরেল চলাচল সাময়িক বন্ধ',
+                pubDate: '2026-11-30T12:00:00Z',
+            }),
+            makeArticle({
+                id: 'old-1',
+                source: 'বিবিসি বাংলা',
+                sourceId: 'bbc-bangla',
+                title: 'ঢাকায় মেট্রোরেল চলাচল সাময়িক বন্ধ',
+                pubDate: '2026-11-25T12:00:00Z',
+            }),
+        ];
+
+        const clusters = clusterArticles(articles);
+        expect(clusters).toHaveLength(2);
+    });
+});

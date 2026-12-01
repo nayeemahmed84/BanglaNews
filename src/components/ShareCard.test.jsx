@@ -1,0 +1,147 @@
+import React from 'react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import ShareCard from './ShareCard';
+import {
+    parseHeadlineSegments,
+    getHeadlineFontSize
+} from '../utils/photoCardUtils';
+
+const mockCanvasToBlob = vi.fn((cb) => {
+    cb(new Blob(['png-bytes'], { type: 'image/png' }));
+});
+
+const mockHtml2Canvas = vi.fn(() =>
+    Promise.resolve({
+        width: 1080,
+        height: 1080,
+        toBlob: mockCanvasToBlob
+    })
+);
+
+vi.mock('html2canvas', () => ({
+    default: (...args) => mockHtml2Canvas(...args)
+}));
+
+const mockSaveAs = vi.fn();
+vi.mock('file-saver', () => ({
+    saveAs: (...args) => mockSaveAs(...args)
+}));
+
+const sampleNews = {
+    id: 'news-1',
+    title: 'ব্রেকিং: ঢাকায় ভারী বৃষ্টিপাতের পূর্বাভাস দিয়েছে আবহাওয়া অফিস',
+    image: 'https://example.com/rain.jpg',
+    source: 'প্রথম আলো',
+    sourceColor: '#d32f2f',
+    category: 'জাতীয়',
+    pubDate: '2026-11-30T12:00:00Z'
+};
+
+beforeEach(() => {
+    mockHtml2Canvas.mockClear();
+    mockSaveAs.mockClear();
+    mockCanvasToBlob.mockClear();
+});
+
+afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+});
+
+describe('parseHeadlineSegments', () => {
+    it('highlights colon lead-in phrases', () => {
+        const segs = parseHeadlineSegments('ব্রেকিং: ঢাকায় ভারী বৃষ্টি', true);
+        expect(segs).toEqual([
+            { text: 'ব্রেকিং:', highlight: true },
+            { text: ' ঢাকায় ভারী বৃষ্টি', highlight: false }
+        ]);
+    });
+
+    it('highlights quoted phrases in Bangla headlines', () => {
+        const segs = parseHeadlineSegments('প্রধান উপদেষ্টা বললেন ‘সংস্কারের বিকল্প নেই’ আজ', true);
+        expect(segs.some((s) => s.highlight && s.text === '‘সংস্কারের বিকল্প নেই’')).toBe(true);
+    });
+
+    it('highlights opening hook for longer unquoted headlines', () => {
+        const segs = parseHeadlineSegments('বাংলাদেশ ক্রিকেট দল আগামী মাসে নতুন সিরিজ খেলবে ঢাকায়', true);
+        expect(segs[0]).toEqual({ text: 'বাংলাদেশ ক্রিকেট', highlight: true });
+        expect(segs[1].highlight).toBe(false);
+    });
+
+    it('returns plain text when highlight is disabled', () => {
+        const segs = parseHeadlineSegments('ব্রেকিং: ঢাকায় বৃষ্টি', false);
+        expect(segs).toEqual([{ text: 'ব্রেকিং: ঢাকায় বৃষ্টি', highlight: false }]);
+    });
+});
+
+describe('getHeadlineFontSize', () => {
+    it('scales font size down for longer headlines and up for portrait/story', () => {
+        const shortSquare = getHeadlineFontSize('সংক্ষিপ্ত শিরোনাম', 'tv-dark', 'square');
+        const longSquare = getHeadlineFontSize('ক'.repeat(130), 'tv-dark', 'square');
+        const shortStory = getHeadlineFontSize('সংক্ষিপ্ত শিরোনাম', 'tv-dark', 'story');
+
+        expect(shortSquare).toBeGreaterThan(longSquare);
+        expect(shortStory).toBeGreaterThan(shortSquare);
+    });
+});
+
+describe('ShareCard Studio', () => {
+    it('defaults to TV Dark template when an image is present and Quote Card when missing', () => {
+        const { container, unmount } = render(
+            <ShareCard news={sampleNews} onClose={() => {}} />
+        );
+        expect(container.querySelector('.pc-tpl-tv-dark')).not.toBeNull();
+        unmount();
+
+        const { container: noImgContainer } = render(
+            <ShareCard news={{ ...sampleNews, image: '' }} onClose={() => {}} />
+        );
+        expect(noImgContainer.querySelector('.pc-tpl-quote')).not.toBeNull();
+    });
+
+    it('switches templates, aspect ratios, and toggles live', () => {
+        const { container, getByRole, getByText } = render(
+            <ShareCard news={sampleNews} onClose={() => {}} />
+        );
+
+        // Switch to Editorial Light
+        fireEvent.click(getByRole('radio', { name: /সম্পাদকীয়/ }));
+        expect(container.querySelector('.pc-tpl-editorial')).not.toBeNull();
+
+        // Switch to Breaking Band
+        fireEvent.click(getByRole('radio', { name: /ব্রেকিং/ }));
+        expect(container.querySelector('.pc-tpl-breaking')).not.toBeNull();
+
+        // Switch aspect ratio to 4:5 Portrait
+        fireEvent.click(getByRole('radio', { name: /৪:৫ পোর্ট্রেট/ }));
+        expect(getByText(/1080 × 1350 px/)).not.toBeNull();
+
+        // Toggle highlight off
+        fireEvent.click(getByRole('button', { name: /হাইলাইট/ }));
+        expect(container.querySelector('.pc-headline-highlight')).toBeNull();
+    });
+
+    it('exports crisp fixed-size PNG via html2canvas on download', async () => {
+        const { getByRole, findByText } = render(
+            <ShareCard news={sampleNews} onClose={() => {}} />
+        );
+
+        fireEvent.click(getByRole('button', { name: /ডাউনলোড/ }));
+
+        await waitFor(
+            () => {
+                expect(mockHtml2Canvas).toHaveBeenCalledTimes(1);
+                expect(mockSaveAs).toHaveBeenCalledTimes(1);
+            },
+            { timeout: 2500 }
+        );
+
+        const [, options] = mockHtml2Canvas.mock.calls[0];
+        expect(options.scale).toBe(2);
+        expect(options.width).toBe(540);
+        expect(options.height).toBe(540);
+
+        expect(await findByText(/সফলভাবে সংরক্ষণ করা হয়েছে/)).not.toBeNull();
+    });
+});

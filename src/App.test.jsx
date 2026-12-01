@@ -109,6 +109,7 @@ vi.mock('./services/database/repositories/articlesRepository.js', () => ({
   upsertArticles: vi.fn().mockResolvedValue(true),
   updateArticleImage: vi.fn().mockResolvedValue(true),
   markArticleOpened: vi.fn().mockResolvedValue(true),
+  markArticlesOpened: vi.fn().mockResolvedValue(0),
   mergeFetchedArticles: vi.fn().mockImplementation((prev) => prev),
   scheduleGradualArticlePruning: vi.fn().mockReturnValue(() => {}),
 }));
@@ -153,6 +154,20 @@ vi.mock('./services/readingHistory', () => ({
     mockHistory = next;
     return next;
   }),
+  recordArticlesReadAsync: vi.fn().mockImplementation(async (history, articles) => {
+    const nextRecords = { ...(history?.records || {}) };
+    for (const article of articles || []) {
+      if (!article?.id) continue;
+      nextRecords[article.id] = {
+        id: article.id,
+        readAt: new Date().toISOString(),
+        dateKey: '2026-11-30',
+      };
+    }
+    const next = { version: 1, records: nextRecords };
+    mockHistory = next;
+    return next;
+  }),
   clearReadingHistoryAsync: vi.fn().mockResolvedValue({ version: 1, records: {} }),
   getReadIdsSet: (history) => new Set(Object.keys(history?.records || {})),
 }));
@@ -178,6 +193,9 @@ vi.mock('./components/NewsModal', () => ({
 }));
 
 import App from './App';
+import { getSettings } from './services/database/repositories/preferencesRepository.js';
+import { getFreshCachedArticles } from './services/database/repositories/articlesRepository.js';
+import { recordArticlesReadAsync } from './services/readingHistory';
 
 describe('App Unread and Read sections', () => {
   beforeEach(() => {
@@ -240,6 +258,62 @@ describe('App Unread and Read sections', () => {
         .map(el => el.textContent)
         .filter(t => t !== 'পঠিত সংবাদ');
       expect(updatedReadTitles).toEqual(['নতুন অপঠিত খবর', 'নতুন পঠিত খবর', 'পুরনো পঠিত খবর']);
+    });
+  });
+
+  it('marks all articles in a clustered card as read and moves the card to the Read section', async () => {
+    const clusteredArticles = [
+      {
+        id: 'metro-pa',
+        title: 'ঢাকায় মেট্রোরেল চলাচল সাময়িক বন্ধ',
+        pubDate: '2026-11-30T12:00:00Z',
+        isDateUnknown: false,
+        image: '',
+        source: 'প্রথম আলো',
+        sourceId: 'prothom-alo',
+        sourceColor: '#ed1c24',
+        category: 'Bangladesh',
+        content: 'ঢাকায় মেট্রোরেল চলাচল সাময়িক বন্ধ রয়েছে।',
+        link: 'https://example.com/metro-1',
+      },
+      {
+        id: 'metro-bbc',
+        title: 'ঢাকার মেট্রোরেলের চলাচল স্থগিত, ভোগান্তিতে যাত্রীরা',
+        pubDate: '2026-11-30T11:30:00Z',
+        isDateUnknown: false,
+        image: '',
+        source: 'বিবিসি বাংলা',
+        sourceId: 'bbc-bangla',
+        sourceColor: '#bb1919',
+        category: 'Bangladesh',
+        content: 'ঢাকার মেট্রোরেলের চলাচল সাময়িক স্থগিত হওয়ায় যাত্রীরা ভোগান্তিতে।',
+        link: 'https://example.com/metro-2',
+      },
+    ];
+
+    mockHistory = { version: 1, records: {} };
+    getSettings.mockImplementationOnce(async (defaults) => ({
+      ...defaults,
+      enableClustering: true,
+      autoRefresh: false,
+    }));
+    getFreshCachedArticles.mockImplementationOnce(async () => clusteredArticles);
+
+    render(<App />);
+
+    const unreadSection = await screen.findByRole('region', { name: 'অপঠিত সংবাদ' });
+    const readSection = await screen.findByRole('region', { name: 'পঠিত সংবাদ' });
+
+    const markAllBtn = within(unreadSection).getByRole('button', {
+      name: 'সবগুলো পঠিত হিসেবে চিহ্নিত করুন',
+    });
+    fireEvent.click(markAllBtn);
+
+    await waitFor(() => {
+      expect(recordArticlesReadAsync).toHaveBeenCalled();
+      expect(within(unreadSection).queryByText('ঢাকায় মেট্রোরেল চলাচল সাময়িক বন্ধ')).toBeNull();
+      expect(within(readSection).getByText('ঢাকায় মেট্রোরেল চলাচল সাময়িক বন্ধ')).toBeTruthy();
+      expect(within(readSection).getByText('ঢাকার মেট্রোরেলের চলাচল স্থগিত, ভোগান্তিতে যাত্রীরা')).toBeTruthy();
     });
   });
 });

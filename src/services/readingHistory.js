@@ -3,6 +3,7 @@ import {
     createEmptyHistory,
     getReadingHistory,
     recordArticleReadInDb,
+    recordArticlesReadInDb,
     clearReadingHistoryInDb,
 } from './database/repositories/readingHistoryRepository.js';
 
@@ -153,6 +154,29 @@ export const recordArticleReadAsync = async (history, article, readDate = new Da
             ...(history?.records || {}),
             [record.id]: record,
         },
+    };
+};
+
+/**
+ * Persists multiple article read events atomically to SQLite and returns the updated history object.
+ */
+export const recordArticlesReadAsync = async (history, articles, readDate = new Date()) => {
+    const validArticles = (Array.isArray(articles) ? articles : []).filter(
+        (article) => article && article.id
+    );
+    if (validArticles.length === 0) return history;
+
+    const records = await recordArticlesReadInDb(validArticles, readDate);
+    if (!records || records.length === 0) return history;
+
+    const nextRecords = { ...(history?.records || {}) };
+    for (const record of records) {
+        nextRecords[record.id] = record;
+    }
+
+    return {
+        version: READING_HISTORY_VERSION,
+        records: nextRecords,
     };
 };
 

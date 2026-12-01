@@ -71,4 +71,27 @@ describe('feedSections partitioning and sorting', () => {
     plain.sort(compareFeedEntriesByLatest);
     expect(plain.map(p => p.id)).toEqual(['p2', 'p1']);
   });
+
+  it('keeps a clustered card in unread until all articles in the cluster are marked read', () => {
+    const clusterEntry = {
+      id: 'c1',
+      primary: { id: 'c1', title: 'Primary', pubDate: '2026-11-30T12:00:00Z', isDateUnknown: false },
+      related: [
+        { id: 'c2', title: 'Related 1', pubDate: '2026-11-30T11:30:00Z', isDateUnknown: false },
+        { id: 'c3', title: 'Related 2', pubDate: '2026-11-30T11:00:00Z', isDateUnknown: false },
+      ],
+      count: 3,
+      isCluster: true,
+    };
+
+    // Only primary read -> still unread because related sources are unread
+    const partial = partitionAndSortFeedEntries([clusterEntry], new Set(['c1']));
+    expect(partial.unread.map(e => e.id)).toEqual(['c1']);
+    expect(partial.read).toEqual([]);
+
+    // All articles in cluster read -> moves to read section
+    const allRead = partitionAndSortFeedEntries([clusterEntry], new Set(['c1', 'c2', 'c3']));
+    expect(allRead.unread).toEqual([]);
+    expect(allRead.read.map(e => e.id)).toEqual(['c1']);
+  });
 });
