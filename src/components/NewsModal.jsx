@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef, lazy } from 'react';
 import { X, ExternalLink, Clock, Share2, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff } from 'lucide-react';
 import { scrapeArticle, cleanArticleDom, isFooterOrBoilerplate } from '../services/articleScraper';
+import { formatArticleHtmlForReadability, formatPlainTextForReadability } from '../utils/articleCleaner';
 import { estimateReadingTime } from '../utils/readingTime';
 import { saveForOffline, removeOfflineArticle, isArticleSaved } from '../services/offlineStorage';
 import {
@@ -305,35 +306,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     const displayImage = fullImage || image || '/placeholder-news.jpg';
     const displayContent = fullContent || content;
 
-    const formatTextToParagraphs = (text) => {
-        if (!text) return [];
-        // If there are explicit paragraph breaks, keep them
-        if (text.includes('\n\n')) return text.split('\n\n').map(p => p.trim()).filter(Boolean);
-
-        // Normalize whitespace
-        const normalized = text.replace(/\s+/g, ' ').trim();
-
-        // Split into sentences using Bengali danda and common punctuation
-        const sentences = normalized.split(/(?<=[।.!?])\s+/u).map(s => s.trim()).filter(Boolean);
-        if (sentences.length === 0) return [normalized];
-
-        // Group sentences into small paragraphs (2 sentences each)
-        const perParagraph = 2;
-        const paragraphs = [];
-        for (let i = 0; i < sentences.length; i += perParagraph) {
-            paragraphs.push(sentences.slice(i, i + perParagraph).join(' '));
-        }
-
-        // Further split overly long paragraphs by character length
-        const final = [];
-        paragraphs.forEach(p => {
-            if (p.length > 800) {
-                for (let i = 0; i < p.length; i += 500) final.push(p.slice(i, i + 500).trim());
-            } else final.push(p);
-        });
-
-        return final.map(p => p.trim()).filter(Boolean);
-    };
+    const formatTextToParagraphs = (text) => formatPlainTextForReadability(text);
 
     // Prepare news object with full image for ShareCard
     const newsWithImage = {
@@ -348,7 +321,9 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     const sanitizedMainResult = useMemo(() => {
         const result = sanitizeArticleHtmlResult(displayContentHtml);
         if (!result.ok || !result.html) return result;
-        return { ...result, html: cleanArticleDom(result.html) };
+        const cleaned = cleanArticleDom(result.html);
+        const formatted = formatArticleHtmlForReadability(cleaned);
+        return { ...result, html: formatted };
     }, [displayContentHtml]);
 
     // Hide broken in-article images (and their enclosing <figure>/<figcaption>) if a remote photo fails to load

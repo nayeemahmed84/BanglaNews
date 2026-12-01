@@ -17,6 +17,14 @@ import {
     normalizeDomUrlsAndImages,
     pickBestSrcsetUrl,
 } from './scraperHttp';
+import {
+    normalizeBanglaText,
+    isFooterOrBoilerplate,
+    stripBoilerplateBlocksFromRoot,
+    formatArticleHtmlForReadability,
+} from '../utils/articleCleaner';
+
+export { isFooterOrBoilerplate, formatArticleHtmlForReadability };
 
 const inFlightScrapes = new Map();
 
@@ -61,7 +69,7 @@ const HOSTNAME_SELECTORS = {
     'dailyinqilab.com': ['.description', '.news-details', '.article-content'],
     'dailynayadiganta.com': ['.news-content', '.news-details', '.article-content'],
     'deshrupantor.com': ['.news-details', '.details-content', '.article-content'],
-    'kalbela.com': ['.dtl_content_block', '.news-details', '.article-content'],
+    'kalbela.com': ['.dtl_content_block', '.details-content', '.dtl-content', '#details-content', '.news-details', '.article-content'],
     'jamuna.tv': ['.entry-content', '.news-details', '.article-content'],
     'independent24.com': ['.news-details', '.article-content', 'article'],
     'rtvonline.com': ['.dtl_content_block', '.news-details', '.article-content'],
@@ -118,7 +126,8 @@ const JUNK_SELECTORS = [
     '.read-more-body', '.read-more-content', '.details-follow-block',
     '.details-tags-list', '.details-related-section', '.details-ad-banner',
     '.article-share-sidebar', '.article-gear-sidebar', '.details-meta',
-    '[role="contentinfo"]', '.footer', '#footer',
+    '[role="contentinfo"]', '.footer', '#footer', '.site-footer', '.footer-info',
+    '.copyright', '.editor-info', '.imprint',
 ];
 
 const escapeHtml = (str) =>
@@ -737,31 +746,27 @@ const extractHeuristicArticle = (html, url) => {
     return null;
 };
 
-// Detect site-footer / copyright / app-download boilerplate masquerading as article text
-const FOOTER_BOILERPLATE_SIGNALS = [
-    /সর্বস্বত্ব\s*সংরক্ষিত/i,
-    /all\s*rights\s*reserved/i,
-    /অ্যাপ\s*ডাউনলোড\s*করুন/i,
-    /বস্তুনিষ্ঠ\s*সংবাদের\s*অনলাইন\s*ঠিকানা/i,
-    /প্রাইভেট\s*লিমিটেডের\s*একটি\s*প্রতিষ্ঠান/i,
-    /সম্পাদক\s*:/i,
-    /©\s*[০-৯0-9]{4}/i,
-];
-
-export const isFooterOrBoilerplate = (text) => {
-    if (!text) return true;
-    const normalized = String(text).replace(/\s+/g, ' ').trim();
-    if (normalized.length < 80) return true;
-    let hits = 0;
-    for (const pattern of FOOTER_BOILERPLATE_SIGNALS) {
-        if (pattern.test(normalized)) hits++;
+// Compute lightweight keyword overlap between article title and candidate body
+// so real story bodies outscore unrelated sidebars/footers
+const computeTitleRelevanceBonus = (plainText, title) => {
+    if (!plainText || !title) return 0;
+    const titleWords = normalizeBanglaText(title)
+        .toLowerCase()
+        .split(/[\s,।?!:;\-–—|"'()[\]{}]+/)
+        .filter((w) => w.length >= 3);
+    if (titleWords.length === 0) return 0;
+    const uniqueWords = Array.from(new Set(titleWords));
+    const lowerBody = normalizeBanglaText(plainText).toLowerCase();
+    let matches = 0;
+    for (const word of uniqueWords) {
+        if (lowerBody.includes(word)) matches++;
     }
-    // 2+ footer/copyright signals in a short-to-medium block means we accidentally grabbed the site footer
-    return hits >= 2 && normalized.length < 1500;
+    const ratio = matches / uniqueWords.length;
+    return Math.round(ratio * 250);
 };
 
 // Score extraction candidates to pick the richest, cleanest full article
-const scoreCandidate = (candidate) => {
+const scoreCandidate = (candidate, pageTitle = null) => {
     if (!candidate || !candidate.contentHtml) return -1;
     const plain = (candidate.content || stripTags(candidate.contentHtml)).trim();
     if (plain.length < 100) return -1;
@@ -771,6 +776,7 @@ const scoreCandidate = (candidate) => {
     const effectiveLen = Math.min(plain.length, 15000);
     const pCount = (candidate.contentHtml.match(/<p[\s>]/gi) || []).length;
     const hasImages = /<img\s/i.test(candidate.contentHtml) ? 120 : 0;
+    const relevanceBonus = computeTitleRelevanceBonus(plain, candidate.title || pageTitle);
 
     const strategyBonus = {
         'readability': 300,
@@ -781,7 +787,7 @@ const scoreCandidate = (candidate) => {
         'heuristic-paragraphs': 50,
     }[candidate.strategy] || 0;
 
-    return effectiveLen + Math.min(pCount, 25) * 40 + hasImages + strategyBonus;
+    return effectiveLen + Math.min(pCount, 25) * 40 + hasImages + strategyBonus + relevanceBonus;
 };
 
 // Utility to deduplicate images between lead image and content
@@ -850,17 +856,6 @@ const deduplicateImages = (html, leadImageUrl, sourceId) => {
 
     return modified ? doc.body.innerHTML : html;
 };
-
-// Normalize Bengali text across NFC/NFD composition differences (ড়, ঢ়, য়) and zero-width chars
-const normalizeBanglaText = (str) =>
-    String(str || '')
-        .normalize('NFC')
-        .replace(/\u09A1\u09BC/g, '\u09DC')
-        .replace(/\u09A2\u09BC/g, '\u09DD')
-        .replace(/\u09AF\u09BC/g, '\u09DF')
-        .replace(/[\u200B-\u200D\uFEFF]/g, '')
-        .replace(/\s+/g, ' ')
-        .trim();
 
 const PROMO_HREF_REGEX = /(news\.google\.com|whatsapp\.com\/channel|t\.me\/|youtube\.com\/(@|channel|c\/)|facebook\.com\/sharer|twitter\.com\/intent|play\.google\.com\/store|apps\.apple\.com)/i;
 const PROMO_IMG_REGEX = /(google[-_ ]?news|follow[-_ ]?us|whatsapp[-_ ]?channel|subscribe[-_ ]?(now|btn|banner)|download[-_ ]?app|app[-_ ]?banner)/i;
@@ -1152,7 +1147,11 @@ export const cleanArticleDom = (html) => {
         removeIfEmptyWrapper(parent, root);
     });
 
-    // 7. Final sweep of empty wrapper elements
+    // 7. Intelligent block-level news vs. non-news classifier (strips mastheads,
+    //    imprints, contact/phone/fax/email footers, copyright & promo clusters)
+    stripBoilerplateBlocksFromRoot(root);
+
+    // 8. Final sweep of empty wrapper elements
     Array.from(root.querySelectorAll('p, div, figure, section, span')).forEach((el) => {
         if (!root.contains(el)) return;
         if (!normalizeBanglaText(el.textContent) && !el.querySelector('img, video, audio, table, br')) {
@@ -1192,19 +1191,20 @@ export const extractArticleFromHtml = async (html, url, sourceId) => {
         return { ampUrl: meta.ampUrl, meta, best: null };
     }
 
-    const validCandidates = candidates.filter((c) => scoreCandidate(c) > 0);
+    const validCandidates = candidates.filter((c) => scoreCandidate(c, meta.title) > 0);
     if (validCandidates.length === 0) {
         return { ampUrl: meta.ampUrl, meta, best: null };
     }
 
-    validCandidates.sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
+    validCandidates.sort((a, b) => scoreCandidate(b, meta.title) - scoreCandidate(a, meta.title));
     const winner = validCandidates[0];
 
     const leadImage = meta.leadImage || winner.image || null;
     const deduplicatedHtml = deduplicateImages(winner.contentHtml, leadImage, sourceId);
-    const processedHtml = cleanArticleDom(
+    const cleanedHtml = cleanArticleDom(
         postProcessContent(deduplicatedHtml, sourceId)
     );
+    const processedHtml = formatArticleHtmlForReadability(cleanedHtml);
     const cleanText = stripTags(processedHtml) || winner.content;
 
     if (isFooterOrBoilerplate(cleanText) || cleanText.length < 100) {

@@ -282,8 +282,38 @@
     border-bottom: 1px solid var(--border);
 }
 
+.modal-article-body {
+    max-width: 65ch;
+    margin: 0 auto;
+    word-break: break-word;
+    text-rendering: optimizeLegibility;
+}
+
 .modal-description p {
-    margin-bottom: 1.25rem;
+    margin-bottom: 1.35em;
+}
+
+.modal-description h2,
+.modal-description h3,
+.modal-description h4 {
+    margin-top: 1.75em;
+    margin-bottom: 0.75em;
+    line-height: 1.45;
+    font-weight: 700;
+    color: var(--text-main);
+}
+
+.modal-description blockquote {
+    margin: 1.5em 0;
+    padding: 0.9em 1.2em;
+    border-left: 3px solid var(--primary);
+    background: rgba(var(--primary-rgb, 239, 68, 68), 0.05);
+    border-radius: 0 8px 8px 0;
+    font-style: italic;
+}
+
+.modal-description blockquote p:last-child {
+    margin-bottom: 0;
 }
 
 .modal-description strong,

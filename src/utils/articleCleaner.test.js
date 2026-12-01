@@ -1,0 +1,156 @@
+import { describe, it, expect } from 'vitest';
+import {
+    classifyTextBlock,
+    isFooterOrBoilerplate,
+    splitIntoSentences,
+    formatPlainTextForReadability,
+    formatArticleHtmlForReadability,
+} from './articleCleaner';
+import { cleanArticleDom, extractArticleFromHtml, scrapeArticle } from '../services/articleScraper';
+
+const KALBELA_MASTHEAD_TEXT = `
+সম্পাদক: সন্তোষ শর্মা । প্রকাশক: মিয়া নুরুদ্দিন আহাম্মেদ অপু
+
+কালবেলা মিডিয়া লিমিটেডের পক্ষে প্রকাশক কর্তৃক নিউমার্কেট সিটি কমপ্লেক্স, ৪৪/১, রহিম স্কয়ার, নিউমার্কেট, ঢাকা থেকে প্রকাশিত এবং ২৮/বি, টয়েনবি সার্কুলার রোড, মতিঝিল ঢাকা, শরীয়তপুর প্রিন্টিং প্রেস থেকে মুদ্রিত।
+
+ফোন : +৮৮ ০২ ৫৫১৬১৬৬২, +৮৮ ০২ ৫৫১৬১৬৬৩ ।
+ফ্যাক্স : +৮৮ ০২ ৫৫১৬১৬৬৪ । ই-মেইল: [email protected].
+সার্কুলেশন : ফোন: ০১৭৩০ ০৯৩৩৪৭ । বিশ্বাস বিল্ডার্স লিমিটেডের একটি প্রকাশনা।
+`;
+
+describe('articleCleaner intelligent news vs. non-news classification', () => {
+    it('detects the exact Kalbela publisher masthead/imprint footer as non-news boilerplate', () => {
+        expect(isFooterOrBoilerplate(KALBELA_MASTHEAD_TEXT)).toBe(true);
+
+        const html = `
+            <div>
+                <p>সম্পাদক: সন্তোষ শর্মা । প্রকাশক: মিয়া নুরুদ্দিন আহাম্মেদ অপু</p>
+                <p>কালবেলা মিডিয়া লিমিটেডের পক্ষে প্রকাশক কর্তৃক নিউমার্কেট সিটি কমপ্লেক্স, ৪৪/১, রহিম স্কয়ার, নিউমার্কেট, ঢাকা থেকে প্রকাশিত এবং ২৮/বি, টয়েনবি সার্কুলার রোড, মতিঝিল ঢাকা, শরীয়তপুর প্রিন্টিং প্রেস থেকে মুদ্রিত।</p>
+                <p>ফোন : +৮৮ ০২ ৫৫১৬১৬৬২, +৮৮ ০২ ৫৫১৬১৬৬৩ ।</p>
+                <p>ফ্যাক্স : +৮৮ ০২ ৫৫১৬১৬৬৪ । ই-মেইল: [email protected].</p>
+                <p>সার্কুলেশন : ফোন: ০১৭৩০ ০৯৩৩৪৭ । বিশ্বাস বিল্ডার্স লিমিটেডের একটি প্রকাশনা।</p>
+            </div>
+        `;
+        const cleaned = cleanArticleDom(html);
+        expect(cleaned.replace(/<[^>]+>/g, '').trim()).toBe('');
+    });
+
+    it('strips appended masthead/contact footer from a real article while keeping all news paragraphs', () => {
+        const mixedHtml = `
+            <article>
+                <p>রাজধানীর ঐতিহ্যবাহী উদয়ন উচ্চ মাধ্যমিক বিদ্যালয়ের নাম পরিবর্তনের সিদ্ধান্ত নিয়েছে কর্তৃপক্ষ।</p>
+                <p>মঙ্গলবার শিক্ষা মন্ত্রণালয়ের এক প্রজ্ঞাপনে এই তথ্য জানানো হয়েছে এবং আগামী শিক্ষাবর্ষ থেকে নতুন নাম কার্যকর হবে বলে উল্লেখ করা হয়েছে।</p>
+                <p>সম্পাদক: সন্তোষ শর্মা । প্রকাশক: মিয়া নুরুদ্দিন আহাম্মেদ অপু</p>
+                <p>কালবেলা মিডিয়া লিমিটেডের পক্ষে প্রকাশক কর্তৃক নিউমার্কেট সিটি কমপ্লেক্স, ৪৪/১, রহিম স্কয়ার, নিউমার্কেট, ঢাকা থেকে প্রকাশিত এবং ২৮/বি, টয়েনবি সার্কুলার রোড, মতিঝিল ঢাকা, শরীয়তপুর প্রিন্টিং প্রেস থেকে মুদ্রিত।</p>
+                <p>ফোন : +৮৮ ০২ ৫৫১৬১৬৬২, +৮৮ ০২ ৫৫১৬১৬৬৩ ।</p>
+                <p>ফ্যাক্স : +৮৮ ০২ ৫৫১৬১৬৬৪ । ই-মেইল: [email protected].</p>
+                <p>সার্কুলেশন : ফোন: ০১৭৩০ ০৯৩৩৪৭ । বিশ্বাস বিল্ডার্স লিমিটেডের একটি প্রকাশনা।</p>
+            </article>
+        `;
+
+        const cleaned = cleanArticleDom(mixedHtml);
+        expect(cleaned).toContain('উদয়ন উচ্চ মাধ্যমিক বিদ্যালয়ের নাম পরিবর্তনের');
+        expect(cleaned).toContain('শিক্ষা মন্ত্রণালয়ের এক প্রজ্ঞাপনে');
+        expect(cleaned).not.toContain('সন্তোষ শর্মা');
+        expect(cleaned).not.toContain('প্রিন্টিং প্রেস');
+        expect(cleaned).not.toContain('[email protected]');
+        expect(cleaned).not.toContain('বিশ্বাস বিল্ডার্স');
+    });
+
+    it('rejects Kalbela footer-only HTML in scrapeArticle and falls back to rendered HTML', async () => {
+        const footerOnlyHtml = `
+            <html>
+              <head><title>উদয়ন স্কুলের নাম পরিবর্তন</title></head>
+              <body>
+                <div class="dtl_content_block">
+                  <p>সম্পাদক: সন্তোষ শর্মা । প্রকাশক: মিয়া নুরুদ্দিন আহাম্মেদ অপু</p>
+                  <p>কালবেলা মিডিয়া লিমিটেডের পক্ষে প্রকাশক কর্তৃক নিউমার্কেট সিটি কমপ্লেক্স, ৪৪/১, রহিম স্কয়ার, নিউমার্কেট, ঢাকা থেকে প্রকাশিত এবং ২৮/বি, টয়েনবি সার্কুলার রোড, মতিঝিল ঢাকা, শরীয়তপুর প্রিন্টিং প্রেস থেকে মুদ্রিত।</p>
+                  <p>ফোন : +৮৮ ০২ ৫৫১৬১৬৬২, +৮৮ ০২ ৫৫১৬১৬৬৩ ।</p>
+                  <p>ফ্যাক্স : +৮৮ ০২ ৫৫১৬১৬৬৪ । ই-মেইল: [email protected].</p>
+                  <p>সার্কুলেশন : ফোন: ০১৭৩০ ০৯৩৩৪৭ । বিশ্বাস বিল্ডার্স লিমিটেডের একটি প্রকাশনা।</p>
+                </div>
+              </body>
+            </html>
+        `;
+
+        const realRenderedHtml = `
+            <html>
+              <head><title>উদয়ন স্কুলের নাম পরিবর্তন</title></head>
+              <body>
+                <article class="dtl_content_block">
+                  <p>ঢাকা বিশ্ববিদ্যালয় এলাকায় অবস্থিত ঐতিহ্যবাহী উদয়ন উচ্চ মাধ্যমিক বিদ্যালয়ের নাম পরিবর্তনের উদ্যোগ নেওয়া হয়েছে।</p>
+                  <p>বিদ্যালয়ের পরিচালনা পর্ষদের সাম্প্রতিক বৈঠকে এ বিষয়ে প্রাথমিক সিদ্ধান্ত গৃহীত হয় বলে সংশ্লিষ্ট সূত্র নিশ্চিত করেছে।</p>
+                </article>
+              </body>
+            </html>
+        `;
+
+        const primary = await extractArticleFromHtml(footerOnlyHtml, 'https://www.kalbela.com/national/12345', 'kalbela');
+        expect(primary.best).toBeNull();
+
+        const scraped = await scrapeArticle('https://www.kalbela.com/national/12345', 'kalbela', {
+            fetcher: async () => footerOnlyHtml,
+            renderedFetcher: async () => realRenderedHtml,
+        });
+        expect(scraped).toBeTruthy();
+        expect(scraped.content).toContain('উদয়ন উচ্চ মাধ্যমিক বিদ্যালয়ের');
+        expect(scraped.content).not.toContain('সন্তোষ শর্মা');
+    });
+
+    it('does NOT falsely remove genuine news prose that happens to mention an editor or a single phone number', () => {
+        const realNewsPara = 'সংবাদ সম্মেলনে দৈনিক পত্রিকার সম্পাদক জানান, গণমাধ্যমের স্বাধীনতা রক্ষায় সবাইকে ঐক্যবদ্ধ হয়ে কাজ করতে হবে। তিনি আরও বলেন, সাংবাদিকদের নিরাপত্তা নিশ্চিত করা রাষ্ট্রের দায়িত্ব এবং এই বিষয়ে দ্রুত পদক্ষেপ নেওয়া প্রয়োজন। এছাড়াও যেকোনো জরুরি প্রয়োজনে পুলিশের হেল্পলাইন নম্বরে যোগাযোগ করার পরামর্শ দেওয়া হয়েছে।';
+        const result = classifyTextBlock(realNewsPara, { position: 'middle' });
+        expect(result.isBoilerplate).toBe(false);
+    });
+});
+
+describe('articleCleaner readability formatting', () => {
+    it('splits Bangla and English sentences accurately without breaking abbreviations or decimals', () => {
+        const text = 'ড. মুহাম্মদ ইউনূস আজ ঢাকায় বক্তব্য দিয়েছেন। দেশের জিডিপি প্রবৃদ্ধি ৫.৫ শতাংশ হবে বলে আশা করা হচ্ছে। Mr. Rahman also attended the 3.14 km event. সবাই এই উদ্যোগকে স্বাগত জানিয়েছেন।';
+        const sentences = splitIntoSentences(text);
+        expect(sentences).toHaveLength(4);
+        expect(sentences[0]).toContain('ড. মুহাম্মদ ইউনূস');
+        expect(sentences[1]).toContain('৫.৫ শতাংশ');
+        expect(sentences[2]).toContain('Mr. Rahman');
+        expect(sentences[2]).toContain('3.14 km');
+    });
+
+    it('splits a long wall-of-text <p> into smaller scannable <p> chunks and converts <br><br> into paragraphs', () => {
+        const longWall = `
+            <p>
+                প্রথম বাক্যে রাজধানীর যানজট নিরসনে নতুন মেট্রোরেল রুটের ঘোষণা দেওয়া হয়েছে।
+                দ্বিতীয় বাক্যে বলা হয়েছে আগামী মাস থেকে সম্ভাব্যতা যাচাইয়ের কাজ শুরু হবে।
+                তৃতীয় বাক্যে পরিবহন বিশেষজ্ঞরা এই প্রকল্পকে সময়োপযোগী বলে অভিহিত করেছেন।
+                চতুর্থ বাক্যে উল্লেখ করা হয়েছে যে এতে প্রতিদিন লাখো যাত্রী উপকৃত হবেন।
+                পঞ্চম বাক্যে অর্থ মন্ত্রণালয়ের অনুমোদনের বিষয়টি নিশ্চিত করা হয়েছে।
+                ষষ্ঠ বাক্যে প্রকল্পের সময়সীমা তিন বছর নির্ধারণ করা হয়েছে বলে জানানো হয়।
+            </p>
+            <p>অংশ একের প্রথম কথা।<br><br>অংশ দুইয়ের দ্বিতীয় কথা।</p>
+        `;
+
+        const formatted = formatArticleHtmlForReadability(longWall);
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(formatted, 'text/html');
+        const paragraphs = Array.from(doc.querySelectorAll('p'));
+
+        // 6 sentences in the first <p> -> 3 chunks of 2 sentences, plus 2 paragraphs from <br><br> = 5 total
+        expect(paragraphs.length).toBeGreaterThanOrEqual(5);
+        expect(paragraphs[0].textContent).toContain('প্রথম বাক্যে');
+        expect(paragraphs[0].textContent).toContain('দ্বিতীয় বাক্যে');
+        expect(paragraphs[0].textContent).not.toContain('তৃতীয় বাক্যে');
+    });
+
+    it('filters boilerplate lines and chunks long prose in plain-text fallback mode', () => {
+        const raw = [
+            'রাজধানীর বিভিন্ন এলাকায় আজ সকাল থেকে হালকা বৃষ্টিপাত হয়েছে। আবহাওয়া অধিদপ্তর জানিয়েছে আগামী ২৪ ঘণ্টায় তাপমাত্রা কিছুটা কমতে পারে। এতে নগরবাসীর মধ্যে স্বস্তি ফিরে এসেছে। তবে নিম্নচাপের প্রভাবে উপকূলীয় এলাকায় ঝোড়ো হাওয়া বয়ে যেতে পারে।',
+            'সম্পাদক: সন্তোষ শর্মা । প্রকাশক: মিয়া নুরুদ্দিন আহাম্মেদ অপু',
+            'ফোন : +৮৮ ০২ ৫৫১৬১৬৬২, +৮৮ ০২ ৫৫১৬১৬৬৩ ।',
+        ].join('\n');
+
+        const paragraphs = formatPlainTextForReadability(raw);
+        expect(paragraphs.length).toBeGreaterThanOrEqual(2);
+        expect(paragraphs.join(' ')).toContain('হালকা বৃষ্টিপাত');
+        expect(paragraphs.join(' ')).not.toContain('সন্তোষ শর্মা');
+        expect(paragraphs.join(' ')).not.toContain('৫৫১৬১৬৬২');
+    });
+});
