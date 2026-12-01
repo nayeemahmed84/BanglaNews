@@ -457,11 +457,67 @@ export const extractBestImgSrc = (imgEl, baseUrl) => {
     return null;
 };
 
-// Hydrate lazy-loaded images and resolve relative URLs inside a parsed DOM root
+// Hydrate lazy-loaded images (including <noscript> fallbacks) and resolve relative URLs inside a parsed DOM root
 export const normalizeDomUrlsAndImages = (root, baseUrl) => {
     if (!root) return;
 
-    root.querySelectorAll('img').forEach((img) => {
+    // 1. Hydrate images hidden inside <noscript> fallbacks before <noscript> tags are stripped
+    if (typeof DOMParser !== 'undefined') {
+        const noscriptParser = new DOMParser();
+        Array.from(root.querySelectorAll('noscript')).forEach((ns) => {
+            const rawHtml = (ns.textContent || ns.innerHTML || '').trim();
+            if (!rawHtml || !rawHtml.includes('<img')) return;
+
+            try {
+                const parsed = noscriptParser.parseFromString(rawHtml, 'text/html');
+                const nsImg = parsed.querySelector('img');
+                const bestSrc = extractBestImgSrc(nsImg, baseUrl);
+                if (!bestSrc) return;
+
+                const container = ns.closest('figure, picture') || ns.parentElement;
+                const existingImg = container?.querySelector('img');
+                if (existingImg && !extractBestImgSrc(existingImg, baseUrl)) {
+                    existingImg.setAttribute('src', bestSrc);
+                    if (!existingImg.getAttribute('alt') && nsImg?.getAttribute('alt')) {
+                        existingImg.setAttribute('alt', nsImg.getAttribute('alt'));
+                    }
+                    existingImg.removeAttribute('srcset');
+                    existingImg.removeAttribute('data-srcset');
+                    existingImg.removeAttribute('loading');
+                } else if (!existingImg && ns.parentNode) {
+                    const replacement = (root.ownerDocument || document).createElement('img');
+                    replacement.setAttribute('src', bestSrc);
+                    if (nsImg?.getAttribute('alt')) {
+                        replacement.setAttribute('alt', nsImg.getAttribute('alt'));
+                    }
+                    ns.parentNode.insertBefore(replacement, ns);
+                }
+            } catch {
+                // ignore malformed noscript HTML
+            }
+        });
+    }
+
+    // 2. Hydrate <picture> elements that have <source> but no <img>
+    Array.from(root.querySelectorAll('picture')).forEach((picture) => {
+        if (picture.querySelector('img')) return;
+        const sources = picture.querySelectorAll('source[srcset], source[data-srcset]');
+        for (const source of sources) {
+            const best = pickBestSrcsetUrl(
+                source.getAttribute('data-srcset') || source.getAttribute('srcset'),
+                baseUrl
+            );
+            if (best && !isLikelyJunkImageUrl(best)) {
+                const img = (root.ownerDocument || document).createElement('img');
+                img.setAttribute('src', best);
+                picture.appendChild(img);
+                break;
+            }
+        }
+    });
+
+    // 3. Normalize all <img> tags and remove unresolvable placeholders (along with empty <figure> wrappers)
+    Array.from(root.querySelectorAll('img')).forEach((img) => {
         const bestSrc = extractBestImgSrc(img, baseUrl);
         if (bestSrc) {
             img.setAttribute('src', bestSrc);
@@ -469,9 +525,13 @@ export const normalizeDomUrlsAndImages = (root, baseUrl) => {
             img.removeAttribute('data-srcset');
             img.removeAttribute('loading');
         } else {
-            const rawSrc = img.getAttribute('src');
-            if (rawSrc && rawSrc.startsWith('data:')) {
+            const rawSrc = (img.getAttribute('src') || '').trim();
+            if (!rawSrc || rawSrc.startsWith('data:') || isLikelyJunkImageUrl(rawSrc)) {
+                const figure = img.closest('figure');
                 img.remove();
+                if (figure && !figure.querySelector('img, video, audio, table')) {
+                    figure.remove();
+                }
             }
         }
     });

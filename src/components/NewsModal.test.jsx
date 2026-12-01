@@ -5,9 +5,13 @@ import NewsModal from './NewsModal';
 import * as sanitizeModule from '../utils/sanitizeHtml';
 import { setupTestDatabase, teardownTestDatabase } from '../services/database/testHelpers.js';
 
-vi.mock('../services/articleScraper', () => ({
-    scrapeArticle: vi.fn(() => Promise.resolve(null))
-}));
+vi.mock('../services/articleScraper', async (importOriginal) => {
+    const actual = await importOriginal();
+    return {
+        ...actual,
+        scrapeArticle: vi.fn(() => Promise.resolve(null))
+    };
+});
 
 vi.mock('../services/offlineStorage', () => ({
     isArticleSaved: vi.fn(() => Promise.resolve(false)),

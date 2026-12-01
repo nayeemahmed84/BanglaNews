@@ -343,11 +343,35 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
     const descriptionStyle = { fontSize: fontSize + 'px', lineHeight: 1.9 };
     const displayContentHtml = fullContentHtml || news.contentHtml || null;
+    const articleBodyRef = useRef(null);
 
-    const sanitizedMainResult = useMemo(
-        () => sanitizeArticleHtmlResult(displayContentHtml),
-        [displayContentHtml]
-    );
+    const sanitizedMainResult = useMemo(() => {
+        const result = sanitizeArticleHtmlResult(displayContentHtml);
+        if (!result.ok || !result.html) return result;
+        return { ...result, html: cleanArticleDom(result.html) };
+    }, [displayContentHtml]);
+
+    // Hide broken in-article images (and their enclosing <figure>/<figcaption>) if a remote photo fails to load
+    useEffect(() => {
+        const container = articleBodyRef.current;
+        if (!container) return;
+
+        const handleImgError = (event) => {
+            const target = event.target;
+            if (!target || target.tagName !== 'IMG') return;
+            const figure = target.closest('figure');
+            if (figure && container.contains(figure)) {
+                figure.style.display = 'none';
+            } else {
+                target.style.display = 'none';
+            }
+        };
+
+        container.addEventListener('error', handleImgError, true);
+        return () => {
+            container.removeEventListener('error', handleImgError, true);
+        };
+    }, [sanitizedMainResult.html, showRevisions]);
 
     const sanitizedRevisions = useMemo(
         () =>
@@ -478,7 +502,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                             <div className="modal-description" style={descriptionStyle}>
                                 {/* Article Content */}
                                 {!showRevisions ? (
-                                    <div className="modal-article-body" style={{ fontSize: `${fontSize}px` }}>
+                                    <div ref={articleBodyRef} className="modal-article-body" style={{ fontSize: `${fontSize}px` }}>
                                         {displayContentHtml ? (
                                             sanitizedMainResult.ok && sanitizedMainResult.html ? (
                                                 <div dangerouslySetInnerHTML={{ __html: sanitizedMainResult.html }} />
@@ -539,53 +563,63 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
                         <div className="modal-actions">
                             <button
-                                className={`btn-secondary ${isBookmarked ? 'active-bookmark' : ''}`}
+                                type="button"
+                                className={`modal-action-btn ${isBookmarked ? 'is-bookmarked' : ''}`}
                                 onClick={onToggleBookmark}
                                 title={isBookmarked ? "বুকমার্ক সরান" : "বুকমার্ক করুন"}
                             >
-                                <Bookmark size={18} fill={isBookmarked ? "currentColor" : "none"} />
-                                {isBookmarked ? 'সংরক্ষিত' : 'সংরক্ষণ'}
+                                <Bookmark size={16} strokeWidth={2} fill={isBookmarked ? "currentColor" : "none"} />
+                                <span>{isBookmarked ? 'সংরক্ষিত' : 'সংরক্ষণ'}</span>
                             </button>
 
                             {news.revisions?.length > 0 && (
                                 <button
-                                    className={`action-btn ${showRevisions ? 'active' : ''}`}
+                                    type="button"
+                                    className={`modal-action-btn ${showRevisions ? 'is-revisions-active' : ''}`}
                                     onClick={() => setShowRevisions(!showRevisions)}
                                     title="পূর্ববর্তী সংস্করণগুলো দেখুন"
                                 >
-                                    <History size={20} />
+                                    <History size={16} strokeWidth={2} />
                                     <span>পূর্বের ভার্সন ({news.revisions.length})</span>
                                 </button>
                             )}
 
                             <button
-                                className={`action-btn ${savedOffline ? 'active' : ''}`}
+                                type="button"
+                                className={`modal-action-btn ${savedOffline ? 'is-offline-saved' : ''}`}
                                 onClick={toggleOffline}
                                 title={savedOffline ? "অফলাইন থেকে সরান" : "অফলাইনে সেভ করুন"}
                             >
-                                <div className={`offline-icon ${savedOffline ? 'saved' : ''}`}>
-                                    {savedOffline ? <WifiOff size={20} /> : <Wifi size={20} />}
-                                </div>
+                                {savedOffline ? <WifiOff size={16} strokeWidth={2} /> : <Wifi size={16} strokeWidth={2} />}
                                 <span>{savedOffline ? 'অফলাইনে আছে' : 'অফলাইন সেভ'}</span>
                             </button>
 
-                            <button className="action-btn" onClick={() => setShowShareCard(true)}>
-                                <Image size={18} />
-                                ফটো কার্ড
-                            </button>
                             <button
-                                className="btn-primary"
+                                type="button"
+                                className="modal-action-btn modal-action-photo"
+                                onClick={() => setShowShareCard(true)}
+                            >
+                                <Image size={16} strokeWidth={2} />
+                                <span>ফটো কার্ড</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                className="modal-action-btn"
+                                onClick={handleShare}
+                            >
+                                <Share2 size={16} strokeWidth={2} />
+                                <span>শেয়ার</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                className="modal-action-btn modal-action-primary"
                                 onClick={handleExternalLink}
                             >
-                                <ExternalLink size={18} />
-                                মূল সাইট
+                                <ExternalLink size={16} strokeWidth={2} />
+                                <span>মূল সাইট</span>
                             </button>
-                            <button className="btn-secondary" onClick={handleShare}>
-                                <Share2 size={18} />
-                                শেয়ার
-                            </button>
-
-
                         </div>
 
                         <RelatedNews

@@ -375,6 +375,53 @@ describe('articleScraper multi-strategy extraction', () => {
         expect(extracted.best.strategy).toBe('embedded-json');
         expect(extracted.best.content).toContain('সিরাজগঞ্জ শহরে দুর্বৃত্তের ছুরিকাঘাতে');
     });
+
+    it('hydrates lazy <noscript> images inside <figure> and strips orphaned captions when no photo exists', async () => {
+        const para = 'মামলার এজাহারে অভিযোগকারী অভিনেত্রী উল্লেখ করেছেন, দীর্ঘদিন ধরে নানা প্রতিশ্রুতি দিয়ে প্রতারণা করা হয়েছে এবং পরবর্তীতে আইনি পদক্ষেপ নেওয়া হয়েছে। '.repeat(2);
+        const html = `
+        <html>
+          <head>
+            <meta property="og:image" content="https://cdn.example.com/lead.jpg" />
+          </head>
+          <body>
+            <article class="article-content">
+              <p>${para}</p>
+              <figure>
+                <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" />
+                <noscript><img src="https://cdn.example.com/real-photo.jpg" alt="Real Photo" /></noscript>
+                <figcaption>সঠিক ছবি<br>ছবি: সংগৃহীত</figcaption>
+              </figure>
+              <figure>
+                <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" />
+                <figcaption>মুশফিক আর ফারহান<br>ছবি: ফেসবুক</figcaption>
+              </figure>
+              <p>${para}</p>
+            </article>
+          </body>
+        </html>`;
+
+        const extracted = await extractArticleFromHtml(html, 'https://example.com/story/1', 'custom-site');
+        expect(extracted?.best).toBeTruthy();
+        // The <noscript>-backed figure should keep its hydrated photo and caption
+        expect(extracted.best.contentHtml).toContain('https://cdn.example.com/real-photo.jpg');
+        expect(extracted.best.contentHtml).toContain('সঠিক ছবি');
+        // The imageless figure should be stripped completely so no orphan caption remains
+        expect(extracted.best.contentHtml).not.toContain('মুশফিক আর ফারহান');
+        expect(extracted.best.contentHtml).not.toContain('ছবি: ফেসবুক');
+    });
+
+    it('cleanArticleDom removes orphaned figure/figcaption and standalone photo credit lines without images', () => {
+        const dirty = `
+            <figure><figcaption><p>মুশফিক আর ফারহান</p><p>ছবি: ফেসবুক</p></figcaption></figure>
+            <div>মুশফিক আর ফারহান</div>
+            <div>ছবি: ফেসবুক</div>
+            <p>মামলার এজাহারে অভিযোগকারী অভিনেত্রী বিস্তারিত উল্লেখ করেছেন।</p>
+        `;
+        const cleaned = cleanArticleDom(dirty);
+        expect(cleaned).not.toContain('মুশফিক আর ফারহান');
+        expect(cleaned).not.toContain('ছবি: ফেসবুক');
+        expect(cleaned).toContain('মামলার এজাহারে অভিযোগকারী অভিনেত্রী');
+    });
 });
 
 describe('imageScraper enhanced extraction', () => {

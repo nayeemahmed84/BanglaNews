@@ -550,13 +550,14 @@ const extractDomSelectorArticle = (html, url, sourceId) => {
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
 
+    // Hydrate lazy-loaded & <noscript> images before JUNK_SELECTORS removes <noscript>
+    normalizeDomUrlsAndImages(doc, url);
+
     JUNK_SELECTORS.forEach((selector) => {
         doc.querySelectorAll(selector).forEach((el) => el.remove());
     });
     // Also remove top-level h1 to avoid duplicating the modal header
     doc.querySelectorAll('h1').forEach((el) => el.remove());
-
-    normalizeDomUrlsAndImages(doc, url);
 
     const selectors = getSelectorsForRequest(url, sourceId);
     let bestCandidate = null;
@@ -629,6 +630,9 @@ const extractReadabilityArticle = async (html, url) => {
             doc.head.prepend(base);
         }
 
+        // Hydrate lazy-loaded & <noscript> images before safePreClean removes <noscript>
+        normalizeDomUrlsAndImages(doc, url);
+
         // Remove unambiguous chrome/footer/nav/ads before Readability (preserve article sections)
         const safePreClean = [
             'script', 'style', 'noscript', 'iframe', 'footer', 'nav', 'aside', 'header',
@@ -643,8 +647,6 @@ const extractReadabilityArticle = async (html, url) => {
             '.article-share-sidebar', '.article-gear-sidebar', '.details-meta',
         ];
         safePreClean.forEach((s) => doc.querySelectorAll(s).forEach((el) => el.remove()));
-
-        normalizeDomUrlsAndImages(doc, url);
 
         const { Readability } = await import('@mozilla/readability');
         if (!Readability) return null;
@@ -675,8 +677,8 @@ const extractHeuristicArticle = (html, url) => {
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
 
-    JUNK_SELECTORS.forEach((s) => doc.querySelectorAll(s).forEach((el) => el.remove()));
     normalizeDomUrlsAndImages(doc, url);
+    JUNK_SELECTORS.forEach((s) => doc.querySelectorAll(s).forEach((el) => el.remove()));
 
     // Score candidate containers by paragraph text density (penalizing link-heavy nav/sidebars)
     const containers = Array.from(doc.querySelectorAll('article, main, section, div'));
@@ -799,10 +801,25 @@ const deduplicateImages = (html, leadImageUrl, sourceId) => {
         }
     };
 
+    const isPhotoCaptionNode = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.querySelector('img, video, audio, table')) return false;
+        const tag = (el.tagName || '').toUpperCase();
+        const cls = (el.getAttribute('class') || '').toLowerCase();
+        if (tag === 'FIGCAPTION' || /caption|credit|photo-credit|img-cap|css-19g7urm/.test(cls)) {
+            return true;
+        }
+        const txt = normalizeBanglaText(el.textContent);
+        if (!txt || txt.length > 90) return false;
+        return /^(?:ছবি|ফাইল\s*ছবি|প্রতীকী\s*ছবি|সংগৃহীত\s*ছবি|ফাইল\s*ফটো|photo|image|credit|file\s*photo)\s*:?/i.test(txt);
+    };
+
     const leadSig = getImageSignature(leadImageUrl);
     const images = Array.from(doc.querySelectorAll('img'));
 
     images.forEach((img, index) => {
+        if (!doc.body.contains(img)) return;
+
         const src = img.getAttribute('src');
         const dataSrc = img.getAttribute('data-src');
         const srcSig = getImageSignature(src);
@@ -816,20 +833,17 @@ const deduplicateImages = (html, leadImageUrl, sourceId) => {
             (index === 0 && leadSig && srcSig.length > 20 && leadSig.includes(srcSig.slice(0, 20)));
 
         if (isMatch) {
-            const parent = img.closest('figure, .image-container, .wp-block-image, .css-1qn0xuy');
+            const parent = img.closest('figure, picture, .image-container, .wp-block-image, .css-1qn0xuy, .story-element-image');
             if (parent && parent.classList.contains('qt-figure') && index > 0) {
                 return;
             }
 
-            if (parent) {
-                const next = parent.nextElementSibling;
-                if (next && (next.classList.contains('css-19g7urm') || next.querySelector('.css-19g7urm'))) {
-                    next.remove();
-                }
-                parent.remove();
-            } else {
-                img.remove();
+            const target = parent || img;
+            const next = target.nextElementSibling;
+            if (next && (next.classList.contains('css-19g7urm') || next.querySelector('.css-19g7urm') || isPhotoCaptionNode(next))) {
+                next.remove();
             }
+            target.remove();
             modified = true;
         }
     });
@@ -1079,7 +1093,66 @@ export const cleanArticleDom = (html) => {
         }
     }
 
-    // 6. Final sweep of empty wrapper elements
+    // 6. Remove broken/empty <img> tags, orphaned <figure>/<figcaption> without media,
+    //    and standalone "ছবি: ..." / "Photo: ..." credit lines that have no photo above them
+    Array.from(root.querySelectorAll('img')).forEach((img) => {
+        const src = (img.getAttribute('src') || '').trim();
+        const srcset = (img.getAttribute('srcset') || '').trim();
+        if ((!src && !srcset) || src.startsWith('data:')) {
+            img.remove();
+        }
+    });
+
+    Array.from(root.querySelectorAll('figure')).forEach((fig) => {
+        if (!root.contains(fig)) return;
+        const hasMedia = Boolean(fig.querySelector('img[src], img[srcset], video, audio, table'));
+        if (!hasMedia) {
+            const parent = fig.parentElement;
+            fig.remove();
+            removeIfEmptyWrapper(parent, root);
+        }
+    });
+
+    Array.from(root.querySelectorAll('figcaption')).forEach((cap) => {
+        if (!root.contains(cap)) return;
+        const fig = cap.closest('figure');
+        if (!fig || !fig.querySelector('img[src], img[srcset], video, audio')) {
+            const parent = cap.parentElement;
+            cap.remove();
+            removeIfEmptyWrapper(parent, root);
+        }
+    });
+
+    const ORPHAN_PHOTO_CREDIT_REGEX = /^(?:ছবি\s*:\s*\S|ফাইল\s*ছবি|প্রতীকী\s*ছবি|সংগৃহীত\s*ছবি|ফাইল\s*ফটো|(?:photo|image|picture)\s*:\s*\S|file\s*photo)/i;
+    Array.from(root.querySelectorAll('p, div, span')).forEach((el) => {
+        if (!root.contains(el)) return;
+        if (el.querySelector('img, video, audio, table, p, figure')) return;
+        const text = normalizeBanglaText(el.textContent);
+        if (!text || text.length > 90 || !ORPHAN_PHOTO_CREDIT_REGEX.test(text)) return;
+
+        // Keep if inside a <figure> with an image, or immediately preceded by a <figure>/<img>
+        if (el.closest('figure')?.querySelector('img[src], img[srcset]')) return;
+        const prev = el.previousElementSibling;
+        const prevHasImg = Boolean(prev && (prev.tagName === 'IMG' || prev.tagName === 'FIGURE' || prev.querySelector('img[src], img[srcset]')));
+        if (prevHasImg) return;
+
+        // If the immediately preceding sibling is a short non-sentence caption label (e.g. person's name right above "ছবি: ফেসবুক"),
+        // and IT also has no photo above it, remove that orphaned label too.
+        if (prev && !prev.querySelector('img, video, audio, table, p, figure')) {
+            const prevText = normalizeBanglaText(prev.textContent);
+            const prevPrev = prev.previousElementSibling;
+            const prevPrevHasImg = Boolean(prevPrev && (prevPrev.tagName === 'IMG' || prevPrev.tagName === 'FIGURE' || prevPrev.querySelector('img[src], img[srcset]')));
+            if (prevText && prevText.length <= 60 && !/[।.?!]$/.test(prevText) && !prevPrevHasImg) {
+                prev.remove();
+            }
+        }
+
+        const parent = el.parentElement;
+        el.remove();
+        removeIfEmptyWrapper(parent, root);
+    });
+
+    // 7. Final sweep of empty wrapper elements
     Array.from(root.querySelectorAll('p, div, figure, section, span')).forEach((el) => {
         if (!root.contains(el)) return;
         if (!normalizeBanglaText(el.textContent) && !el.querySelector('img, video, audio, table, br')) {
@@ -1128,11 +1201,9 @@ export const extractArticleFromHtml = async (html, url, sourceId) => {
     const winner = validCandidates[0];
 
     const leadImage = meta.leadImage || winner.image || null;
-    const cleanedHtml = cleanArticleDom(winner.contentHtml);
-    const processedHtml = deduplicateImages(
-        postProcessContent(cleanedHtml, sourceId),
-        leadImage,
-        sourceId
+    const deduplicatedHtml = deduplicateImages(winner.contentHtml, leadImage, sourceId);
+    const processedHtml = cleanArticleDom(
+        postProcessContent(deduplicatedHtml, sourceId)
     );
     const cleanText = stripTags(processedHtml) || winner.content;
 
