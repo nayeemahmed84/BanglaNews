@@ -978,14 +978,18 @@ const TRAILING_CUTOFF_REGEX = new RegExp(
         'সংশ্লিষ্ট\\s*(?:বিষ\u09DF|সংবাদ|খবর)',
         'আর[োও]\\s*(?:সংবাদ|খবর)',
         'অন্যান্য\\s*খবর',
+        'আর[োও]\\s*ভিডিও',
         'অ্যাপ\\s*ডাউনলোড\\s*করুন',
         'ফলো\\s*করুন',
         'ট্যাগ(?:সমূহ)?',
-        'related\\s*(?:news|topics|articles|stories)',
+        'মন্তব্য(?:সমূহ)?',
+        'related\\s*(?:news|topics|articles|stories|videos?)',
         'most\\s*read',
         'popular\\s*news',
         'latest\\s*news',
         'tags?',
+        'comments?',
+        'leave\\s*a\\s*comment',
     ].join('|') +
     ')\\s*:?$',
     'i'
@@ -994,7 +998,7 @@ const TRAILING_CUTOFF_REGEX = new RegExp(
 const SOURCE_FOOTER_REGEX = /^(?:source|সূত্র)\s*:\s*https?:\/\//i;
 
 // Inline or trailing "Read More" block headings
-const READ_MORE_HEADING_REGEX = /^(?:আর[োও]\s*প\u09DCুন|এছা\u09DCাও\s*প\u09DCুন|আর[োও]\s*জানুন|এই\s*বিষ\u09DFে\s*আর[োও]\s*প\u09DCুন|read\s*more|also\s*read)\s*:?$/i;
+const READ_MORE_HEADING_REGEX = /^(?:আর[োও]\s*প\u09DCুন|এছা\u09DCাও\s*প\u09DCুন|আর[োও]\s*জানুন|আর[োও]\s*দেখুন|এই\s*বিষ\u09DFে\s*আর[োও]\s*প\u09DCুন|read\s*(?:more|also)|also\s*read|see\s*also)\s*:?$/i;
 
 // Leading duplicate metadata lines (only checked at the very top of the extracted article)
 const LEADING_META_REGEX = /^(?:(?:প্রকাশিত|প্রকাশ|আপডেট|হালনাগাদ|published|updated)\s*:|(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|প্রতিনিধি)(?:\s*\|\|.*)?$|(?:ফাইল\s*ছবি|প্রতীকী\s*ছবি|সংগৃহীত\s*ছবি|ছবি\s*:\s*সংগৃহীত|ফাইল\s*ফটো)\.?$)/i;

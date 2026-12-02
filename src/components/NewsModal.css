@@ -311,6 +311,15 @@
     line-height: 1.8;
 }
 
+.modal-description h3.article-subheading {
+    font-size: 1.12em;
+    font-weight: 700;
+    line-height: 1.45;
+    margin: 1.35em 0 0.55em;
+    color: var(--text-main);
+    letter-spacing: -0.01em;
+}
+
 .modal-description h2,
 .modal-description h3,
 .modal-description h4 {

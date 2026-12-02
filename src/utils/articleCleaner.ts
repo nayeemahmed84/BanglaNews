@@ -31,15 +31,28 @@ export const normalizeBanglaText = (str: unknown): string =>
 export const stripHtmlTags = (html: unknown): string =>
     normalizeBanglaText(String(html || '').replace(/<[^>]+>/g, ' '));
 
+const BANGLA_MONTHS_REGEX = /(?:জানুয়া?রি|জানু|ফেব্রুয়া?রি|ফেব্রু|মার্চ|এপ্রিল|মে|জুন|জুলাই|আগস্ট|সেপ্টেম্বর|অক্টোবর|নভেম্বর|ডিসেম্বর|বৈশাখ|জ্যৈষ্ঠ|আষাঢ়|শ্রাবণ|ভাদ্র|আশ্বিন|কার্তিক|অগ্রহায়ণ|পৌষ|মাঘ|ফাল্গুন|চৈত্র)/g;
+const ENGLISH_MONTHS_REGEX = /\b(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b/gi;
+const WEEKDAYS_REGEX = /(?:শনিবার|রবিবার|সোমবার|মঙ্গলবার|বুধবার|বৃহস্পতিবার|শুক্রবার|\b(?:saturday|sunday|monday|tuesday|wednesday|thursday|friday|sat|sun|mon|tue|wed|thu|fri)\b)/gi;
+
 /**
  * Deterministic 64-bit hex fingerprint (double FNV-1a) for cross-article boilerplate detection.
- * Strips digits & punctuation so "© ২০২৫ ..." and "© ২০২৬ ..." produce the same fingerprint.
+ * Normalizes digits, dates, months, weekdays, URLs, emails, and handles so rotating
+ * timestamps ("প্রকাশিত: ০২ ডিসেম্বর ২০২৬" vs "প্রকাশিত: ০৫ জানুয়ারি ২০২৭") and copyright
+ * banners produce the exact same fingerprint across articles.
  */
 export const hashArticleBlock = (rawText: unknown): string => {
     const canonical = normalizeBanglaText(rawText)
         .toLowerCase()
+        .replace(/https?:\/\/\S+|www\.\S+/gi, ' #url# ')
+        .replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, ' #email# ')
+        .replace(/@[a-z0-9_]{2,}/gi, ' #handle# ')
+        .replace(BANGLA_MONTHS_REGEX, ' #month# ')
+        .replace(ENGLISH_MONTHS_REGEX, ' #month# ')
+        .replace(WEEKDAYS_REGEX, ' #day# ')
         .replace(/[0-9০-৯]+/g, '#')
         .replace(/[^\u0980-\u09FFa-z#]+/g, ' ')
+        .replace(/\s+/g, ' ')
         .trim();
 
     if (canonical.length < 18) return '';
@@ -111,15 +124,33 @@ const IMPRINT_AND_MASTHEAD_SIGNALS = [
     // Social, app download & engagement CTAs
     { weight: 3, regex: /অ্যাপ\s*ডাউনলোড\s*করুন|download\s*(?:our|the)\s*app/i },
     { weight: 3, regex: /(?:ইউটিউব\s*চ্যানেল\s*সাবস্ক্রাইব|subscribe\s*to\s*our\s*(?:youtube\s*)?channel)/i },
-    { weight: 3, regex: /(?:হোয়াটসঅ্যাপ\s*চ্যানেল|whatsapp\s*channel|গুগল\s*নিউজে\s*ফলো\s*করুন|follow\s*us\s*on\s*google\s*news)/i },
-    { weight: 2.5, regex: /(?:সর্বশেষ\s*খবর\s*পেতে\s*(?:ফলো|লাইক|যুক্ত)|ফেসবুক\s*পেজে\s*লাইক|এই\s*খবরটি\s*শেয়ার\s*করুন|কম\s*ডেটা\s*ব্যবহার\s*করতে)/i },
-    { weight: 2, regex: /(?:নিউজলেটার\s*সাবস্ক্রাইব|sign\s*up\s*for\s*(?:our\s*)?newsletter)/i },
+    { weight: 3, regex: /(?:হোয়াটসঅ্যাপ\s*চ্যানেল|whatsapp\s*channel|টেলিগ্রাম\s*চ্যানেল|telegram\s*channel|গুগল\s*নিউজে\s*ফলো\s*করুন|follow\s*us\s*on\s*(?:google\s*news|whatsapp|facebook|instagram|telegram|twitter|x))/i },
+    { weight: 2.5, regex: /(?:সর্বশেষ\s*খবর\s*পেতে\s*(?:ফলো|লাইক|যুক্ত)|ফেসবুক\s*পেজে\s*লাইক|এই\s*খবরটি\s*শেয়ার\s*করুন|কম\s*ডেটা\s*ব্যবহার\s*করতে|ইনস্টাগ্রামে\s*ফলো)/i },
+    { weight: 2.5, regex: /(?:নিউজলেটার\s*সাবস্ক্রাইব|sign\s*up\s*for\s*(?:our\s*)?newsletter|subscribe\s*to\s*(?:our\s*)?newsletter)/i },
+
+    // Paywall, subscription, login, comment & cookie/consent chrome
+    { weight: 3, regex: /(?:প\u09DCতে\s*সাবস্ক্রাইব|ফ্রি\s*রেজিস্ট্রেশন|সাবস্ক্রাইব\s*করুন\s*$|subscribe\s*to\s*(?:read|continue)|already\s*a\s*subscriber|unlock\s*full\s*access|support\s*independent\s*journalism|create\s*a\s*free\s*account)/i },
+    { weight: 3, regex: /(?:কুকিজ\s*ব্যবহার|we\s*use\s*cookies|accept\s*(?:all\s*)?cookies|cookie\s*policy|enable\s*javascript|your\s*browser\s*does\s*not\s*support)/i },
+    { weight: 2.5, regex: /(?:মন্তব্য\s*(?:করুন|লিখুন|দিন)|কোনো\s*মন্তব্য\s*নেই|মন্তব্য\s*করতে\s*লগইন|leave\s*a\s*comment|be\s*the\s*first\s*to\s*comment|login\s*to\s*comment|sign\s*in\s*to\s*(?:comment|continue))/i },
+    { weight: 2.5, regex: /(?:শেয়ার\s*করুন|লিংক\s*কপি|কপি\s*লিংক|প্রিন্ট\s*করুন|ফন্ট\s*সাইজ|share\s*this\s*(?:article|story|post)|copy\s*link|print\s*this\s*(?:article|page))/i },
+
+    // Editorial disclaimers & syndication notices
+    { weight: 2.5, regex: /(?:this\s*article\s*was\s*originally\s*published|republished\s*from|with\s*inputs\s*from\s*(?:agencies|pti|ani|reuters|afp|ap))/i },
 ];
 
 const PHONE_NUMBER_REGEX = /(?:\+?\s*[৮8]{2}\s*[০0]?\s*[১২৩৪৫৬৭৮৯1-9][\s\-০-৯0-9]{6,13}|(?:^|[^\d০-৯])[০0][১1][৩-৯3-9][\s\-]?[০-৯0-9]{4}[\s\-]?[০-৯0-9]{4}(?:[^\d০-৯]|$))/g;
 const ADDRESS_MARKER_REGEX = /(?:সিটি\s*কমপ্লেক্স|রহিম\s*স্কয়ার|সার্কুলার\s*রোড|প্রিন্টিং\s*প্রেস|মতিঝিল|কাওরান\s*বাজার|কারওয়ান\s*বাজার|বসুন্ধরা\s*আবাসিক|সেগুনবাগিচা|নিউমার্কেট|বাণিজ্যিক\s*এলাকা|ঢাকা[\s\-–]*[১০-৯10-9]{4})/gi;
-const SHORT_CREDIT_LINE_REGEX = /^(?:(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|ক্রীড়া\s*প্রতিবেদক|বিনোদন\s*ডেস্ক|আন্তর্জাতিক\s*ডেস্ক)(?:\s*[,।|–-]\s*[\u0980-\u09FF\w.\s]{0,30})?$|[\u0980-\u09FF]{1,5}\s*\/\s*[\u0980-\u09FF]{1,5}(?:\s*\/\s*[\u0980-\u09FF]{1,5})?$|প্রকাশ(?:িত)?\s*:\s*[০-৯0-9\s,:\-–/]+$|আপডেট\s*:\s*[০-৯0-9\s,:\-–/]+$)/i;
+const SHORT_CREDIT_LINE_REGEX = /^(?:(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|ক্রীড়া\s*প্রতিবেদক|বিনোদন\s*ডেস্ক|আন্তর্জাতিক\s*ডেস্ক|ব্যুরো\s*প্রধান|জেলা\s*প্রতিনিধি|উপজেলা\s*প্রতিনিধি|staff\s*correspondent|staff\s*reporter|online\s*desk|news\s*desk|sports\s*desk|entertainment\s*desk|special\s*correspondent)(?:\s*[,।|–-]\s*[\u0980-\u09FF\w.\s]{0,30})?$|[\u0980-\u09FF]{1,5}\s*\/\s*[\u0980-\u09FF]{1,5}(?:\s*\/\s*[\u0980-\u09FF]{1,5})?$|প্রকাশ(?:িত)?\s*:\s*[\u0980-\u09FF০-৯0-9\s,:\-–/|]+$|আপডেট\s*:\s*[\u0980-\u09FF০-৯0-9\s,:\-–/|]+$|হালনাগাদ\s*:\s*[\u0980-\u09FF০-৯0-9\s,:\-–/|]+$|(?:published|updated|last\s*updated)\s*:\s*[\w\s,:\-–/|]+$)/i;
 const STANDALONE_AD_LABEL_REGEX = /^(?:[\[\(\-–—•|]*\s*)?(?:বিজ্ঞাপন|advertisement|sponsored(?:\s+content)?|স্পন্সরড|ads?)(?:\s*[:\-–—•|\]\)]*)?$/i;
+
+// Single-paragraph inline "Read More: [Headline]" / "Also read: ..." / "Related: ..." cards
+const STANDALONE_READ_MORE_LINE_REGEX = /^(?:আর[োও]\s*প\u09DCুন|এছা\u09DCাও\s*প\u09DCুন|আর[োও]\s*জানুন|আর[োও]\s*দেখুন|সম্পর্কিত\s*(?:সংবাদ|খবর)|সংশ্লিষ্ট\s*(?:সংবাদ|খবর)|read\s*(?:more|also)|also\s*read|see\s*also|related\s*(?:news|story|article|post)?|watch\s*(?:also|more|video|live))\s*[:\-–—]\s*\S+/i;
+
+// Social embed placeholders, loading stubs & reading-time/view-count metadata pills
+const EMBED_OR_UI_STUB_REGEX = /^(?:view\s*this\s*post\s*on\s*(?:instagram|facebook|x|twitter|threads)|loading\.{0,3}|লোড\s*হচ্ছে\.{0,3}|ভিডিও\s*দেখুন|আর[োও]\s*ভিডিও|ফটো\s*গ্যালারি|লাইভ\s*দেখুন|watch\s*(?:video|live)|photo\s*gallery|related\s*video|প\u09DCতে\s*সম\u09DF\s*লাগবে\s*[০-৯0-9]+\s*মিনিট|[০-৯0-9]+\s*মিনিট\s*প\u09DCা|[০-৯0-9]+\s*min(?:ute)?s?\s*read|[০-৯0-9.,kKmM]+\s*(?:views|বার\s*পঠিত)|(?:ট্যাগ|বিষ\u09DF|বিভাগ|tags?|topics?|category|filed\s*under)\s*:\s*\S.{0,120})$/i;
+
+// Breadcrumb or pipe-delimited navigation bars (e.g. "প্রচ্ছদ > জাতীয় > শিক্ষা", "Home / News / Tech")
+const BREADCRUMB_OR_NAV_REGEX = /^(?:[\u0980-\u09FFa-zA-Z0-9\s-]{2,28}(?:\s*(?:>|»|›|\||\/)\s*[\u0980-\u09FFa-zA-Z0-9\s-]{2,28}){2,})$/;
 
 // Positive journalistic prose signals (attribution verbs, reporting phrases, quoted speech)
 const JOURNALISTIC_VERB_REGEX = /(?:বলেন|জানান|জানিয়েছেন|উল্লেখ\s*করেন|বলা\s*হয়|জানা\s*গেছে|অভিযোগ\s*করেন|দাবি\s*করেন|নিশ্চিত\s*করেছেন|জানানো\s*হয়েছে|ঘোষণা\s*করেছেন|ব্যাখ্যা\s*করেন|জানিয়েছে|হয়েছে|করেছে|করেন|রয়েছে|said|told|reported|according\s+to|stated|announced|confirmed)/i;
@@ -248,6 +279,34 @@ export const classifyTextBlock = (
         };
     }
 
+    // Standalone mid-article "আরও পড়ুন: [Headline]" / "Read also: [Headline]" cards
+    if (text.length <= 220 && STANDALONE_READ_MORE_LINE_REGEX.test(text)) {
+        return {
+            score: 4.2,
+            proseScore: 0,
+            isBoilerplate: true,
+            isSuspect: true,
+            reasons: ['inline-read-more-card'],
+        };
+    }
+
+    // Social embed placeholders, loading stubs & reading-time/tag pills
+    if (text.length <= 160 && EMBED_OR_UI_STUB_REGEX.test(text)) {
+        return {
+            score: 4.0,
+            proseScore: 0,
+            isBoilerplate: true,
+            isSuspect: true,
+            reasons: ['embed-or-ui-stub'],
+        };
+    }
+
+    // Breadcrumb or pipe-delimited navigation bars
+    if (text.length <= 120 && BREADCRUMB_OR_NAV_REGEX.test(text) && !/[।?!]$/.test(text)) {
+        score += position === 'edge' ? 3.5 : 2.5;
+        reasons.push('breadcrumb-or-nav');
+    }
+
     // 1. Semantic pattern hits
     let signalHits = 0;
     for (const { weight, regex } of IMPRINT_AND_MASTHEAD_SIGNALS) {
@@ -284,7 +343,7 @@ export const classifyTextBlock = (
     }
 
     // Short standalone reporter/desk/initials credit at top or bottom
-    if (text.length <= 75 && SHORT_CREDIT_LINE_REGEX.test(text)) {
+    if (text.length <= 95 && SHORT_CREDIT_LINE_REGEX.test(text)) {
         score += position === 'middle' ? 1.5 : 3.2;
         reasons.push('credit-line');
     }
@@ -297,7 +356,7 @@ export const classifyTextBlock = (
 
     const proseScore = scoreJournalisticProse(text, { linkRatio, dominantScript });
 
-    // Guard: Long narrative prose (> 350 chars with multiple normal sentences and only 1 weak hit)
+    // Guard 1: Long narrative prose (> 350 chars with multiple normal sentences and only weak hits)
     // should not be misclassified as boilerplate unless it has overwhelming signals.
     const sentenceCount = (text.match(/[।.?!](?:\s|$)/g) || []).length;
     if (text.length > 360 && sentenceCount >= 3 && score < 5) {
@@ -305,6 +364,20 @@ export const classifyTextBlock = (
         reasons.push('long-prose-guard');
     }
 
+    // Guard 2: Strong journalistic prose (reporting verbs + quotes/multi-sentence narrative)
+    // protects genuine reporting about editors, newspapers, helplines, or social platforms.
+    if (proseScore >= 5.5 && score > 0 && score < 5.0 && linkRatio < 0.35) {
+        score -= 1.5;
+        reasons.push('strong-prose-protection');
+    }
+
+    // Boost: Zero-prose edge blocks that already tripped a suspect signal are almost always chrome
+    if (position === 'edge' && proseScore === 0 && score >= 1.5 && text.length < 110) {
+        score += 1.0;
+        reasons.push('zero-prose-edge-boost');
+    }
+
+    score = Math.max(0, Number(score.toFixed(2)));
     const threshold = position === 'middle' ? 3.0 : 2.5;
     return {
         score,
@@ -352,7 +425,7 @@ export const isFooterOrBoilerplate = (
             const cur = results[i];
             const prevBp = i > 0 && results[i - 1].isBoilerplate;
             const nextBp = i < results.length - 1 && results[i + 1].isBoilerplate;
-            const effectiveBp = cur.isBoilerplate || (cur.isSuspect && (prevBp || nextBp));
+            const effectiveBp = cur.isBoilerplate || (cur.isSuspect && cur.proseScore < 4.5 && (prevBp || nextBp));
             totalChars += cur.chunk.length;
             if (effectiveBp) boilerplateChars += cur.chunk.length;
         }
@@ -418,13 +491,14 @@ export const stripBoilerplateBlocksFromRoot = (
         }
     }
 
-    // Cluster reinforcement: suspect blocks adjacent to confirmed boilerplate are also pruned
+    // Cluster reinforcement: suspect non-prose blocks adjacent to confirmed boilerplate are also pruned,
+    // while strong journalistic prose blocks (proseScore >= 4.5) are protected from neighbor spillover.
     let changed = true;
     while (changed) {
         changed = false;
         for (let i = 0; i < evaluated.length; i++) {
             if (toRemove.has(i)) continue;
-            if (!evaluated[i].isSuspect) continue;
+            if (!evaluated[i].isSuspect || evaluated[i].proseScore >= 4.5) continue;
             if (toRemove.has(i - 1) || toRemove.has(i + 1)) {
                 toRemove.add(i);
                 changed = true;
@@ -521,6 +595,28 @@ export const trimToMainProseIsland = (root: Element | null | undefined): void =>
             b.el.remove();
         }
     }
+
+    // Trim dangling trailing headings (e.g. an orphan <h3> left behind after a related-news list was removed)
+    const stripDanglingTrailingHeadings = () => {
+        let removed = true;
+        while (removed) {
+            removed = false;
+            const lastEl = root.lastElementChild;
+            if (!lastEl) break;
+            if (/^H[1-6]$/.test(lastEl.tagName)) {
+                lastEl.remove();
+                removed = true;
+            } else if (
+                (lastEl.tagName === 'DIV' || lastEl.tagName === 'SECTION') &&
+                !lastEl.querySelector('p, img, video, audio, table, blockquote, ul, ol') &&
+                lastEl.querySelector('h1, h2, h3, h4, h5, h6')
+            ) {
+                lastEl.remove();
+                removed = true;
+            }
+        }
+    };
+    stripDanglingTrailingHeadings();
 };
 
 // --- Title-Echo & Duplicate Paragraph Deduplication ---
@@ -553,7 +649,9 @@ const computeTokenOverlap = (setA: Set<string>, setB: Set<string>): { jaccard: n
 /**
  * Removes:
  * 1. Leading blocks that echo the article title (already shown in the modal header)
- * 2. Repeated / near-identical paragraphs (>= 85% token overlap) inside the same article
+ * 2. Repeated / near-identical paragraphs (>= 85% Jaccard) AND truncated/subset
+ *    duplicates (>= 92% containment, always keeping the fuller paragraph)
+ * 3. Consecutive duplicate headings
  */
 export const deduplicateBlocksInRoot = (
     root: Element | null | undefined,
@@ -572,18 +670,30 @@ export const deduplicateBlocksInRoot = (
             return !hasNested;
         });
 
-    const seenProseTokens: Set<string>[] = [];
+    const seenProse: Array<{ el: Element; text: string; tokens: Set<string> }> = [];
+    let lastHeadingNormalized = '';
 
     blocks.forEach((el, idx) => {
         if (!root.contains(el)) return;
         const text = normalizeBanglaText(el.textContent);
         if (text.length < 15) return;
 
+        const isHeading = /^H[1-4]$/.test(el.tagName);
+        if (isHeading) {
+            const normHeading = text.toLowerCase();
+            if (normHeading && normHeading === lastHeadingNormalized) {
+                el.remove();
+                return;
+            }
+            lastHeadingNormalized = normHeading;
+        } else {
+            lastHeadingNormalized = '';
+        }
+
         const tokens = tokenizeForSimilarity(text);
         if (tokens.size < 3) return;
 
         // 1. Check first 3 blocks (or any heading in the first 4) for headline echo
-        const isHeading = /^H[1-4]$/.test(el.tagName);
         if ((idx < 3 || (isHeading && idx < 4)) && title && titleTokens && titleTokens.size >= 3 && text.length <= (title.length * 1.6 + 30)) {
             const { jaccard, containment } = computeTokenOverlap(tokens, titleTokens);
             if (jaccard >= 0.72 || (containment >= 0.85 && tokens.size <= titleTokens.size + 3)) {
@@ -592,41 +702,125 @@ export const deduplicateBlocksInRoot = (
             }
         }
 
-        // 2. Check for duplicate / near-identical paragraphs anywhere in the article
+        // 2. Check for duplicate / near-identical / truncated-subset paragraphs anywhere in the article
         if (text.length >= 45) {
-            for (const prevTokens of seenProseTokens) {
-                const { jaccard } = computeTokenOverlap(tokens, prevTokens);
+            for (let i = 0; i < seenProse.length; i++) {
+                const prev = seenProse[i];
+                if (!root.contains(prev.el)) continue;
+                const { jaccard, containment } = computeTokenOverlap(tokens, prev.tokens);
                 if (jaccard >= 0.85) {
-                    el.remove();
+                    // Keep whichever version is slightly fuller
+                    if (text.length > prev.text.length + 25) {
+                        prev.el.remove();
+                        seenProse[i] = { el, text, tokens };
+                    } else {
+                        el.remove();
+                    }
                     return;
                 }
+                // Truncated/subset duplicate (e.g. RSS lead paragraph echoed verbatim inside full lead)
+                if (containment >= 0.92 && Math.min(tokens.size, prev.tokens.size) >= 6) {
+                    if (text.length > prev.text.length + 20) {
+                        prev.el.remove();
+                        seenProse[i] = { el, text, tokens };
+                        return;
+                    }
+                    if (prev.text.length >= text.length) {
+                        el.remove();
+                        return;
+                    }
+                }
             }
-            seenProseTokens.push(tokens);
+            seenProse.push({ el, text, tokens });
         }
     });
 };
 
-// --- Inline & Trailing Noise Surgery + Dateline Styling ---
+// --- Inline & Trailing Noise Surgery + Dateline Styling + Punctuation Polish ---
 
 const TRAILING_INLINE_NOISE_PATTERNS = [
     // Glued inline "Read More: ..." or video CTA tails at the end of a paragraph
-    /\s*(?:আর[োও]\s*প\u09DCুন|এছা\u09DCাও\s*প\u09DCুন|ভিডিও(?:টি)?\s*দেখতে\s*এখানে\s*ক্লিক\s*করুন)\s*:?.*$/i,
-    // Trailing reporter/editor initials glued to the last sentence (e.g. "/এসএনআর/এএসএম" or "(এসআর/এমএইচ)")
-    /\s*(?:\(\s*[\u0980-\u09FF]{1,5}\s*\/\s*[\u0980-\u09FF]{1,5}(?:\s*\/\s*[\u0980-\u09FF]{1,5})?\s*\)|\/?\s*[\u0980-\u09FF]{1,5}\s*\/\s*[\u0980-\u09FF]{1,5}(?:\s*\/\s*[\u0980-\u09FF]{1,5})?)\s*$/,
-    // Trailing desk signature glued with dash (e.g. "—নিজস্ব প্রতিবেদক", "- অনলাইন ডেস্ক")
-    /\s*[—–-]\s*(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি)\.?\s*$/i,
+    /\s*(?:আর[োও]\s*প\u09DCুন|এছা\u09DCাও\s*প\u09DCুন|ভিডিও(?:টি)?\s*দেখতে\s*এখানে\s*ক্লিক\s*করুন|read\s*(?:more|also)|also\s*read)\s*:?.*$/i,
+    // Trailing reporter/editor initials glued to the last sentence (e.g. "/এসএনআর/এএসএম", "(এসআর/এমএইচ)", "এমএইচ/জেডএইচ")
+    /\s*(?:\(\s*[\u0980-\u09FF]{1,8}\s*\/\s*[\u0980-\u09FF]{1,8}(?:\s*\/\s*[\u0980-\u09FF]{1,8})?\s*\)|\/?\s*[\u0980-\u09FF]{1,8}\s*\/\s*[\u0980-\u09FF]{1,8}(?:\s*\/\s*[\u0980-\u09FF]{1,8})?)\s*$/,
+    // Trailing Bangla/English wire/agency tags (e.g. "(ইউএনবি)", "(বাসস)", "(UNB)", "(BSS)", "— Reuters")
+    /\s*(?:\(\s*(?:ইউএনবি|বাসস|রয়টার্স|এএফপি|এপি|বিবিসি|UNB|BSS|Reuters|AFP|AP|PTI|ANI|BBC)\s*\)|[—–-]\s*(?:ইউএনবি|বাসস|রয়টার্স|এএফপি|এপি|UNB|BSS|Reuters|AFP|AP|PTI|ANI)|\/(?:বাসস|ইউএনবি|বিএসএস))\s*\.?\s*$/i,
+    // Trailing desk signature glued with dash (e.g. "—নিজস্ব প্রতিবেদক", "- অনলাইন ডেস্ক", "— Staff Correspondent")
+    /\s*[—–-]\s*(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|staff\s*correspondent|staff\s*reporter|online\s*desk|news\s*desk)\.?\s*$/i,
 ];
 
-// Redundant desk prefixes at the very start of paragraph 1
-const LEADING_DESK_PREFIX_REGEX = /^(?:(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|ক্রীড়া\s*প্রতিবেদক|বিনোদন\s*ডেস্ক)(?:\s*,\s*[\u0980-\u09FF]+)?\s*[:\-–—|]+\s*)/i;
+// Standalone trailing inline child (e.g. <span>/এসএনআর/এএসএম</span>, <strong>(UNB)</strong>)
+const TRAILING_NOISE_ELEMENT_REGEX = /^(?:(?:\(\s*[\u0980-\u09FF]{1,8}\s*\/\s*[\u0980-\u09FF]{1,8}(?:\s*\/\s*[\u0980-\u09FF]{1,8})?\s*\)|\/?\s*[\u0980-\u09FF]{1,8}\s*\/\s*[\u0980-\u09FF]{1,8}(?:\s*\/\s*[\u0980-\u09FF]{1,8})?)|(?:\(\s*(?:ইউএনবি|বাসস|রয়টার্স|এএফপি|এপি|UNB|BSS|Reuters|AFP|AP)\s*\)|[—–-]?\s*(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|UNB|BSS|Reuters|AFP))\.?)$/i;
 
-// Clean print-style city datelines at the start of paragraph 1
-const CITY_DATELINE_REGEX = /^((?:ঢাকা|চট্টগ্রাম|সিলেট|রাজশাহী|খুলনা|বরিশাল|রংপুর|ময়মনসিংহ|কুমিল্লা|গাজীপুর|নারায়ণগঞ্জ|কক্সবাজার|যশোর|বগুড়া|লন্ডন|ওয়াশিংটন|নিউইয়র্ক|নয়াদিল্লি|কলকাতা|বেইজিং|মস্কো|কিয়েভ|জেনেভা|প্যারিস|টোকিও|দোহা|রিয়াদ|দুবাই)\s*[:\-–—])\s*/i;
+// Redundant desk prefixes at the very start of paragraph 1
+const LEADING_DESK_PREFIX_REGEX = /^(?:(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|ক্রীড়া\s*প্রতিবেদক|বিনোদন\s*ডেস্ক|আন্তর্জাতিক\s*ডেস্ক|staff\s*correspondent|staff\s*reporter|online\s*desk|news\s*desk|sports\s*desk|special\s*correspondent)(?:\s*,\s*[\u0980-\u09FFa-zA-Z\s]{2,25})?\s*[:\-–—|]+\s*)/i;
+
+// Clean print-style Bangla & English city datelines at the start of paragraph 1
+const BANGLA_CITIES = [
+    'ঢাকা', 'চট্টগ্রাম', 'সিলেট', 'রাজশাহী', 'খুলনা', 'বরিশাল', 'রংপুর', 'ময়মনসিংহ',
+    'কুমিল্লা', 'গাজীপুর', 'নারায়ণগঞ্জ', 'কক্সবাজার', 'যশোর', 'বগুড়া', 'নরসিংদী', 'টাঙ্গাইল',
+    'ফরিদপুর', 'দিনাজপুর', 'পাবনা', 'কুষ্টিয়া', 'সাতক্ষীরা', 'নোয়াখালী', 'ফেনী', 'ব্রাহ্মণবাড়িয়া',
+    'চাঁদপুর', 'মৌলভীবাজার', 'হবিগঞ্জ', 'সুনামগঞ্জ', 'পটুয়াখালী', 'ভোলা', 'জামালপুর', 'নেত্রকোনা',
+    'কিশোরগঞ্জ', 'মানিকগঞ্জ', 'মুন্সীগঞ্জ', 'মাদারীপুর', 'শরীয়তপুর', 'জয়পুরহাট', 'নওগাঁ', 'নাটোর',
+    'সিরাজগঞ্জ', 'চাঁপাইনবাবগঞ্জ', 'গাইবান্ধা', 'কুড়িগ্রাম', 'লালমনিরহাট', 'নীলফামারী', 'ঠাকুরগাঁও',
+    'পঞ্চগড়', 'বাগেরহাট', 'চুয়াডাঙ্গা', 'ঝিনাইদহ', 'মাগুরা', 'মেহেরপুর', 'নড়াইল', 'বরগুনা',
+    'ঝালকাঠি', 'পিরোজপুর', 'বান্দরবান', 'খাগড়াছড়ি', 'রাঙামাটি', 'লক্ষ্মীপুর', 'শেরপুর', 'গোপালগঞ্জ',
+    'রাজবাড়ী', 'লন্ডন', 'ওয়াশিংটন', 'নিউইয়র্ক', 'নয়াদিল্লি', 'কলকাতা', 'বেইজিং', 'মস্কো',
+    'কিয়েভ', 'জেনেভা', 'প্যারিস', 'টোকিও', 'দোহা', 'রিয়াদ', 'দুবাই', 'কায়রো', 'ইসলামাবাদ', 'ব্যাংকক',
+];
+const ENGLISH_CITIES = [
+    'DHAKA', 'CHATTOGRAM', 'CHITTAGONG', 'SYLHET', 'RAJSHAHI', 'KHULNA', 'BARISHAL',
+    'RANGPUR', 'MYMENSINGH', 'CUMILLA', 'GAZIPUR', 'NARAYANGANJ', 'COX\'S BAZAR',
+    'LONDON', 'WASHINGTON', 'NEW YORK', 'NEW DELHI', 'KOLKATA', 'BEIJING', 'MOSCOW',
+    'KYIV', 'GENEVA', 'PARIS', 'TOKYO', 'DOHA', 'RIYADH', 'DUBAI', 'BRUSSELS', 'CAIRO',
+];
+const CITY_DATELINE_REGEX = new RegExp(
+    `^((?:${BANGLA_CITIES.join('|')}|${ENGLISH_CITIES.join('|')})(?:\\s*,\\s*(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\\.?\\s+\\d{1,2}|\\d{1,2}\\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*))?(?:\\s*\\((?:UNB|BSS|Reuters|AFP|AP|PTI|ANI|বাসস|ইউএনবি)\\))?\\s*[:\\-–—])\\s*`,
+    'i'
+);
+
+/**
+ * Polishes common Bangla/English scraped punctuation spacing issues on a single text node:
+ * - Removes stray spaces before Bangla dari (।), comma, semicolon, ? and !
+ * - Inserts a missing space after Bangla dari (।) when glued to the next letter
+ * - Collapses non-breaking spaces / repeated whitespace
+ */
+export const polishInlinePunctuation = (rawText: string): string => {
+    if (!rawText) return rawText;
+    const hasLeadingSpace = /^\s/.test(rawText);
+    const hasTrailingSpace = /\s$/.test(rawText);
+    let cleaned = rawText
+        .replace(/\u00A0/g, ' ')
+        // Stray space before Bangla dari, comma, semicolon, question/exclamation mark
+        .replace(/\s+([।,;?!])/g, '$1')
+        // Missing space after Bangla dari or comma when glued directly to the next word
+        .replace(/।([\u0980-\u09FFa-zA-Z“‘"'(])/g, '। $1')
+        .replace(/,([\u0980-\u09FF])/g, ', $1')
+        // Collapse repeated spaces
+        .replace(/ {2,}/g, ' ')
+        .trim();
+
+    if (!cleaned) return hasLeadingSpace || hasTrailingSpace ? ' ' : '';
+    return `${hasLeadingSpace ? ' ' : ''}${cleaned}${hasTrailingSpace ? ' ' : ''}`;
+};
+
+const getLastMeaningfulChild = (el: Element): ChildNode | null => {
+    let curr = el.lastChild;
+    while (curr && curr.nodeType === 3 && !(curr.textContent || '').trim()) {
+        const emptyNode = curr;
+        curr = curr.previousSibling;
+        emptyNode.remove();
+    }
+    return curr;
+};
 
 /**
  * Performs surgical inline cleanup inside real news paragraphs without deleting them:
- * - Strips glued trailing reporter initials, desk signatures, and inline "Read More" tails
- * - Strips redundant desk prefixes at paragraph 1 and styles city datelines cleanly
+ * - Strips glued trailing reporter initials, agency tags, desk signatures, and inline "Read More" tails
+ *   (both in plain text nodes AND wrapped inside trailing <span>/<strong>/<em>/<a> nodes)
+ * - Strips redundant desk prefixes at paragraph 1 (even when wrapped in <strong>/<span>)
+ * - Styles Bangla & English city datelines cleanly (idempotently)
+ * - Polishes glued Bangla dari & stray punctuation spacing
  */
 export const cleanInlineNoiseInRoot = (root: Element | null | undefined): void => {
     if (!root) return;
@@ -634,40 +828,124 @@ export const cleanInlineNoiseInRoot = (root: Element | null | undefined): void =
     const paragraphs = Array.from(root.querySelectorAll('p'));
     if (paragraphs.length === 0) return;
 
-    // 1. Clean trailing inline noise on text nodes of paragraphs
+    // 1. Clean trailing inline noise + polish punctuation on paragraphs
     for (const p of paragraphs) {
         if (!root.contains(p)) continue;
-        // Walk from the last child text node backwards
-        const lastNode = p.lastChild;
-        if (lastNode && lastNode.nodeType === 3) {
-            let txt = normalizeBanglaText(lastNode.textContent);
-            let modified = false;
-            for (const pattern of TRAILING_INLINE_NOISE_PATTERNS) {
-                const nextTxt = txt.replace(pattern, '').trim();
-                if (nextTxt !== txt && nextTxt.length >= 15) {
-                    txt = nextTxt;
-                    modified = true;
+
+        // 1a. Remove trailing inline noise elements (e.g. <span>/এসএনআর/এএসএম</span> or <strong>আরও পড়ুন:</strong><a>...</a>)
+        let guard = 0;
+        while (guard++ < 4) {
+            const last = getLastMeaningfulChild(p);
+            if (!last) break;
+
+            if (last.nodeType === 1) {
+                const lastEl = last as Element;
+                if (lastEl.querySelector('img, video, audio')) break;
+                const elText = normalizeBanglaText(lastEl.textContent);
+                const fullText = normalizeBanglaText(p.textContent);
+                if (elText && fullText.length - elText.length >= 20 && TRAILING_NOISE_ELEMENT_REGEX.test(elText)) {
+                    lastEl.remove();
+                    continue;
+                }
+                // Trailing <a> preceded by "আরও পড়ুন:" / "Read more:" inside the same <p>
+                if (lastEl.tagName === 'A' && lastEl.previousSibling) {
+                    const prevText = normalizeBanglaText(lastEl.previousSibling.textContent);
+                    if (/(?:আর[োও]\s*প\u09DCুন|এছা\u09DCাও\s*প\u09DCুন|read\s*(?:more|also)|also\s*read)\s*:?\s*$/i.test(prevText)) {
+                        const prevNode = lastEl.previousSibling;
+                        lastEl.remove();
+                        if (prevNode.nodeType === 3) {
+                            const stripped = normalizeBanglaText(prevNode.textContent)
+                                .replace(/\s*(?:আর[োও]\s*প\u09DCুন|এছা\u09DCাও\s*প\u09DCুন|read\s*(?:more|also)|also\s*read)\s*:?\s*$/i, '')
+                                .trim();
+                            prevNode.textContent = stripped;
+                        } else if (prevNode.nodeType === 1 && prevText.length <= 28) {
+                            (prevNode as Element).remove();
+                        }
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            if (last.nodeType === 3) {
+                let txt = normalizeBanglaText(last.textContent);
+                let modified = false;
+                for (const pattern of TRAILING_INLINE_NOISE_PATTERNS) {
+                    const nextTxt = txt.replace(pattern, '').trim();
+                    const remainingTotal = normalizeBanglaText(p.textContent).length - (txt.length - nextTxt.length);
+                    if (nextTxt !== txt && remainingTotal >= 15) {
+                        txt = nextTxt;
+                        modified = true;
+                    }
+                }
+                if (modified) {
+                    last.textContent = txt;
+                    if (!txt) {
+                        last.remove();
+                        continue;
+                    }
+                }
+                break;
+            }
+            break;
+        }
+
+        // 1b. Polish stray punctuation spacing on direct text nodes (skipping URLs/code)
+        Array.from(p.childNodes).forEach((node) => {
+            if (node.nodeType === 3 && node.textContent && !/https?:\/\//i.test(node.textContent)) {
+                const polished = polishInlinePunctuation(node.textContent);
+                if (polished !== node.textContent) {
+                    node.textContent = polished;
                 }
             }
-            if (modified) {
-                lastNode.textContent = txt;
-            }
-        }
+        });
     }
 
     // 2. Clean leading desk prefix & style city dateline on the first substantive paragraph
     const firstP = paragraphs.find((p) => root.contains(p) && normalizeBanglaText(p.textContent).length >= 40);
-    if (firstP && firstP.firstChild && firstP.firstChild.nodeType === 3) {
-        let leadText = normalizeBanglaText(firstP.firstChild.textContent);
+    if (!firstP) return;
 
-        // Strip redundant desk prefix like "অনলাইন ডেস্ক: "
+    // Skip if already styled with an article-dateline (idempotency guard)
+    if (firstP.querySelector('.article-dateline')) return;
+
+    const trimLeadingEmptyTextNodes = (el: Element): void => {
+        while (el.firstChild && el.firstChild.nodeType === 3 && !(el.firstChild.textContent || '').trim()) {
+            el.firstChild.remove();
+        }
+    };
+
+    // Unwrap leading whitespace text nodes
+    trimLeadingEmptyTextNodes(firstP);
+
+    // Strip leading desk prefix wrapped in <strong>/<b>/<span> (e.g. "<strong>অনলাইন ডেস্ক:</strong> ...")
+    if (firstP.firstChild && firstP.firstChild.nodeType === 1) {
+        const firstEl = firstP.firstChild as Element;
+        if (/^(?:STRONG|B|SPAN|EM|I)$/.test(firstEl.tagName)) {
+            const leadElText = normalizeBanglaText(firstEl.textContent);
+            if (LEADING_DESK_PREFIX_REGEX.test(leadElText + ' ') && normalizeBanglaText(firstP.textContent).length - leadElText.length >= 25) {
+                const remainder = leadElText.replace(LEADING_DESK_PREFIX_REGEX, '').trim();
+                if (!remainder) {
+                    firstEl.remove();
+                    trimLeadingEmptyTextNodes(firstP);
+                } else {
+                    firstEl.textContent = remainder;
+                }
+            }
+        }
+    }
+
+    const leadNode: ChildNode | null = firstP.firstChild;
+    if (leadNode && leadNode.nodeType === 3) {
+        let leadText = normalizeBanglaText(leadNode.textContent);
+
+        // Strip redundant desk prefix like "অনলাইন ডেস্ক: " or "Staff Correspondent: "
         const withoutDesk = leadText.replace(LEADING_DESK_PREFIX_REGEX, '').trim();
         if (withoutDesk !== leadText && withoutDesk.length >= 15) {
             leadText = withoutDesk;
-            firstP.firstChild.textContent = leadText;
+            leadNode.textContent = leadText;
         }
 
-        // Style recognized city dateline (e.g. "ঢাকা: ...") as <strong class="article-dateline">ঢাকা:</strong>
+        // Style recognized city dateline (e.g. "ঢাকা: ..." or "DHAKA, Dec 2 (UNB) – ...") as <strong class="article-dateline">
         const datelineMatch = leadText.match(CITY_DATELINE_REGEX);
         if (datelineMatch && leadText.length > datelineMatch[0].length + 15) {
             const doc = root.ownerDocument;
@@ -675,8 +953,8 @@ export const cleanInlineNoiseInRoot = (root: Element | null | undefined): void =
                 const strong = doc.createElement('strong');
                 strong.className = 'article-dateline';
                 strong.textContent = datelineMatch[1].replace(/\s*[:\-–—]$/, ':');
-                firstP.firstChild.textContent = ' ' + leadText.slice(datelineMatch[0].length).trimStart();
-                firstP.insertBefore(strong, firstP.firstChild);
+                leadNode.textContent = ' ' + leadText.slice(datelineMatch[0].length).trimStart();
+                firstP.insertBefore(strong, leadNode);
             }
         }
     }
@@ -684,7 +962,7 @@ export const cleanInlineNoiseInRoot = (root: Element | null | undefined): void =
 
 // --- Intelligent Sentence Splitting & DOM-Aware Readability Chunking ---
 
-const ABBREVIATION_END_REGEX = /(?:^|\s)(?:ড|মো|মি|প্র|অধ্যা|ইঞ্জি|ব্রি|মে|ক্যা|লে|সে|নং|খ্রি|Dr|Mr|Mrs|Ms|Prof|St|Sr|Jr|Lt|Col|Gen|Rev|No|vs|etc|e\.g|i\.e|U\.S|U\.K)\.$/i;
+const ABBREVIATION_END_REGEX = /(?:^|\s)(?:ড|মো|মি|প্র|অধ্যা|ইঞ্জি|ব্রি|মে|ক্যা|লে|সে|নং|খ্রি|মাও|হা|মু|আ|তাং|পৃ|সা|ব্যা|Dr|Mr|Mrs|Ms|Prof|St|Sr|Jr|Lt|Col|Gen|Rev|No|vs|etc|e\.g|i\.e|U\.S|U\.K|U\.N|S\.A|Jan|Feb|Mar|Apr|Aug|Sep|Sept|Oct|Nov|Dec|Ltd|Inc|Corp|Fig|Vol|Est|[A-Z])\.$/i;
 
 export const splitIntoSentences = (rawText: unknown): string[] => {
     const text = normalizeBanglaText(rawText);
@@ -723,7 +1001,9 @@ export const splitIntoSentences = (rawText: unknown): string[] => {
         }
 
         const nextAfterClosing = text[j] || '';
-        const atBoundary = j >= text.length || /\s/.test(nextAfterClosing);
+        // Bangla dari (।) is an unambiguous sentence terminator even if scraped without a trailing space
+        const isGluedBanglaDari = ch === '।' && /[\u0980-\u09FFa-zA-Z“‘"'(]/.test(nextAfterClosing);
+        const atBoundary = j >= text.length || /\s/.test(nextAfterClosing) || isGluedBanglaDari;
 
         if ((inDoubleQuote || inCurlyDoubleQuote) && current.length < 260) {
             i = j - 1;
@@ -939,15 +1219,39 @@ const splitParagraphNodeDomAware = (p: HTMLParagraphElement, doc: Document): Doc
     return fragment;
 };
 
-const STANDALONE_QUOTE_REGEX = /^(?:“[^”]{50,340}”|‘[^’]{50,340}’)$/;
+const STANDALONE_QUOTE_REGEX = /^(?:“[^”]{50,340}”|‘[^’]{50,340}’|"[^"]{50,340}"|«[^»]{50,340}»)$/;
+
+const isStandaloneBoldSubheading = (p: HTMLParagraphElement): boolean => {
+    if (p.querySelector('a, img, video, audio, br, table, figure')) return false;
+    const text = normalizeBanglaText(p.textContent);
+    if (text.length < 6 || text.length > 85) return false;
+    // Subheadings don't end with full sentence stops (questions like "কেন এই সিদ্ধান্ত?" are allowed)
+    if (/[।.!]$/.test(text)) return false;
+    if (p.classList.contains('article-lead-p') || p.querySelector('.article-dateline')) return false;
+
+    const meaningfulChildren = Array.from(p.childNodes).filter(
+        (n) => !(n.nodeType === 3 && !(n.textContent || '').trim())
+    );
+    if (meaningfulChildren.length !== 1 || meaningfulChildren[0].nodeType !== 1) return false;
+    const onlyEl = meaningfulChildren[0] as Element;
+    if (onlyEl.tagName !== 'STRONG' && onlyEl.tagName !== 'B') return false;
+
+    // Must be followed by a substantive paragraph or list (not dangling at the end)
+    const next = p.nextElementSibling;
+    if (!next) return false;
+    if (!/^(?:P|UL|OL|BLOCKQUOTE|DIV)$/.test(next.tagName)) return false;
+    return normalizeBanglaText(next.textContent).length >= 40;
+};
 
 /**
  * Format cleaned article HTML for optimal readability:
- * 1. Converts `<br><br>` inside `<p>` into separate `<p>` elements.
+ * 0. Promotes leaf prose `<div>` blocks into semantic `<p>` elements.
+ * 1. Converts `<br><br>` and sentence-ending single `<br>` breaks inside `<p>` into separate `<p>` elements.
  * 2. Splits overly long `<p>` walls-of-text (BOTH plain-text AND inline-formatted `<p>` with
  *    `<a>`/`<strong>`/`<em>`) into scannable 2-sentence / ~280-char `<p>` chunks.
- * 3. Promotes standalone direct-quote paragraphs into styled `<blockquote class="article-pullquote">`.
- * 4. Marks the opening lead paragraph with `class="article-lead-p"` for editorial hierarchy.
+ * 3. Promotes standalone bold-only section titles (`<p><strong>...</strong></p>`) into `<h3 class="article-subheading">`.
+ * 4. Promotes standalone direct-quote paragraphs into styled `<blockquote class="article-pullquote">`.
+ * 5. Marks the opening lead paragraph with `class="article-lead-p"` for editorial hierarchy.
  */
 export const formatArticleHtmlForReadability = (html: string): string => {
     if (!html || typeof html !== 'string') return html;
@@ -957,26 +1261,73 @@ export const formatArticleHtmlForReadability = (html: string): string => {
     const root = doc.body;
     if (!root) return html;
 
-    // Step 1: Convert `<br><br>` sequences inside <p> into separate <p> elements
+    // Step 0: Promote leaf prose <div> elements into <p> so wall-of-text div articles get full formatting
+    Array.from(root.querySelectorAll('div')).forEach((div) => {
+        if (!root.contains(div)) return;
+        if (div.closest('blockquote, figure, figcaption, table')) return;
+        if (div.querySelector('p, div, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, table, figure, img, video, audio')) return;
+        const text = normalizeBanglaText(div.textContent);
+        if (text.length >= 80 && /[।.?!]/.test(text)) {
+            const p = doc.createElement('p');
+            while (div.firstChild) {
+                p.appendChild(div.firstChild);
+            }
+            div.replaceWith(p);
+        }
+    });
+
+    // Step 1: Convert `<br><br>` sequences (and sentence-boundary single `<br>`s) inside <p> into separate <p> elements
     Array.from(root.querySelectorAll('p')).forEach((p) => {
         if (!root.contains(p)) return;
         if (p.querySelector('img, video, audio, iframe, table, figure')) return;
-        if (!/<br\s*\/?>\s*<br\s*\/?>/i.test(p.innerHTML)) return;
 
-        const parts = p.innerHTML
-            .split(/(?:<br\s*\/?>\s*){2,}/i)
-            .map((part) => part.trim())
-            .filter((part) => stripHtmlTags(part).length > 0);
+        if (/<br\s*\/?>\s*<br\s*\/?>/i.test(p.innerHTML)) {
+            const parts = p.innerHTML
+                .split(/(?:<br\s*\/?>\s*){2,}/i)
+                .map((part) => part.trim())
+                .filter((part) => stripHtmlTags(part).length > 0);
 
-        if (parts.length <= 1) return;
-
-        const fragment = doc.createDocumentFragment();
-        for (const part of parts) {
-            const newP = doc.createElement('p');
-            newP.innerHTML = part;
-            fragment.appendChild(newP);
+            if (parts.length > 1) {
+                const fragment = doc.createDocumentFragment();
+                for (const part of parts) {
+                    const newP = doc.createElement('p');
+                    newP.innerHTML = part;
+                    fragment.appendChild(newP);
+                }
+                p.replaceWith(fragment);
+                return;
+            }
         }
-        p.replaceWith(fragment);
+
+        // Smart single-<br> paragraph split: only split when segments are substantial sentences
+        if (/<br\s*\/?>/i.test(p.innerHTML)) {
+            const rawParts = p.innerHTML
+                .split(/<br\s*\/?>/i)
+                .map((part) => part.trim())
+                .filter((part) => stripHtmlTags(part).length > 0);
+
+            if (rawParts.length >= 2) {
+                const merged: string[] = [rawParts[0]];
+                for (let i = 1; i < rawParts.length; i++) {
+                    const prevText = stripHtmlTags(merged[merged.length - 1]);
+                    const currText = stripHtmlTags(rawParts[i]);
+                    if (prevText.length >= 45 && currText.length >= 45 && /[।.?!][”"’')\]]*$/.test(prevText)) {
+                        merged.push(rawParts[i]);
+                    } else {
+                        merged[merged.length - 1] += '<br>' + rawParts[i];
+                    }
+                }
+                if (merged.length > 1) {
+                    const fragment = doc.createDocumentFragment();
+                    for (const part of merged) {
+                        const newP = doc.createElement('p');
+                        newP.innerHTML = part;
+                        fragment.appendChild(newP);
+                    }
+                    p.replaceWith(fragment);
+                }
+            }
+        }
     });
 
     // Step 2: Split long wall-of-text <p> elements (DOM-aware — preserves <a>, <strong>, <em>)
@@ -1009,7 +1360,19 @@ export const formatArticleHtmlForReadability = (html: string): string => {
         }
     });
 
-    // Step 3: Promote standalone direct-quote paragraphs into clean pull-quotes
+    // Step 3: Promote standalone bold-only section subheadings into semantic <h3 class="article-subheading">
+    Array.from(root.querySelectorAll('p')).forEach((p, idx) => {
+        if (idx === 0 || !root.contains(p)) return;
+        if (p.closest('blockquote, figure, figcaption')) return;
+        if (isStandaloneBoldSubheading(p)) {
+            const h3 = doc.createElement('h3');
+            h3.className = 'article-subheading';
+            h3.textContent = normalizeBanglaText(p.textContent);
+            p.replaceWith(h3);
+        }
+    });
+
+    // Step 4: Promote standalone direct-quote paragraphs into clean pull-quotes
     Array.from(root.querySelectorAll('p')).forEach((p, idx) => {
         if (idx === 0 || !root.contains(p)) return;
         if (p.closest('blockquote, figure')) return;
@@ -1025,7 +1388,7 @@ export const formatArticleHtmlForReadability = (html: string): string => {
         }
     });
 
-    // Step 4: Mark the opening substantive paragraph as the editorial lead paragraph
+    // Step 5: Mark the opening substantive paragraph as the editorial lead paragraph
     const allP = Array.from(root.querySelectorAll('p'));
     const leadP = allP.find(
         (p) => !p.closest('blockquote, figure, figcaption') && normalizeBanglaText(p.textContent).length >= 50

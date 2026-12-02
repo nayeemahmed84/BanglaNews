@@ -94,6 +94,44 @@ export async function saveSummaryToDb({
     return true;
 }
 
+export const FULL_SUMMARY_KEY_PREFIX = 'full::';
+
+export function getFullSummaryCacheKey(articleId: string): string {
+    return `${FULL_SUMMARY_KEY_PREFIX}${articleId}`;
+}
+
+export async function getFullSummaryFromDb(
+    articleId: string | null | undefined,
+    { now = Date.now() }: { now?: number } = {}
+): Promise<string | null> {
+    if (!articleId) return null;
+    return getSummaryFromDb(getFullSummaryCacheKey(String(articleId)), { now });
+}
+
+export async function saveFullSummaryToDb({
+    articleId,
+    contentHash = '',
+    summary,
+    now = Date.now(),
+    maxEntries = SUMMARY_CACHE_MAX_ENTRIES,
+}: {
+    articleId: string;
+    contentHash?: string;
+    summary: string;
+    now?: number;
+    maxEntries?: number;
+}): Promise<boolean> {
+    if (!articleId) return false;
+    return saveSummaryToDb({
+        cacheKey: getFullSummaryCacheKey(String(articleId)),
+        articleId: String(articleId),
+        contentHash,
+        summary,
+        now,
+        maxEntries,
+    });
+}
+
 export async function clearSummaryCacheInDb(): Promise<void> {
     const db = await getDatabase();
     await db.execute('DELETE FROM summary_cache');

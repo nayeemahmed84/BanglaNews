@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef, lazy } from 'react';
 import { X, ExternalLink, Clock, Link2, Check, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff } from 'lucide-react';
 import { scrapeArticle, cleanArticleDom, isFooterOrBoilerplate } from '../services/articleScraper';
 import { formatArticleHtmlForReadability, formatPlainTextForReadability } from '../utils/articleCleaner';
+import { summarizeAndCacheFullArticle } from '../utils/textAnalysis';
 import { estimateReadingTime } from '../utils/readingTime';
 import { saveForOffline, removeOfflineArticle, isArticleSaved } from '../services/offlineStorage';
 import {
@@ -163,6 +164,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
         if (news.contentHtml) {
             setScraped(true);
+            summarizeAndCacheFullArticle(news, news.contentHtml).catch(() => {});
             return;
         }
         if (!link) return;
@@ -188,6 +190,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                                 if (cached.image) {
                                     setFullImage(cached.image);
                                 }
+                                summarizeAndCacheFullArticle(news, plainCached).catch(() => {});
                                 setScraped(true);
                                 setLoading(false);
                                 return;
@@ -229,6 +232,11 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                             contentHtml: sanitizedHtml,
                             image: foundImage,
                         }).catch(() => {});
+                    }
+
+                    // 4. Sync whole-article summary to SQLite summary_cache & live NewsCards
+                    if (result.content || result.contentHtml) {
+                        summarizeAndCacheFullArticle(news, result.content || result.contentHtml).catch(() => {});
                     }
                 }
             } catch (err) {
@@ -364,6 +372,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         article: news,
         scrollContainerRef: modalContentRef,
         expectedReadMs,
+        isLoading: loading,
         isBookmarked,
         savedOffline,
         onSessionComplete: onEngagementSession,

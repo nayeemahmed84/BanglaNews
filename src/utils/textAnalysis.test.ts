@@ -3,10 +3,14 @@ import {
     generateSummary,
     generateExtractiveSummary,
     requestArticleSummary,
+    requestFullArticleSummary,
+    summarizeAndCacheFullArticle,
+    subscribeArticleSummary,
     clearSummaryCache,
     resetSummaryMemoryCache,
     MAX_SUMMARY_INPUT_CHARS,
     MAX_SUMMARY_SENTENCES,
+    HARD_MAX_CARD_SUMMARY_CHARS,
 } from './textAnalysis.js';
 import { setupTestDatabase, teardownTestDatabase } from '../services/database/testHelpers.js';
 import { countSummaryCacheEntries } from '../services/database/repositories/summaryCacheRepository.js';
@@ -168,5 +172,89 @@ describe('Lazy, bounded, SQLite-persisted summary generation (Action 5)', () => 
         expect(await countSummaryCacheEntries()).toBe(0);
         expect(await countCachedArticles()).toBe(1);
         expect(await getBookmarks()).toEqual(['art-1']);
+    });
+
+    it('drops RSS-truncated tail fragments like "মঙ্গলবার (...", strips datelines, and stays within card char budget', () => {
+        const rssSnippet = 'ঢাকা: ভোলার লালমোহনে বিএনপির কার্যালয়ে ভাঙচুর করে আসবাবপত্র, প্রধানমন্ত্রী ও স্পিকারের ছবি পার্শ্ববর্তী খালে ফেলে দেওয়া হয়েছে। মঙ্গলবার (২ ডিসেম্বর...';
+        const summary = generateExtractiveSummary(rssSnippet, 'লালমোহনে বিএনপির কার্যালয়ে ভাঙচুর');
+
+        expect(summary).toContain('ভোলার লালমোহনে বিএনপির কার্যালয়ে ভাঙচুর');
+        expect(summary).not.toContain('মঙ্গলবার (');
+        expect(summary).not.toMatch(/^ঢাকা:/);
+        expect(summary.length).toBeLessThanOrEqual(HARD_MAX_CARD_SUMMARY_CHARS);
+        expect(summary.endsWith('।')).toBe(true);
+
+        const enArticle = 'DHAKA, Dec 2 (UNB) – The central bank announced a 50 basis point rate cut today to boost investment. Economists said the move could lower borrowing costs for small businesses within three months. Officials also noted inflation eased for the fourth consecutive month.';
+        const enSummary = generateExtractiveSummary(enArticle, 'Central bank cuts rates');
+        expect(enSummary).not.toMatch(/^DHAKA/);
+        expect(enSummary.endsWith('.')).toBe(true);
+        expect(enSummary.length).toBeLessThanOrEqual(HARD_MAX_CARD_SUMMARY_CHARS);
+    });
+
+    it('syncs whole-article summary from NewsModal to live NewsCard subscribers and SQLite cache', async () => {
+        const received: string[] = [];
+        const unsub = subscribeArticleSummary('sync-1', (s) => received.push(s));
+
+        const fullBody = [
+            'রাজধানীর যানজট নিরসনে নতুন মেট্রোরেল রুটের অনুমোদন দিয়েছে সরকার।',
+            'মঙ্গলবার একনেক বৈঠকে ১৫ হাজার কোটি টাকার এই প্রকল্প চূড়ান্ত অনুমোদন পায় বলে পরিকল্পনা মন্ত্রণালয় জানিয়েছে।',
+            'আগামী জানুয়ারি থেকে সম্ভাব্যতা যাচাই ও ভূমি অধিগ্রহণের কাজ শুরু হবে এবং তিন বছরের মধ্যে নির্মাণ শেষ করার লক্ষ্যমাত্রা নির্ধারণ করা হয়েছে।',
+        ].join(' ');
+
+        const summary = await summarizeAndCacheFullArticle(
+            { id: 'sync-1', title: 'নতুন মেট্রোরেল রুট অনুমোদন' },
+            fullBody
+        );
+
+        unsub();
+
+        expect(summary.length).toBeGreaterThan(30);
+        expect(summary.length).toBeLessThanOrEqual(HARD_MAX_CARD_SUMMARY_CHARS);
+        expect(received).toEqual([summary]);
+
+        // After wiping memory cache, requestFullArticleSummary must return the persisted SQLite summary with zero scrape calls
+        resetSummaryMemoryCache();
+        const scraperFn = vi.fn();
+        const reloaded = await requestFullArticleSummary(
+            { id: 'sync-1', title: 'নতুন মেট্রোরেল রুট অনুমোদন', link: 'https://example.com/metro', content: 'Short RSS teaser' },
+            { scraperFn }
+        );
+        expect(reloaded).toBe(summary);
+        expect(scraperFn).not.toHaveBeenCalled();
+    });
+
+    it('lazily scrapes short RSS articles in the background, caches full summary, and notifies cards', async () => {
+        const scrapedBody = [
+            'সিলেটে চা উৎপাদনে চলতি মৌসুমে নতুন রেকর্ড গড়েছে বাগান মালিকরা।',
+            'বাংলাদেশ চা বোর্ডের তথ্য অনুযায়ী এ বছর উৎপাদন ১০ কোটি কেজি ছাড়িয়েছে যা গত দশ বছরের মধ্যে সর্বোচ্চ।',
+            'অনুকূল আবহাওয়া এবং আধুনিক সেচ ব্যবস্থার কারণে ফলন ২০ শতাংশ বৃদ্ধি পেয়েছে বলে সংশ্লিষ্টরা জানান।',
+        ].join(' ');
+
+        const scraperFn = vi.fn(async () => ({
+            content: scrapedBody,
+            contentHtml: `<p>${scrapedBody}</p>`,
+            image: null,
+        }));
+
+        const notified: string[] = [];
+        const unsub = subscribeArticleSummary('bg-1', (s) => notified.push(s));
+
+        const summary = await requestFullArticleSummary(
+            {
+                id: 'bg-1',
+                title: 'সিলেটে চা উৎপাদনে রেকর্ড',
+                link: 'https://example.com/tea-record',
+                sourceId: 'test-src',
+                content: 'সিলেটে চা উৎপাদনে রেকর্ড...',
+            },
+            { scraperFn }
+        );
+
+        unsub();
+
+        expect(scraperFn).toHaveBeenCalledTimes(1);
+        expect(summary).toContain('চা');
+        expect(summary.length).toBeLessThanOrEqual(HARD_MAX_CARD_SUMMARY_CHARS);
+        expect(notified).toEqual([summary]);
     });
 });

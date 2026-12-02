@@ -9,6 +9,7 @@ interface UseArticleEngagementTrackerOptions {
   article: NewsArticle;
   scrollContainerRef: RefObject<HTMLElement | null>;
   expectedReadMs: number;
+  isLoading?: boolean;
   isBookmarked?: boolean;
   savedOffline?: boolean;
   onSessionComplete?: (signal: ArticleEngagementSignal) => void;
@@ -27,6 +28,7 @@ export function useArticleEngagementTracker({
   article,
   scrollContainerRef,
   expectedReadMs,
+  isLoading = false,
   isBookmarked,
   savedOffline,
   onSessionComplete,
@@ -34,6 +36,7 @@ export function useArticleEngagementTracker({
   const latestPropsRef = useRef({
     article,
     expectedReadMs,
+    isLoading: Boolean(isLoading),
     isBookmarked: Boolean(isBookmarked),
     savedOffline: Boolean(savedOffline),
     onSessionComplete,
@@ -43,11 +46,12 @@ export function useArticleEngagementTracker({
     latestPropsRef.current = {
       article,
       expectedReadMs,
+      isLoading: Boolean(isLoading),
       isBookmarked: Boolean(isBookmarked),
       savedOffline: Boolean(savedOffline),
       onSessionComplete,
     };
-  }, [article, expectedReadMs, isBookmarked, savedOffline, onSessionComplete]);
+  }, [article, expectedReadMs, isLoading, isBookmarked, savedOffline, onSessionComplete]);
 
   useEffect(() => {
     const startTime = Date.now();
@@ -72,6 +76,7 @@ export function useArticleEngagementTracker({
     };
 
     const measureScrollDepth = () => {
+      if (latestPropsRef.current.isLoading) return;
       const el = scrollContainerRef.current;
       if (!el) return;
       const { scrollTop, clientHeight, scrollHeight } = el;

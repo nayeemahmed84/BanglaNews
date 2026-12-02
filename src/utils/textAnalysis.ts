@@ -3,8 +3,23 @@ import {
     SUMMARY_CACHE_MAX_ENTRIES,
     getSummaryFromDb,
     saveSummaryToDb,
+    getFullSummaryFromDb,
+    saveFullSummaryToDb,
     clearSummaryCacheInDb,
 } from '../services/database/repositories/summaryCacheRepository.js';
+import {
+    getArticleById,
+    updateArticleFullContent,
+} from '../services/database/repositories/articlesRepository.js';
+import {
+    normalizeBanglaText,
+    polishInlinePunctuation,
+    splitIntoSentences,
+    classifyTextBlock,
+    stripHtmlTags,
+} from './articleCleaner.js';
+import { scrapeArticle } from '../services/articleScraper.js';
+import { sanitizeArticleHtmlResult } from './sanitizeHtml.js';
 import type { NewsArticle } from '../types';
 
 export type Sentiment = 'positive' | 'negative' | 'neutral';
@@ -211,11 +226,27 @@ export function getSmartCategory(text: unknown): string {
 export const MAX_SUMMARY_INPUT_CHARS = 6000;
 export const MAX_SUMMARY_SENTENCES = 25;
 export const SUMMARY_CONCURRENCY_LIMIT = 2;
+export const FULL_SUMMARY_MIN_CONTENT_CHARS = 380;
+export const MAX_CARD_SUMMARY_CHARS = 210;
+export const HARD_MAX_CARD_SUMMARY_CHARS = 240;
+export const BACKGROUND_SCRAPE_CONCURRENCY = 2;
 
 const summaryCache = new Map<string, string>();
+const fullSummaryCache = new Map<string, string>();
 const inFlightSummaries = new Map<string, Promise<string>>();
+const inFlightFullSummaries = new Map<string, Promise<string>>();
+const failedFullSummaryIds = new Set<string>();
+const summaryListeners = new Map<string, Set<(summary: string) => void>>();
+
 let activeSummaryWorkers = 0;
 const summaryTaskQueue: Array<() => Promise<void>> = [];
+
+let activeBgScrapeWorkers = 0;
+const bgScrapeQueue: Array<{
+    signal?: AbortSignal;
+    run: () => Promise<void>;
+    cancel: () => void;
+}> = [];
 
 // Cached native summarizer capability state
 let cachedNativeCapability: 'available' | 'unavailable' | null = null;
@@ -240,7 +271,11 @@ export const getSummaryCacheKey = (articleId: unknown, content: unknown, title: 
 
 export const resetSummaryMemoryCache = (): void => {
     summaryCache.clear();
+    fullSummaryCache.clear();
     inFlightSummaries.clear();
+    inFlightFullSummaries.clear();
+    failedFullSummaryIds.clear();
+    summaryListeners.clear();
     cachedNativeCapability = null;
 };
 
@@ -257,34 +292,141 @@ const setCachedSummary = (key: string, value: string): void => {
     summaryCache.set(key, value);
 };
 
+const setFullCachedSummary = (articleId: string, value: string): void => {
+    if (fullSummaryCache.size >= SUMMARY_CACHE_MAX_ENTRIES) {
+        const oldestKey = fullSummaryCache.keys().next().value;
+        if (oldestKey !== undefined) fullSummaryCache.delete(oldestKey);
+    }
+    fullSummaryCache.set(articleId, value);
+};
+
+export const subscribeArticleSummary = (
+    articleId: string | null | undefined,
+    listener: (summary: string) => void
+): (() => void) => {
+    if (!articleId) return () => {};
+    const id = String(articleId);
+    let set = summaryListeners.get(id);
+    if (!set) {
+        set = new Set();
+        summaryListeners.set(id, set);
+    }
+    set.add(listener);
+    return () => {
+        const current = summaryListeners.get(id);
+        if (!current) return;
+        current.delete(listener);
+        if (current.size === 0) {
+            summaryListeners.delete(id);
+        }
+    };
+};
+
+const notifyArticleSummary = (articleId: string, summary: string): void => {
+    const listeners = summaryListeners.get(articleId);
+    if (!listeners) return;
+    for (const listener of listeners) {
+        try {
+            listener(summary);
+        } catch {
+            // Isolate subscriber errors
+        }
+    }
+};
+
+const SUMMARY_LEADING_PREFIX_REGEX = /^(?:(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|staff\s*correspondent|online\s*desk)\s*[:\-–—|]+\s*|(?:ঢাকা|চট্টগ্রাম|সিলেট|রাজশাহী|খুলনা|বরিশাল|রংপুর|ময়মনসিংহ|কুমিল্লা|গাজীপুর|নারায়ণগঞ্জ|কক্সবাজার|যশোর|বগুড়া|লন্ডন|ওয়াশিংটন|নিউইয়র্ক|নয়াদিল্লি|কলকাতা|DHAKA|CHATTOGRAM|CHITTAGONG|SYLHET|LONDON|WASHINGTON|NEW\s+YORK)(?:\s*,\s*[A-Za-z0-9\s.]{2,15})?(?:\s*\((?:UNB|BSS|Reuters|AFP|AP|বাসস|ইউএনবি)\))?\s*[:\-–—]\s*)/i;
+const SUMMARY_INFO_SIGNAL_REGEX = /(?:জানান|বলেন|জানিয়েছেন|ঘোষণা|সিদ্ধান্ত|অনুমোদন|নিহত|আহত|আটক|গ্রেপ্তার|উদ্ধার|অভিযোগ|দাবি|নির্দেশ|শুরু|বন্ধ|চালু|বৃদ্ধি|হ্রাস|বাজেট|মামলা|রায়|announced|confirmed|reported|said|approved|arrested|killed|injured|launched|decided)/i;
+const TRUNCATED_FRAGMENT_REGEX = /(?:\(\s*\.{2,}|…|\.{3}|,\s*$|\(\s*[^\)]{0,25}$)/;
+
 /**
- * Deterministic, bounded TextRank-lite extractive summarizer.
- * Caps input length at MAX_SUMMARY_INPUT_CHARS and candidate sentences at MAX_SUMMARY_SENTENCES.
+ * Cleanly fits a single long sentence into `maxChars` at a clause/word boundary
+ * without leaving dangling parentheses or mid-word cutoffs.
  */
-export function generateExtractiveSummary(content: unknown, title: string = ''): string {
+const trimSentenceCleanly = (sentence: string, maxChars: number): string => {
+    const cleaned = sentence.trim();
+    if (cleaned.length <= maxChars) return cleaned;
+
+    const slice = cleaned.slice(0, maxChars - 1);
+    // Prefer a natural clause boundary (comma, semicolon, dash) in the back half
+    const clauseIdx = Math.max(
+        slice.lastIndexOf(','),
+        slice.lastIndexOf(';'),
+        slice.lastIndexOf('—'),
+        slice.lastIndexOf('–')
+    );
+    let cut = clauseIdx >= Math.floor(maxChars * 0.55)
+        ? slice.slice(0, clauseIdx)
+        : slice.slice(0, Math.max(slice.lastIndexOf(' '), Math.floor(maxChars * 0.6)));
+
+    // Strip unclosed opening parenthesis or trailing punctuation fragments
+    cut = cut.replace(/\s*\([^)]*$/, '').replace(/[,;:\-–—\s]+$/, '').trim();
+    return cut ? `${cut}…` : `${cleaned.slice(0, maxChars - 1).trim()}…`;
+};
+
+const ensureTerminalPunctuation = (sentence: string): string => {
+    const trimmed = sentence.trim();
+    if (!trimmed) return '';
+    if (/[।.!?…]$/.test(trimmed)) return trimmed;
+    const hasBangla = /[\u0980-\u09FF]/.test(trimmed);
+    return trimmed + (hasBangla ? '।' : '.');
+};
+
+/**
+ * Deterministic, sentence-bounded TextRank + journalistic-signal extractive summarizer.
+ * Caps input length at MAX_SUMMARY_INPUT_CHARS and candidate sentences at MAX_SUMMARY_SENTENCES.
+ * Always produces a crisp 1–2 sentence summary that fits within 2–3 card lines without mid-word cutoffs.
+ */
+export function generateExtractiveSummary(
+    content: unknown,
+    title: string = '',
+    options: { maxChars?: number } = {}
+): string {
     if (!content || typeof content !== 'string') return '';
-    const trimmed = content.trim();
-    if (trimmed.length < 50) return trimmed;
+    const maxChars = options.maxChars ?? MAX_CARD_SUMMARY_CHARS;
 
-    const boundedContent = trimmed.slice(0, MAX_SUMMARY_INPUT_CHARS);
+    const normalized = polishInlinePunctuation(
+        normalizeBanglaText(stripHtmlTags(content))
+            .replace(SUMMARY_LEADING_PREFIX_REGEX, '')
+            .trim()
+    ).trim();
 
-    const sentences = boundedContent
-        .split(/[।.!?]/)
-        .map(s => s.trim())
-        .filter(s => s.length > 25 && s.length < 500)
+    if (normalized.length < 50) return normalized;
+
+    const boundedContent = normalized.slice(0, MAX_SUMMARY_INPUT_CHARS);
+
+    const rawSentences = splitIntoSentences(boundedContent)
+        .map((s) => s.replace(SUMMARY_LEADING_PREFIX_REGEX, '').trim())
+        .filter((s) => s.length >= 22 && s.length < 520)
+        .filter((s, idx, arr) => {
+            const pos = idx === 0 || idx === arr.length - 1 ? 'edge' : 'middle';
+            return !classifyTextBlock(s, { position: pos }).isBoilerplate;
+        })
         .slice(0, MAX_SUMMARY_SENTENCES);
 
-    if (sentences.length <= 1) {
-        return sentences[0] || (boundedContent.length > 150 ? boundedContent.substring(0, 150).trim() + '...' : boundedContent);
+    // Prefer complete sentences over RSS-truncated tail fragments like "মঙ্গলবার (..."
+    const completeSentences = rawSentences.filter(
+        (s) => /[।.!?][”"’')\]]*$/.test(s) && !TRUNCATED_FRAGMENT_REGEX.test(s)
+    );
+    const sentences = completeSentences.length > 0 ? completeSentences : rawSentences;
+
+    if (sentences.length === 0) {
+        return trimSentenceCleanly(boundedContent, maxChars);
+    }
+
+    if (sentences.length === 1) {
+        const only = ensureTerminalPunctuation(sentences[0]);
+        return only.length <= HARD_MAX_CARD_SUMMARY_CHARS
+            ? only
+            : trimSentenceCleanly(only, maxChars);
     }
 
     const cleanWords = (text: string): string[] => (text || '')
-        .replace(/[।\-,|!?"'`:;()[\]{}]/g, ' ')
+        .replace(/[।\-,|!?"'`:;()[\]{}“”‘’]/g, ' ')
         .toLowerCase()
         .split(/\s+/)
-        .filter(w => w.length > 1 && !STOP_WORDS.has(w));
+        .filter((w) => w.length > 1 && !STOP_WORDS.has(w));
 
-    const sentenceWords = sentences.map(s => new Set(cleanWords(s)));
+    const sentenceWords = sentences.map((s) => new Set(cleanWords(s)));
     const titleWords = new Set(cleanWords(title));
 
     const scores: number[] = new Array(sentences.length).fill(1.0);
@@ -299,7 +441,7 @@ export function generateExtractiveSummary(content: unknown, title: string = ''):
                 const setI = sentenceWords[i];
                 const setJ = sentenceWords[j];
                 let intersection = 0;
-                setI.forEach(w => { if (setJ.has(w)) intersection++; });
+                setI.forEach((w) => { if (setJ.has(w)) intersection++; });
 
                 const union = setI.size + setJ.size - intersection;
                 const similarity = union > 0 ? intersection / union : 0;
@@ -318,44 +460,80 @@ export function generateExtractiveSummary(content: unknown, title: string = ''):
         let score = scores[idx];
 
         let titleMatch = 0;
-        sentenceWords[idx].forEach(w => { if (titleWords.has(w)) titleMatch++; });
-        score += (titleMatch / Math.max(1, titleWords.size)) * 0.5;
+        sentenceWords[idx].forEach((w) => { if (titleWords.has(w)) titleMatch++; });
+        score += (titleMatch / Math.max(1, titleWords.size)) * 0.45;
 
-        if (idx < 3) score += (0.3 - (idx * 0.1));
+        // Lead & early-body bias (inverted pyramid journalism)
+        if (idx === 0) score += 0.35;
+        else if (idx === 1) score += 0.22;
+        else if (idx === 2) score += 0.12;
+        else if (idx === sentences.length - 1 && SUMMARY_INFO_SIGNAL_REGEX.test(s)) score += 0.08;
 
+        // Information density: concrete numbers/stats and reporting/outcome verbs
+        if (/[0-9০-৯]+/.test(s)) score += 0.14;
+        if (SUMMARY_INFO_SIGNAL_REGEX.test(s)) score += 0.16;
+
+        // Conciseness preference for card readability
+        if (s.length >= 45 && s.length <= 145) score += 0.12;
+        else if (s.length > 220) score -= 0.18;
+
+        // Penalize sentences that merely echo the headline verbatim
         const words = Array.from(sentenceWords[idx]);
         const titleOverlapRatio = words.length > 0 ? titleMatch / words.length : 0;
-        if (titleOverlapRatio > 0.7) score -= 0.5;
+        if (titleOverlapRatio > 0.72) score -= 0.55;
 
-        return { text: s, score, index: idx };
+        return { text: ensureTerminalPunctuation(s), score, index: idx };
     });
 
-    const topCandidates = finalRankings.sort((a, b) => b.score - a.score);
+    const topCandidates = [...finalRankings].sort((a, b) => b.score - a.score);
     const selected: typeof finalRankings = [];
     const seenWords = new Set<string>();
+    let totalChars = 0;
 
     for (const cand of topCandidates) {
         if (selected.length >= 2) break;
         if (cand.score < 0.1) continue;
 
-        let overlap = 0;
         const words = Array.from(sentenceWords[cand.index]);
-        words.forEach(w => { if (seenWords.has(w)) overlap++; });
+        let overlap = 0;
+        words.forEach((w) => { if (seenWords.has(w)) overlap++; });
+        const overlapRatio = overlap / Math.max(1, words.length);
 
-        if (selected.length === 0 || (overlap / Math.max(1, words.length)) < 0.4) {
+        if (selected.length === 0) {
+            // If the #1 sentence is overly long, see if a nearly-as-good sentence fits cleanly
+            if (cand.text.length > HARD_MAX_CARD_SUMMARY_CHARS) {
+                const conciseAlt = topCandidates.find(
+                    (alt) => alt.text.length <= maxChars && alt.score >= cand.score * 0.78
+                );
+                if (conciseAlt) {
+                    selected.push(conciseAlt);
+                    totalChars = conciseAlt.text.length;
+                    sentenceWords[conciseAlt.index].forEach((w) => seenWords.add(w));
+                    continue;
+                }
+            }
             selected.push(cand);
-            words.forEach(w => seenWords.add(w));
+            totalChars = cand.text.length;
+            words.forEach((w) => seenWords.add(w));
+        } else if (overlapRatio < 0.42 && totalChars + 1 + cand.text.length <= HARD_MAX_CARD_SUMMARY_CHARS) {
+            selected.push(cand);
+            totalChars += 1 + cand.text.length;
+            words.forEach((w) => seenWords.add(w));
         }
     }
 
     if (selected.length === 0) {
-        return sentences[0] + '।';
+        return trimSentenceCleanly(ensureTerminalPunctuation(sentences[0]), maxChars);
     }
 
-    return selected
+    const joined = selected
         .sort((a, b) => a.index - b.index)
-        .map(s => s.text)
-        .join('। ') + '।';
+        .map((s) => s.text)
+        .join(' ');
+
+    return joined.length <= HARD_MAX_CARD_SUMMARY_CHARS
+        ? joined
+        : trimSentenceCleanly(joined, maxChars);
 }
 
 /**
@@ -500,5 +678,207 @@ export function requestArticleSummary(
     })();
 
     inFlightSummaries.set(cacheKey, promise);
+    return promise;
+}
+
+export interface RequestFullArticleSummaryOptions {
+    signal?: AbortSignal;
+    concurrency?: number;
+    scraperFn?: (url: string, sourceId?: string | null, opts?: { signal?: AbortSignal }) => Promise<{ content?: string; contentHtml?: string; image?: string | null } | null>;
+    summarizerFn?: (content: string, title?: string) => Promise<string> | string;
+}
+
+const drainBgScrapeQueue = (concurrencyLimit: number): void => {
+    while (activeBgScrapeWorkers < concurrencyLimit && bgScrapeQueue.length > 0) {
+        const nextTask = bgScrapeQueue.shift();
+        if (!nextTask) break;
+        if (nextTask.signal?.aborted) {
+            nextTask.cancel();
+            continue;
+        }
+        activeBgScrapeWorkers++;
+        nextTask.run()
+            .catch(() => {})
+            .finally(() => {
+                activeBgScrapeWorkers--;
+                drainBgScrapeQueue(concurrencyLimit);
+            });
+    }
+};
+
+/**
+ * Generates, caches (memory + SQLite `full::<id>`), and broadcasts a whole-article summary
+ * from already-available full article text (e.g. right after NewsModal scrapes an article).
+ */
+export async function summarizeAndCacheFullArticle(
+    article: Partial<NewsArticle> | null | undefined,
+    fullContent: string | null | undefined,
+    options: { summarizerFn?: (content: string, title?: string) => Promise<string> | string } = {}
+): Promise<string> {
+    if (!article || !fullContent) return '';
+    const cleaned = normalizeBanglaText(stripHtmlTags(fullContent));
+    if (cleaned.length < 100) return '';
+
+    const articleId = String(article.id || article.link || '');
+    if (!articleId) return '';
+
+    const title = article.title || '';
+    const summarizerFn = options.summarizerFn || generateSummary;
+
+    try {
+        const raw = await summarizerFn(cleaned, title);
+        const normalized = typeof raw === 'string' ? raw.trim() : '';
+        if (!normalized) return '';
+
+        setFullCachedSummary(articleId, normalized);
+        notifyArticleSummary(articleId, normalized);
+
+        try {
+            await saveFullSummaryToDb({
+                articleId,
+                contentHash: getSummaryContentHash(cleaned, title),
+                summary: normalized,
+            });
+        } catch {
+            // Non-fatal persistence error
+        }
+
+        return normalized;
+    } catch {
+        return '';
+    }
+}
+
+/**
+ * Hybrid offline whole-article summary pipeline for visible NewsCards:
+ * 1. Returns cached full-article summary immediately from memory or SQLite (`full::<id>`).
+ * 2. If full article text is already in `article.content` or SQLite `articles` table, summarizes locally (0 network).
+ * 3. Otherwise, queues a bounded low-concurrency background `scrapeArticle` (abortable if card unmounts),
+ *    persists the scraped article to SQLite (making NewsModal instant too), caches the summary, and notifies cards.
+ */
+export function requestFullArticleSummary(
+    article: Partial<NewsArticle> | null | undefined,
+    options: RequestFullArticleSummaryOptions = {}
+): Promise<string> {
+    if (!article) return Promise.resolve('');
+
+    const articleId = String(article.id || article.link || '');
+    if (!articleId) return Promise.resolve('');
+
+    const {
+        signal,
+        concurrency = BACKGROUND_SCRAPE_CONCURRENCY,
+        scraperFn = scrapeArticle,
+        summarizerFn = generateSummary,
+    } = options;
+
+    if (signal?.aborted) return Promise.resolve('');
+
+    const memCached = fullSummaryCache.get(articleId);
+    if (memCached) return Promise.resolve(memCached);
+
+    const existing = inFlightFullSummaries.get(articleId);
+    if (existing) return existing;
+
+    const promise: Promise<string> = (async () => {
+        try {
+            // 1. Check SQLite persisted whole-article summary
+            try {
+                const dbSummary = await getFullSummaryFromDb(articleId);
+                if (dbSummary && dbSummary.length > 0) {
+                    setFullCachedSummary(articleId, dbSummary);
+                    notifyArticleSummary(articleId, dbSummary);
+                    return dbSummary;
+                }
+            } catch {
+                // Continue if DB unavailable
+            }
+
+            if (signal?.aborted) return '';
+
+            // 2. If article already carries substantial content, summarize directly with zero network
+            const inlineText = normalizeBanglaText(stripHtmlTags(article.contentHtml || article.content || ''));
+            if (inlineText.length >= FULL_SUMMARY_MIN_CONTENT_CHARS) {
+                return await summarizeAndCacheFullArticle(article, inlineText, { summarizerFn });
+            }
+
+            // 3. Check if full content is already cached in SQLite `articles` table
+            if (article.id) {
+                try {
+                    const cachedArt = await getArticleById(article.id);
+                    const cachedText = normalizeBanglaText(
+                        stripHtmlTags(cachedArt?.contentHtml || cachedArt?.content || '')
+                    );
+                    if (cachedText.length >= FULL_SUMMARY_MIN_CONTENT_CHARS) {
+                        return await summarizeAndCacheFullArticle(article, cachedText, { summarizerFn });
+                    }
+                } catch {
+                    // Continue to background scrape
+                }
+            }
+
+            if (signal?.aborted) return '';
+
+            // 4. Background scrape (only when online, URL available, and not previously failed this session)
+            const link = article.link;
+            if (!link || failedFullSummaryIds.has(articleId)) return '';
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) return '';
+
+            return await new Promise<string>((resolve) => {
+                bgScrapeQueue.push({
+                    signal,
+                    cancel: () => resolve(''),
+                    run: async () => {
+                        if (signal?.aborted) {
+                            resolve('');
+                            return;
+                        }
+                        try {
+                            const scraped = await scraperFn(link, article.sourceId, { signal });
+                            if (!scraped) {
+                                failedFullSummaryIds.add(articleId);
+                                resolve('');
+                                return;
+                            }
+
+                            const fullText = normalizeBanglaText(
+                                stripHtmlTags(scraped.contentHtml || scraped.content || '')
+                            );
+                            if (fullText.length < 120) {
+                                failedFullSummaryIds.add(articleId);
+                                resolve('');
+                                return;
+                            }
+
+                            // Persist scraped full content so opening NewsModal later is instant (0ms)
+                            if (article.id) {
+                                const sanitized = scraped.contentHtml
+                                    ? sanitizeArticleHtmlResult(scraped.contentHtml)
+                                    : null;
+                                updateArticleFullContent(article.id, {
+                                    content: scraped.content || fullText,
+                                    contentHtml: sanitized?.ok ? sanitized.html : null,
+                                    image: scraped.image || null,
+                                }).catch(() => {});
+                            }
+
+                            const summary = await summarizeAndCacheFullArticle(article, fullText, { summarizerFn });
+                            resolve(summary);
+                        } catch (err) {
+                            if ((err as { name?: string } | null)?.name !== 'AbortError') {
+                                failedFullSummaryIds.add(articleId);
+                            }
+                            resolve('');
+                        }
+                    },
+                });
+                drainBgScrapeQueue(Math.max(1, concurrency));
+            });
+        } finally {
+            inFlightFullSummaries.delete(articleId);
+        }
+    })();
+
+    inFlightFullSummaries.set(articleId, promise);
     return promise;
 }

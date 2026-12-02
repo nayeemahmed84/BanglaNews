@@ -1,8 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Clock, Bookmark, TrendingUp, RotateCcw, Check } from 'lucide-react';
 import { estimateReadingTime } from '../utils/readingTime';
 import { formatPublicationDate } from '../utils/dateUtils';
-import { requestArticleSummary } from '../utils/textAnalysis';
+import {
+    requestArticleSummary,
+    requestFullArticleSummary,
+    subscribeArticleSummary,
+} from '../utils/textAnalysis';
 import type { NewsArticle } from '../types';
 import './NewsCard.css';
 
@@ -19,10 +23,15 @@ interface NewsCardProps {
 
 const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onMarkAsRead, onClick, topAction }: NewsCardProps) => {
     const { title, pubDate, isDateUnknown, image, source, sourceColor, category, isNew, isCached, sentiment, content } = news;
+    const articleKey = String(news.id || news.link || '');
     const [lazySummary, setLazySummary] = useState('');
+    const [fullSummary, setFullSummary] = useState('');
+    const cardRef = useRef<HTMLElement>(null);
     const readTime = estimateReadingTime(content || title);
 
+    // 1. Immediate local summary from available RSS text (instant, sentence-bounded)
     useEffect(() => {
+        setFullSummary('');
         if (news.summary) return undefined;
         let cancelled = false;
         requestArticleSummary(news)
@@ -39,7 +48,53 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
         };
     }, [news]);
 
-    const displaySummary = news.summary || lazySummary;
+    // 2. Live sync: if NewsModal or background scraper finishes a whole-article summary, upgrade immediately
+    useEffect(() => {
+        if (!articleKey) return undefined;
+        return subscribeArticleSummary(articleKey, (updated) => {
+            if (updated) setFullSummary(updated);
+        });
+    }, [articleKey]);
+
+    // 3. Viewport lazy-upgrade: when the card scrolls into view, fetch/reuse full article & summarize
+    useEffect(() => {
+        const el = cardRef.current;
+        if (!el || !articleKey || typeof IntersectionObserver === 'undefined') return undefined;
+
+        let cancelled = false;
+        const controller = new AbortController();
+        let triggered = false;
+
+        const observer = new IntersectionObserver(
+            (entries) => {
+                if (triggered || cancelled) return;
+                if (entries.some((entry) => entry.isIntersecting)) {
+                    triggered = true;
+                    observer.disconnect();
+                    requestFullArticleSummary(news, { signal: controller.signal })
+                        .then((summary) => {
+                            if (!cancelled && summary) {
+                                setFullSummary(summary);
+                            }
+                        })
+                        .catch(() => {
+                            // Background upgrade is best-effort
+                        });
+                }
+            },
+            { rootMargin: '150px 0px' }
+        );
+
+        observer.observe(el);
+
+        return () => {
+            cancelled = true;
+            controller.abort();
+            observer.disconnect();
+        };
+    }, [articleKey, news]);
+
+    const displaySummary = fullSummary || news.summary || lazySummary;
 
     const sentimentEmojis: Record<string, string> = {
         positive: '😊',
@@ -70,7 +125,7 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
     const coverageCount = news.coverageCount ?? 0;
 
     return (
-        <article className={classes.join(' ')}>
+        <article ref={cardRef} className={classes.join(' ')}>
             <div className="card-top-actions">
                 {topAction}
                 {!topAction && typeof onMarkAsRead === 'function' && (

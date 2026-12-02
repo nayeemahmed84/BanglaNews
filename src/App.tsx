@@ -60,7 +60,9 @@ import {
   saveInterestProfile,
   applyEngagementToProfile,
   applyQuickSkipToProfile,
+  applyBookmarkToProfile,
   scoreFeedEntryInterest,
+  rankFeedEntriesByInterest,
   type UserInterestProfile,
   type ArticleEngagementSignal,
   type UnreadSortMode,
@@ -221,11 +223,30 @@ function App() {
     return getTrendingTopics(allNews);
   }, [allNews]);
 
+  // Keep latest allNews in a ref so stable callbacks (like toggleBookmark) can look up articles
+  const allNewsRef = useRef<NewsArticle[]>(allNews);
+  useEffect(() => {
+    allNewsRef.current = allNews;
+  }, [allNews]);
+
   const toggleBookmark = useCallback(async (newsId: string) => {
     try {
       const result = await toggleBookmarkInDb(newsId);
       setBookmarks(new Set(result.bookmarks));
       setStorageWriteError(null);
+
+      // Learn strong positive interest signal when user bookmarks a card from the feed
+      if (result.bookmarked) {
+        const bookmarkedArticle = allNewsRef.current.find((a) => a.id === newsId);
+        if (bookmarkedArticle) {
+          const updatedProfile = applyBookmarkToProfile(interestProfileRef.current, bookmarkedArticle);
+          interestProfileRef.current = updatedProfile;
+          setInterestProfile(updatedProfile);
+          saveInterestProfile(updatedProfile).catch((err) => {
+            console.error('Failed to persist bookmark interest update:', err);
+          });
+        }
+      }
     } catch (err) {
       console.error('Failed to toggle bookmark:', err);
       setStorageWriteError('বুকমার্ক সংরক্ষণ করা যায়নি। দয়া করে আবার চেষ্টা করুন।');
@@ -835,13 +856,25 @@ function App() {
       return score;
     };
 
-    return partitionAndSortFeedEntries(entries, readIds, {
+    const partitioned = partitionAndSortFeedEntries(entries, readIds, {
       unreadComparator: (a, b) => {
         const diff = getScore(b) - getScore(a);
         if (Math.abs(diff) > 1e-6) return diff;
         return compareFeedEntriesByLatest(a, b);
       },
-    }) as unknown as { unread: FeedEntry[]; read: FeedEntry[] };
+    });
+
+    const diversifiedUnread = rankFeedEntriesByInterest(
+      partitioned.unread,
+      getScore,
+      (entry) => getEntryArticles(entry)[0] as unknown as NewsArticle | undefined,
+      compareFeedEntriesByLatest
+    );
+
+    return {
+      unread: diversifiedUnread,
+      read: partitioned.read,
+    } as unknown as { unread: FeedEntry[]; read: FeedEntry[] };
   }, [clusteredNews, readIds, unreadSortMode, interestProfile, followedTopics]);
 
   // Paginate Unread and Read sections independently

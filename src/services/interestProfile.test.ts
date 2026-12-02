@@ -4,9 +4,12 @@ import {
   computeEngagementScore,
   applyEngagementToProfile,
   applyQuickSkipToProfile,
+  applyBookmarkToProfile,
   scoreArticleInterest,
+  rankFeedEntriesByInterest,
   decayFeatureScore,
   extractInterestKeywords,
+  stemInterestToken,
 } from './interestProfile';
 
 describe('interestProfile adaptive engine', () => {
@@ -178,5 +181,91 @@ describe('interestProfile adaptive engine', () => {
     );
 
     expect(entertainmentScore).toBeLessThan(neutralScore);
+  });
+
+  it('stems Bangla inflections & normalizes NFC/NFD so inflected words match learned interests', () => {
+    expect(stemInterestToken('ক্রিকেটের')).toBe('ক্রিকেট');
+    expect(stemInterestToken('ক্রিকেটে')).toBe('ক্রিকেট');
+    expect(stemInterestToken('নির্বাচনে')).toBe('নির্বাচন');
+    expect(stemInterestToken('শেয়ারবাজার')).toBe(stemInterestToken('শেয়ারবাজার'));
+    expect(stemInterestToken('elections')).toBe('election');
+
+    const now = Date.now();
+    let profile = createEmptyInterestProfile(now);
+    profile = applyEngagementToProfile(profile, {
+      article: {
+        title: 'বাংলাদেশ ক্রিকেট দল জয়ী',
+        content: 'মেট্রোরেলের নতুন রুট চালু হচ্ছে আগামী মাসে।',
+        category: 'Sports',
+      },
+      activeReadMs: 55_000,
+      totalOpenMs: 55_000,
+      expectedReadMs: 55_000,
+      maxScrollDepth: 0.95,
+      timestamp: now,
+    });
+
+    // Inflected form "ক্রিকেটের" & "মেট্রোরেলে" (from content fallback) must match the learned profile
+    const inflectedScore = scoreArticleInterest(
+      { title: 'ক্রিকেটের নতুন সূচি ও মেট্রোরেলে যাত্রী বৃদ্ধি', category: 'General', pubDate: new Date(now - 3600_000).toISOString() },
+      profile,
+      { now }
+    );
+    const unrelatedScore = scoreArticleInterest(
+      { title: 'আবহাওয়া দপ্তরের সাধারণ পূর্বাভাস', category: 'General', pubDate: new Date(now - 3600_000).toISOString() },
+      profile,
+      { now }
+    );
+
+    expect(inflectedScore).toBeGreaterThan(unrelatedScore);
+  });
+
+  it('learns strong positive interest when user bookmarks a card directly from the feed', () => {
+    const now = Date.now();
+    let profile = createEmptyInterestProfile(now);
+    profile = applyBookmarkToProfile(
+      profile,
+      {
+        title: 'কৃত্রিম বুদ্ধিমত্তা ও স্টার্টআপ বিনিয়োগ',
+        category: 'Technology',
+        sourceId: 'thedailystar',
+      },
+      now
+    );
+
+    const techScore = scoreArticleInterest(
+      { title: 'স্টার্টআপ খাতে কৃত্রিম বুদ্ধিমত্তার ব্যবহার', category: 'Technology', sourceId: 'thedailystar', pubDate: new Date(now - 3600_000).toISOString() },
+      profile,
+      { now }
+    );
+    const otherScore = scoreArticleInterest(
+      { title: 'স্থানীয় বাজারে সবজির দাম স্থিতিশীল', category: 'Business', sourceId: 'somoynews', pubDate: new Date(now - 3600_000).toISOString() },
+      profile,
+      { now }
+    );
+
+    expect(profile.totalSignals).toBe(1);
+    expect(techScore).toBeGreaterThan(otherScore);
+  });
+
+  it('diversifies monotonous consecutive same-category/same-source streaks via rankFeedEntriesByInterest', () => {
+    const items = [
+      { id: '1', category: 'Sports', sourceId: 'prothomalo', score: 0.90 },
+      { id: '2', category: 'Sports', sourceId: 'prothomalo', score: 0.88 },
+      { id: '3', category: 'Sports', sourceId: 'prothomalo', score: 0.86 },
+      { id: '4', category: 'Technology', sourceId: 'thedailystar', score: 0.84 },
+      { id: '5', category: 'Economy', sourceId: 'bdnews24', score: 0.82 },
+    ];
+
+    const ranked = rankFeedEntriesByInterest(
+      items,
+      (item) => item.score,
+      (item) => item,
+      () => 0
+    );
+
+    // Top item stays #1, but #2 should diversify instead of 3 consecutive Sports/prothomalo cards
+    expect(ranked[0].id).toBe('1');
+    expect(ranked[1].id).toBe('4');
   });
 });

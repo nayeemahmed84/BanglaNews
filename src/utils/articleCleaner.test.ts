@@ -318,4 +318,106 @@ describe('articleCleaner advanced intelligence (prose island, inline surgery, de
         expect(cleaned).not.toContain('gdn-300x250.gif');
         expect(cleaned).not.toContain('advertisements/179218');
     });
+
+    it('produces identical fingerprints for rotating date/month/URL/email boilerplate across days', () => {
+        const day1 = 'প্রকাশিত: ০২ ডিসেম্বর ২০২৬, সোমবার | যোগাযোগ: desk@portal.com | https://portal.com/a';
+        const day2 = 'প্রকাশিত: ১৫ জানুয়ারি ২০২৭, বৃহস্পতিবার | যোগাযোগ: editor@portal.com | https://portal.com/b';
+        expect(hashArticleBlock(day1)).toBeTruthy();
+        expect(hashArticleBlock(day1)).toBe(hashArticleBlock(day2));
+    });
+
+    it('strips mid-article inline Read-More cards, social embed stubs, paywall prompts, and dangling trailing headings while protecting genuine journalism', () => {
+        const html = `
+            <article>
+                <div>প্রচ্ছদ > জাতীয় > রাজধানী</div>
+                <p>রাজধানীর যানজট নিরসনে নতুন উড়ালসড়ক নির্মাণের অনুমোদন দিয়েছে সরকার।</p>
+                <p>আরও পড়ুন: <a href="/news/999">ঢাকায় নতুন মেট্রোরেল রুটের সম্ভাব্যতা যাচাই শুরু</a></p>
+                <p>Read also: <a href="/news/888">Dhaka Metro Rail expansion approved</a></p>
+                <p>View this post on Instagram</p>
+                <p>সড়ক পরিবহন মন্ত্রণালয়ের সচিব বলেন, “নতুন এই প্রকল্প বাস্তবায়িত হলে নগরবাসীর যাতায়াত সহজ হবে এবং অর্থনৈতিক কার্যক্রম আরও গতিশীল হবে।” এছাড়া সামাজিক যোগাযোগমাধ্যমে ছড়ানো গুজব ও কুকিজ ব্যবহার নিয়ে সতর্ক থাকার পরামর্শ দেন তিনি।</p>
+                <p>Subscribe to read the full story and unlock full access.</p>
+                <h3>আরও দেখুন</h3>
+            </article>
+        `;
+
+        const cleaned = cleanArticleDom(html);
+        expect(cleaned).toContain('নতুন উড়ালসড়ক নির্মাণের অনুমোদন');
+        expect(cleaned).toContain('সড়ক পরিবহন মন্ত্রণালয়ের সচিব বলেন');
+        expect(cleaned).not.toContain('প্রচ্ছদ > জাতীয়');
+        expect(cleaned).not.toContain('আরও পড়ুন:');
+        expect(cleaned).not.toContain('Read also:');
+        expect(cleaned).not.toContain('View this post on Instagram');
+        expect(cleaned).not.toContain('Subscribe to read');
+        expect(cleaned).not.toContain('আরও দেখুন');
+    });
+
+    it('performs DOM-aware inline surgery on wrapped prefixes/suffixes, English datelines, and glued Bangla punctuation (idempotently)', () => {
+        const html = `
+            <article>
+                <p><strong>অনলাইন ডেস্ক:</strong> বগুড়া: শহরের প্রধান সড়কে নতুন ট্রাফিক সিগন্যাল চালু হয়েছে ।নগরবাসী এই উদ্যোগকে স্বাগত জানিয়েছেন ,বলে জানা গেছে। <span>/এসএনআর/এএসএম</span></p>
+                <p>দ্বিতীয় পর্যায়ে আরও দশটি মোড়ে আধুনিক ক্যামেরা বসানো হবে বলে সংশ্লিষ্ট কর্তৃপক্ষ জানিয়েছে। <strong>আরও পড়ুন: </strong><a href="/more">বগুড়ায় নতুন প্রকল্প</a></p>
+            </article>
+        `;
+
+        const cleanedOnce = cleanArticleDom(html);
+        const cleanedTwice = cleanArticleDom(cleanedOnce);
+        const doc = new DOMParser().parseFromString(cleanedTwice, 'text/html');
+
+        expect(cleanedTwice).not.toContain('অনলাইন ডেস্ক');
+        expect(cleanedTwice).not.toContain('/এসএনআর/এএসএম');
+        expect(cleanedTwice).not.toContain('আরও পড়ুন');
+        expect(cleanedTwice).toContain('হয়েছে। নগরবাসী');
+        expect(cleanedTwice).toContain('জানিয়েছেন, বলে');
+        expect(doc.querySelectorAll('strong.article-dateline')).toHaveLength(1);
+        expect(doc.querySelector('strong.article-dateline')?.textContent).toBe('বগুড়া:');
+
+        const enHtml = `<article><p>DHAKA, Dec 2 (UNB) – The Ministry of Finance announced a new digital tax initiative today. <strong>(UNB)</strong></p></article>`;
+        const enCleaned = cleanArticleDom(enHtml);
+        const enDoc = new DOMParser().parseFromString(enCleaned, 'text/html');
+        expect(enDoc.querySelector('strong.article-dateline')?.textContent).toBe('DHAKA, Dec 2 (UNB):');
+        expect(enCleaned).not.toContain('<strong>(UNB)</strong>');
+    });
+
+    it('deduplicates truncated lead echoes (keeping the fuller paragraph) and consecutive identical headings', () => {
+        const html = `
+            <article>
+                <p>রাজধানীর যানজট নিরসনে নতুন মেট্রোরেল রুট নির্মাণের সিদ্ধান্ত নিয়েছে সরকার।</p>
+                <p>রাজধানীর যানজট নিরসনে নতুন মেট্রোরেল রুট নির্মাণের সিদ্ধান্ত নিয়েছে সরকার এবং আগামী মাস থেকেই এর সম্ভাব্যতা যাচাইয়ের কাজ শুরু হবে বলে জানিয়েছেন কর্মকর্তারা।</p>
+                <h3>প্রকল্পের বিবরণ</h3>
+                <h3>প্রকল্পের বিবরণ</h3>
+                <p>এই প্রকল্পে মোট ব্যয় ধরা হয়েছে পনেরো হাজার কোটি টাকা এবং তিন বছরের মধ্যে কাজ শেষ হবে।</p>
+            </article>
+        `;
+
+        const cleaned = cleanArticleDom(html);
+        const doc = new DOMParser().parseFromString(cleaned, 'text/html');
+        const paragraphs = Array.from(doc.querySelectorAll('p'));
+        const headings = Array.from(doc.querySelectorAll('h3'));
+
+        expect(paragraphs).toHaveLength(2);
+        expect(paragraphs[0].textContent).toContain('সম্ভাব্যতা যাচাইয়ের কাজ শুরু হবে');
+        expect(headings).toHaveLength(1);
+    });
+
+    it('handles glued Bangla dari, English initials, leaf prose <div>s, single <br> breaks, bold subheadings, and straight pull-quotes', () => {
+        const glued = 'প্রথম বাক্য শেষ হয়েছে।দ্বিতীয় বাক্য এখানে শুরু। A. K. Fazlul Huq spoke on Dec. 2 in Dhaka. তৃতীয় বাক্য শেষ।';
+        const sentences = splitIntoSentences(glued);
+        expect(sentences).toHaveLength(4);
+        expect(sentences[2]).toContain('A. K. Fazlul Huq');
+        expect(sentences[2]).toContain('Dec. 2');
+
+        const richHtml = `
+            <div>প্রথম অনুচ্ছেদে জানানো হয়েছে যে দেশের রপ্তানি আয় চলতি অর্থবছরে উল্লেখযোগ্য হারে বৃদ্ধি পেয়েছে।<br>দ্বিতীয় অনুচ্ছেদে অর্থনীতিবিদরা বলেছেন যে তৈরি পোশাক খাতের পাশাপাশি তথ্যপ্রযুক্তি খাতেও বড় প্রবৃদ্ধি হয়েছে।</div>
+            <p><strong>বিশেষজ্ঞদের মতামত</strong></p>
+            <p>অর্থনীতিবিদরা মনে করছেন এই ধারা অব্যাহত থাকলে বৈদেশিক মুদ্রার রিজার্ভ দ্রুত শক্তিশালী হবে।</p>
+            <p>"রপ্তানি বহুমুখীকরণ ও দক্ষ জনশক্তি তৈরিতে বিনিয়োগ বাড়ালে আগামী পাঁচ বছরে বাংলাদেশের অর্থনীতি নতুন উচ্চতায় পৌঁছাবে।"</p>
+        `;
+
+        const formatted = formatArticleHtmlForReadability(richHtml);
+        const doc = new DOMParser().parseFromString(formatted, 'text/html');
+
+        expect(doc.querySelectorAll('p').length).toBeGreaterThanOrEqual(3);
+        expect(doc.querySelector('h3.article-subheading')?.textContent).toBe('বিশেষজ্ঞদের মতামত');
+        expect(doc.querySelector('blockquote.article-pullquote')?.textContent).toContain('রপ্তানি বহুমুখীকরণ');
+    });
 });

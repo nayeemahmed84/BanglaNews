@@ -1,5 +1,6 @@
 import { normalizeCategoryId } from '../utils/categories';
 import { getValidTimestamp } from '../utils/dateUtils';
+import { normalizeBanglaText, stripHtmlTags } from '../utils/articleCleaner';
 import {
   getPreference,
   setPreference,
@@ -105,12 +106,59 @@ export function decayFeatureScore(
   return weight.score * decayFactor;
 }
 
+const BANGLA_SUFFIXES = [
+  'গুলোর', 'গুলির', 'গুলোকে', 'গুলিকে', 'গুলোতে', 'গুলিতে',
+  'গুলো', 'গুলি', 'দেরকে', 'দের', 'টার', 'টির', 'টাকে', 'টিকে',
+  'টাতে', 'টিতে', 'য়ের', 'য়ে', 'ের', 'এর', 'কে', 'তে', 'রা', 'টা', 'টি',
+];
+
 /**
- * Extracts normalized Bengali and English topic tokens from an article's title and summary.
+ * Light Bangla & English inflection stemmer + NFC normalizer so inflected forms
+ * (e.g. "ক্রিকেটের", "ক্রিকেটে", "ক্রিকেট" or "শেয়ারবাজার" / "শেয়ারবাজার")
+ * map to the same interest keyword.
+ */
+export function stemInterestToken(rawWord: string): string {
+  const word = normalizeBanglaText(rawWord).toLowerCase();
+  if (!word) return '';
+
+  // Bangla inflectional suffix stripping (only when stem stays >= 3 code units)
+  if (/[\u0980-\u09FF]/.test(word)) {
+    for (const suffix of BANGLA_SUFFIXES) {
+      if (word.endsWith(suffix) && word.length - suffix.length >= 3) {
+        return word.slice(0, -suffix.length);
+      }
+    }
+    // Single-char locative/genitive suffixes: ে (ক্রিকেটে -> ক্রিকেট), য় (ঢাকায় -> ঢাকা), র (ঢাকার -> ঢাকা)
+    if (word.endsWith('ে') && word.length >= 4) {
+      return word.slice(0, -1);
+    }
+    if ((word.endsWith('র') || word.endsWith('য়')) && word.length >= 5) {
+      return word.slice(0, -1);
+    }
+    return word;
+  }
+
+  // Light English plural stripping (e.g. "elections" -> "election", "markets" -> "market")
+  if (word.length >= 5 && word.endsWith('s') && !/(?:ss|us|is)$/.test(word)) {
+    if (word.endsWith('ies') && word.length >= 6) {
+      return word.slice(0, -3) + 'y';
+    }
+    return word.slice(0, -1);
+  }
+
+  return word;
+}
+
+/**
+ * Extracts normalized, lightly-stemmed Bengali and English topic tokens from an article's
+ * title and summary (falling back to shortContent / leading content snippet when summary is absent).
  */
 export function extractInterestKeywords(article: Partial<NewsArticle> | null | undefined): string[] {
   if (!article) return [];
-  const rawText = `${article.title || ''} ${article.summary || ''}`.trim();
+  const snippet = article.summary
+    || article.shortContent
+    || (article.content ? stripHtmlTags(article.content).slice(0, 220) : '');
+  const rawText = normalizeBanglaText(`${article.title || ''} ${snippet}`);
   if (!rawText) return [];
 
   const cleaned = rawText
@@ -125,13 +173,18 @@ export function extractInterestKeywords(article: Partial<NewsArticle> | null | u
   const tokens: string[] = [];
 
   for (const rawWord of cleaned.split(' ')) {
-    const word = rawWord.trim();
-    if (word.length < 3) continue;
-    if (/^[০-৯0-9]+$/.test(word)) continue;
-    if (INTEREST_STOP_WORDS.has(word)) continue;
-    if (seen.has(word)) continue;
-    seen.add(word);
-    tokens.push(word);
+    const trimmed = rawWord.trim();
+    if (trimmed.length < 3) continue;
+    if (/^[০-৯0-9]+$/.test(trimmed)) continue;
+    if (INTEREST_STOP_WORDS.has(trimmed)) continue;
+
+    const stemmed = stemInterestToken(trimmed);
+    if (stemmed.length < 3) continue;
+    if (INTEREST_STOP_WORDS.has(stemmed)) continue;
+    if (seen.has(stemmed)) continue;
+
+    seen.add(stemmed);
+    tokens.push(stemmed);
     if (tokens.length >= 12) break;
   }
 
@@ -308,9 +361,53 @@ export function applyQuickSkipToProfile(
 }
 
 /**
+ * Applies an explicit positive interest signal when a user bookmarks a card directly from the feed.
+ */
+export function applyBookmarkToProfile(
+  profile: UserInterestProfile | null | undefined,
+  article: Partial<NewsArticle> | null | undefined,
+  now: number = Date.now()
+): UserInterestProfile {
+  if (!article || (!article.title && !article.category && !article.source)) {
+    return profile ?? createEmptyInterestProfile(now);
+  }
+
+  const base = profile ?? createEmptyInterestProfile(now);
+  const next: UserInterestProfile = {
+    version: 1,
+    updatedAt: now,
+    totalSignals: (base.totalSignals || 0) + 1,
+    categories: { ...base.categories },
+    sources: { ...base.sources },
+    keywords: { ...base.keywords },
+  };
+
+  const bookmarkDelta = 0.55;
+  const categoryKey = article.category ? normalizeCategoryId(article.category) : '';
+  if (categoryKey && categoryKey !== 'All') {
+    updateFeatureWeight(next.categories, categoryKey, bookmarkDelta * 1.0, CATEGORY_HALF_LIFE_MS, now);
+  }
+
+  const sourceKey = (article.sourceId || article.source || '').trim().toLowerCase();
+  if (sourceKey) {
+    updateFeatureWeight(next.sources, sourceKey, bookmarkDelta * 0.7, SOURCE_HALF_LIFE_MS, now);
+  }
+
+  const keywords = extractInterestKeywords(article);
+  if (keywords.length > 0) {
+    for (const kw of keywords) {
+      updateFeatureWeight(next.keywords, kw, bookmarkDelta * 0.9, KEYWORD_HALF_LIFE_MS, now);
+    }
+    next.keywords = pruneKeywords(next.keywords, now);
+  }
+
+  return next;
+}
+
+/**
  * Scores a single unread article for the user by combining:
- * 1. Dynamic time-decayed interest affinity (category + keywords + source + followed topics)
- * 2. Freshness decay (so breaking news stays competitive)
+ * 1. Dynamic time-decayed interest affinity (category + multi-keyword coverage + source + followed topics)
+ * 2. Freshness decay + breaking-news boost (so very fresh stories stay competitive)
  */
 export function scoreArticleInterest(
   article: Partial<NewsArticle> | null | undefined,
@@ -325,20 +422,29 @@ export function scoreArticleInterest(
   const ageHours = pubTs !== null ? Math.max(0, (now - pubTs) / (60 * 60 * 1000)) : 72;
   const freshness = 1 / (1 + ageHours / 12);
 
-  // Followed topics explicit boost
+  // Subtle breaking-news boost for very fresh articles (< 2 hours old)
+  const breakingBoost = ageHours < 2 ? (1 - ageHours / 2) * 0.14 : 0;
+
+  // Followed topics explicit boost (NFC-normalized so Bangla composition differences always match)
   let followedBoost = 0;
   if (options.followedTopics && options.followedTopics.length > 0) {
-    const haystack = `${article.title || ''} ${article.summary || ''}`.toLowerCase();
+    const haystack = normalizeBanglaText(
+      `${article.title || ''} ${article.summary || article.shortContent || ''}`
+    ).toLowerCase();
+    let topicHits = 0;
     for (const topic of options.followedTopics) {
-      if (topic && haystack.includes(topic.toLowerCase())) {
-        followedBoost = 0.28;
-        break;
+      const normTopic = normalizeBanglaText(topic).toLowerCase();
+      if (normTopic && haystack.includes(normTopic)) {
+        topicHits++;
       }
+    }
+    if (topicHits > 0) {
+      followedBoost = Math.min(0.40, 0.28 + (topicHits - 1) * 0.06);
     }
   }
 
   if (!profile || profile.totalSignals === 0) {
-    return freshness + followedBoost;
+    return freshness + breakingBoost + followedBoost;
   }
 
   // 1. Category affinity in [-1, 1]
@@ -351,7 +457,7 @@ export function scoreArticleInterest(
   const srcRaw = sourceKey ? decayFeatureScore(profile.sources[sourceKey], SOURCE_HALF_LIFE_MS, now) : 0;
   const srcAffinity = Math.tanh(srcRaw / 2.0);
 
-  // 3. Keyword / topic affinity in [-1, 1] (average of top 3 strongest matching keywords)
+  // 3. Keyword / topic affinity in [-1, 1] (top 3 matching keywords, weighted by match coverage)
   const keywords = extractInterestKeywords(article);
   let kwAffinity = 0;
   if (keywords.length > 0) {
@@ -363,23 +469,25 @@ export function scoreArticleInterest(
 
     if (matchedScores.length > 0) {
       const avg = matchedScores.reduce((sum, val) => sum + val, 0) / matchedScores.length;
-      kwAffinity = Math.tanh(avg / 1.5);
+      const coverageFactor = 0.65 + 0.35 * (matchedScores.length / 3);
+      kwAffinity = Math.tanh(avg / 1.5) * coverageFactor;
     }
   }
 
-  const affinity = 0.38 * catAffinity + 0.42 * kwAffinity + 0.20 * srcAffinity + followedBoost;
+  const affinity = 0.36 * catAffinity + 0.44 * kwAffinity + 0.20 * srcAffinity + followedBoost;
 
   // Gradually ramp personalization strength as the user accumulates reading signals (1 -> 5+)
   const confidence = Math.min(1, profile.totalSignals / 5);
   const affinityWeight = 0.30 + 0.40 * confidence; // 0.30 -> 0.70
   const freshnessWeight = 1 - affinityWeight;       // 0.70 -> 0.30
 
-  return affinityWeight * affinity + freshnessWeight * freshness;
+  return affinityWeight * affinity + freshnessWeight * freshness + breakingBoost;
 }
 
 /**
  * Scores a feed entry (either a single article or a cluster of related articles).
- * Clusters receive the best score across their articles plus a slight multi-source coverage boost.
+ * Clusters receive the best score across their articles plus a multi-source coverage boost
+ * (stronger when the multi-outlet story is fresh breaking news).
  */
 export function scoreFeedEntryInterest(
   articles: Partial<NewsArticle>[],
@@ -387,14 +495,114 @@ export function scoreFeedEntryInterest(
   options: { now?: number; followedTopics?: string[] } = {}
 ): number {
   if (!articles || articles.length === 0) return -Infinity;
+  const now = options.now ?? Date.now();
   let best = -Infinity;
+  let newestAgeHours = Infinity;
+
   for (const article of articles) {
     const s = scoreArticleInterest(article, profile, options);
     if (s > best) best = s;
+    const ts = getValidTimestamp(article);
+    if (ts !== null) {
+      const age = Math.max(0, (now - ts) / (60 * 60 * 1000));
+      if (age < newestAgeHours) newestAgeHours = age;
+    }
   }
-  // Small boost for stories covered by multiple outlets
-  const clusterBoost = articles.length > 1 ? Math.min(0.12, (articles.length - 1) * 0.04) : 0;
+
+  // Multi-outlet stories get a coverage boost (extra weight if breaking within last 4h)
+  let clusterBoost = 0;
+  if (articles.length > 1) {
+    const baseCluster = Math.min(0.14, (articles.length - 1) * 0.045);
+    const breakingMultiplier = newestAgeHours < 4 ? 1.5 : 1.0;
+    clusterBoost = baseCluster * breakingMultiplier;
+  }
+
   return best + clusterBoost;
+}
+
+/**
+ * Diversity-aware reranker (MMR-lite) for unread feed entries:
+ * Preserves top-interest ranking while gently penalizing monotonous consecutive
+ * streaks of the same category or source so the feed stays balanced and engaging.
+ */
+export function rankFeedEntriesByInterest<T>(
+  entries: T[],
+  getScore: (entry: T) => number,
+  getPrimaryArticle: (entry: T) => Partial<NewsArticle> | null | undefined,
+  fallbackCompare: (a: T, b: T) => number
+): T[] {
+  if (entries.length <= 2) {
+    return [...entries].sort((a, b) => {
+      const diff = getScore(b) - getScore(a);
+      return Math.abs(diff) > 1e-6 ? diff : fallbackCompare(a, b);
+    });
+  }
+
+  // Initial sort by pure interest score descending
+  const pool = entries
+    .map((entry) => {
+      const primary = getPrimaryArticle(entry);
+      return {
+        entry,
+        baseScore: getScore(entry),
+        category: primary?.category ? normalizeCategoryId(primary.category) : '',
+        source: (primary?.sourceId || primary?.source || '').trim().toLowerCase(),
+      };
+    })
+    .sort((a, b) => {
+      const diff = b.baseScore - a.baseScore;
+      return Math.abs(diff) > 1e-6 ? diff : fallbackCompare(a.entry, b.entry);
+    });
+
+  const result: T[] = [];
+  const recentCategories: string[] = [];
+  const recentSources: string[] = [];
+  const WINDOW = 18;
+
+  while (pool.length > 0) {
+    const lookahead = Math.min(pool.length, WINDOW);
+    let bestIdx = 0;
+    let bestAdjusted = -Infinity;
+
+    for (let i = 0; i < lookahead; i++) {
+      const cand = pool[i];
+      let penalty = 0;
+
+      // Consecutive same-category streak penalty
+      if (cand.category && recentCategories.length > 0 && recentCategories[recentCategories.length - 1] === cand.category) {
+        penalty += 0.08;
+        if (recentCategories.length > 1 && recentCategories[recentCategories.length - 2] === cand.category) {
+          penalty += 0.12;
+        }
+      }
+
+      // Consecutive same-source streak penalty
+      if (cand.source && recentSources.length > 0 && recentSources[recentSources.length - 1] === cand.source) {
+        penalty += 0.07;
+        if (recentSources.length > 1 && recentSources[recentSources.length - 2] === cand.source) {
+          penalty += 0.10;
+        }
+      }
+
+      // Recent-3 window repetition penalty
+      if (cand.source && recentSources.slice(-3).filter((s) => s === cand.source).length >= 2) {
+        penalty += 0.04;
+      }
+
+      const adjusted = cand.baseScore - penalty;
+      if (adjusted > bestAdjusted + 1e-6) {
+        bestAdjusted = adjusted;
+        bestIdx = i;
+      }
+    }
+
+    const [chosen] = pool.splice(bestIdx, 1);
+    result.push(chosen.entry);
+    recentCategories.push(chosen.category);
+    recentSources.push(chosen.source);
+  }
+
+  return result;
 }
 
 export async function loadInterestProfile(): Promise<UserInterestProfile> {
