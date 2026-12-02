@@ -38,6 +38,7 @@ interface RatioSpec {
     label: string;
     width: number;
     height: number;
+    exportScale: number;
 }
 
 interface PhotoCardPrefs {
@@ -341,7 +342,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const statusTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const [template, setTemplate] = useState(image ? 'tv-dark' : 'quote-card');
-    const [ratioId, setRatioId] = useState('landscape');
+    const [ratioId, setRatioId] = useState('square');
     const [focalId, setFocalId] = useState('top');
     const [highlightEnabled, setHighlightEnabled] = useState(true);
     const [showCategory, setShowCategory] = useState(true);
@@ -352,7 +353,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const userModifiedPrefsRef = useRef(false);
     const latestPrefsRef = useRef<PhotoCardPrefs>({
         template: image ? 'tv-dark' : 'quote-card',
-        ratioId: 'landscape',
+        ratioId: 'square',
         focalId: 'top',
         highlightEnabled: true,
         showCategory: true,
@@ -623,9 +624,10 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         );
 
         const bgColor = template === 'editorial-light' ? '#faf9f6' : '#0b1120';
+        const exportScale = activeRatio.exportScale || 3;
 
         const canvasPromise = html2canvas(exportRef.current, {
-            scale: 2,
+            scale: exportScale,
             width: activeRatio.width,
             height: activeRatio.height,
             windowWidth: activeRatio.width,
@@ -646,9 +648,9 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
 
         const canvas = await Promise.race([canvasPromise, timeoutPromise]);
 
-        // Guarantee exact 1080p pixel dimensions (1080x1080, 1080x1350, or 1080x1920)
-        const targetWidth = activeRatio.width * 2;
-        const targetHeight = activeRatio.height * 2;
+        // Guarantee exact high-resolution social media pixel dimensions
+        const targetWidth = activeRatio.width * exportScale;
+        const targetHeight = activeRatio.height * exportScale;
         let outputCanvas: HTMLCanvasElement = canvas;
         if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
             const resized = document.createElement('canvas');
@@ -665,7 +667,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
             }
         }
 
-        const quality = mimeType === 'image/jpeg' ? 0.95 : 1.0;
+        const quality = mimeType === 'image/jpeg' ? 0.96 : 1.0;
 
         return new Promise<Blob>((resolve, reject) => {
             try {
@@ -677,7 +679,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                 reject(err);
             }
         });
-    }, [activeRatio.height, activeRatio.width, exportImageUrl, hasUsableImage, template]);
+    }, [activeRatio.exportScale, activeRatio.height, activeRatio.width, exportImageUrl, hasUsableImage, template]);
 
     const saveBlobToDisk = useCallback(async (blob: Blob) => {
         const filename = `bangla-news-${template}-${ratioId}-${Date.now()}.jpg`;
@@ -822,7 +824,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                 ফটো কার্ড স্টুডিও
                             </h3>
                             <p className="share-card-subtitle">
-                                {activeRatio.width * 2} × {activeRatio.height * 2} px • JPG
+                                {activeRatio.width * activeRatio.exportScale} × {activeRatio.height * activeRatio.exportScale} px • হাই-রেজোলিউশন JPG
                             </p>
                         </div>
                     </div>

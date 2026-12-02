@@ -14,8 +14,8 @@ const mockCanvasToBlob = vi.fn((cb: (blob: Blob | null) => void, type = 'image/j
 
 const mockHtml2Canvas = vi.fn((..._args: unknown[]) =>
     Promise.resolve({
-        width: 1920,
-        height: 1080,
+        width: 2160,
+        height: 2160,
         toBlob: mockCanvasToBlob
     })
 );
@@ -118,7 +118,7 @@ describe('ShareCard Studio', () => {
 
         // Switch aspect ratio to 4:5 Portrait
         fireEvent.click(getByRole('radio', { name: /৪:৫ পোর্ট্রেট/ }));
-        expect(getByText(/1080 × 1350 px/)).not.toBeNull();
+        expect(getByText(/1620 × 2025 px/)).not.toBeNull();
 
         // Toggle highlight off
         fireEvent.click(getByRole('button', { name: /হাইলাইট/ }));
@@ -141,10 +141,10 @@ describe('ShareCard Studio', () => {
         );
 
         const [, options] = mockHtml2Canvas.mock.calls[0] as [unknown, { scale?: number; width?: number; height?: number }];
-        expect(options.scale).toBe(2);
-        expect(options.width).toBe(960);
+        expect(options.scale).toBe(4);
+        expect(options.width).toBe(540);
         expect(options.height).toBe(540);
-        expect(mockCanvasToBlob).toHaveBeenCalledWith(expect.any(Function), 'image/jpeg', 0.95);
+        expect(mockCanvasToBlob).toHaveBeenCalledWith(expect.any(Function), 'image/jpeg', 0.96);
         const [, savedFilename] = mockSaveAs.mock.calls[0] as [Blob, string];
         expect(savedFilename).toMatch(/\.jpg$/);
 

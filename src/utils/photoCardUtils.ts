@@ -9,6 +9,7 @@ export interface AspectRatioOption {
     label: string;
     width: number;
     height: number;
+    exportScale: number;
 }
 
 export interface FocalPositionOption {
@@ -30,10 +31,10 @@ export const PHOTO_CARD_TEMPLATES: PhotoCardTemplate[] = [
 ];
 
 export const ASPECT_RATIOS: AspectRatioOption[] = [
-    { id: 'landscape', label: '১৬:৯ 1080p', width: 960, height: 540 },
-    { id: 'square', label: '১:১ ফিড', width: 540, height: 540 },
-    { id: 'portrait', label: '৪:৫ পোর্ট্রেট', width: 540, height: 675 },
-    { id: 'story', label: '৯:১৬ স্টোরি', width: 540, height: 960 }
+    { id: 'square', label: '১:১ ফিড', width: 540, height: 540, exportScale: 4 },
+    { id: 'portrait', label: '৪:৫ পোর্ট্রেট', width: 540, height: 675, exportScale: 3 },
+    { id: 'story', label: '৯:১৬ স্টোরি', width: 540, height: 960, exportScale: 3 },
+    { id: 'landscape', label: '১৬:৯ পোস্ট', width: 960, height: 540, exportScale: 2 }
 ];
 
 export const FOCAL_POSITIONS: FocalPositionOption[] = [
