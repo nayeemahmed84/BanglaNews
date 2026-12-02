@@ -16,6 +16,8 @@ import {
 import { sanitizeArticleHtmlResult } from '../utils/sanitizeHtml';
 import { formatPublicationDate } from '../utils/dateUtils';
 import { useModalFocusTrap } from '../utils/useModalFocusTrap';
+import { useArticleEngagementTracker } from '../hooks/useArticleEngagementTracker';
+import type { ArticleEngagementSignal } from '../services/interestProfile';
 import LazyFeatureBoundary from './LazyFeatureBoundary';
 import RelatedNews from './RelatedNews';
 import type { NewsArticle } from '../types';
@@ -34,9 +36,10 @@ interface NewsModalProps {
     onNext?: () => void;
     hasPrev?: boolean;
     hasNext?: boolean;
+    onEngagementSession?: (signal: ArticleEngagementSignal) => void;
 }
 
-const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = [], onArticleClick, onPrev, onNext, hasPrev, hasNext }: NewsModalProps) => {
+const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = [], onArticleClick, onPrev, onNext, hasPrev, hasNext, onEngagementSession }: NewsModalProps) => {
     const [fullContent, setFullContent] = useState<string | null>(null);
     const [fullContentHtml, setFullContentHtml] = useState<string | null>(null);
     const [fullImage, setFullImage] = useState<string | null>(null);
@@ -351,6 +354,20 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
     const displayImage = fullImage || image || '/placeholder-news.jpg';
     const displayContent = fullContent || content;
+
+    const expectedReadMs = useMemo(() => {
+        const rt = estimateReadingTime(displayContent || title);
+        return Math.max(15_000, Math.min(180_000, (rt.minutes || 1) * 60_000));
+    }, [displayContent, title]);
+
+    useArticleEngagementTracker({
+        article: news,
+        scrollContainerRef: modalContentRef,
+        expectedReadMs,
+        isBookmarked,
+        savedOffline,
+        onSessionComplete: onEngagementSession,
+    });
 
     const formatTextToParagraphs = (text: string): string[] => formatPlainTextForReadability(text);
 

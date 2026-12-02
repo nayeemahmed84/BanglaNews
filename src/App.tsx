@@ -7,7 +7,7 @@ import LazyFeatureBoundary from './components/LazyFeatureBoundary';
 import { fetchNewsWithStatus, searchAllSources, DEFAULT_SOURCES } from './services/newsService';
 import { setCustomProxyUrl } from './services/scraperHttp';
 import { getValidTimestamp } from './utils/dateUtils';
-import { partitionAndSortFeedEntries } from './utils/feedSections';
+import { partitionAndSortFeedEntries, compareFeedEntriesByLatest, getEntryArticles } from './utils/feedSections';
 import { applyDocumentTheme } from './utils/themeUtils';
 import { SkipLink } from './utils/accessibility';
 import { DIGEST_CATEGORY_IDS, normalizeCategoryId } from './utils/categories';
@@ -52,7 +52,19 @@ import { clusterArticles, findNewlyArrivedRelatedReadArticles } from './utils/st
 import StoryCluster, { type NewsCluster } from './components/StoryCluster';
 import { getTrendingTopics } from './utils/textAnalysis';
 import NewsTicker from './components/NewsTicker';
-import { RefreshCw, LayoutGrid, Wifi, WifiOff, Loader, ChevronUp, BookOpen, Newspaper, CheckCircle2, Clock } from 'lucide-react';
+import UpdateBanner from './components/UpdateBanner';
+import { RefreshCw, LayoutGrid, Wifi, WifiOff, Loader, ChevronUp, BookOpen, Newspaper, CheckCircle2, Clock, Sparkles } from 'lucide-react';
+import {
+  createEmptyInterestProfile,
+  loadInterestProfile,
+  saveInterestProfile,
+  applyEngagementToProfile,
+  applyQuickSkipToProfile,
+  scoreFeedEntryInterest,
+  type UserInterestProfile,
+  type ArticleEngagementSignal,
+  type UnreadSortMode,
+} from './services/interestProfile';
 import type { AppSettings, NewsArticle, NewsSource, ReadingHistory } from './types';
 import './App.css';
 
@@ -122,6 +134,11 @@ function App() {
 
   // Followed Topics state (hydrated from SQLite)
   const [followedTopics, setFollowedTopics] = useState<string[]>([]);
+
+  // Adaptive user interest profile & unread sort mode (hydrated from SQLite)
+  const [interestProfile, setInterestProfile] = useState<UserInterestProfile>(() => createEmptyInterestProfile());
+  const interestProfileRef = useRef<UserInterestProfile>(interestProfile);
+  const [unreadSortMode, setUnreadSortMode] = useState<UnreadSortMode>('interest');
 
   const [allNews, setAllNews] = useState<NewsArticle[]>([]);
   const [filteredNews, setFilteredNews] = useState<NewsArticle[]>([]);
@@ -333,6 +350,8 @@ function App() {
           hydratedViewMode,
           hydratedLastVisit,
           hydratedHistory,
+          hydratedInterestProfile,
+          hydratedUnreadSortMode,
         ] = await Promise.all([
           getSettings(DEFAULT_SETTINGS),
           getFollowedTopics(),
@@ -340,6 +359,8 @@ function App() {
           getPreference(PREFERENCE_KEYS.VIEW_MODE),
           getPreference(PREFERENCE_KEYS.LAST_VISIT_TIME, null),
           loadReadingHistoryAsync(),
+          loadInterestProfile(),
+          getPreference<UnreadSortMode | null>(PREFERENCE_KEYS.UNREAD_SORT_MODE, null),
         ]);
 
         if (cancelled) return;
@@ -355,6 +376,9 @@ function App() {
         setFollowedTopics(hydratedTopics);
         setBookmarks(new Set(hydratedBookmarks));
         setViewMode(hydratedViewMode === 'list' ? 'list' : 'grid');
+        interestProfileRef.current = hydratedInterestProfile;
+        setInterestProfile(hydratedInterestProfile);
+        setUnreadSortMode(hydratedUnreadSortMode === 'latest' ? 'latest' : 'interest');
         setLastVisitTime(
           Number.isFinite(Number(hydratedLastVisit)) && Number(hydratedLastVisit) > 0
             ? Number(hydratedLastVisit)
@@ -770,15 +794,55 @@ function App() {
     });
   }, [filteredNews, settings.enableClustering, selectedCategory, searchQuery, settings.showSourceReliability]);
 
-  // Partition into Unread (top) and Read (bottom), both sorted by latest first
-  const { unread: unreadNews, read: readNews } = useMemo<{ unread: FeedEntry[]; read: FeedEntry[] }>(
-    () =>
-      partitionAndSortFeedEntries(
-        clusteredNews as unknown as Parameters<typeof partitionAndSortFeedEntries>[0],
-        readIds
-      ) as unknown as { unread: FeedEntry[]; read: FeedEntry[] },
-    [clusteredNews, readIds]
-  );
+  const handleUnreadSortChange = useCallback((mode: UnreadSortMode) => {
+    setUnreadSortMode(mode);
+    setUnreadPage(1);
+    setPreference(PREFERENCE_KEYS.UNREAD_SORT_MODE, mode).catch((err) => {
+      console.error('Failed to persist unread sort mode:', err);
+    });
+  }, []);
+
+  const handleEngagementSession = useCallback((signal: ArticleEngagementSignal) => {
+    const updated = applyEngagementToProfile(interestProfileRef.current, signal);
+    interestProfileRef.current = updated;
+    setInterestProfile(updated);
+    saveInterestProfile(updated).catch((err) => {
+      console.error('Failed to persist user interest profile:', err);
+    });
+  }, []);
+
+  // Partition into Unread (top) and Read (bottom)
+  // Unread items sort dynamically by learned user interest (or latest first); Read items sort by latest first
+  const { unread: unreadNews, read: readNews } = useMemo<{ unread: FeedEntry[]; read: FeedEntry[] }>(() => {
+    const entries = clusteredNews as unknown as Parameters<typeof partitionAndSortFeedEntries>[0];
+    if (unreadSortMode !== 'interest') {
+      return partitionAndSortFeedEntries(entries, readIds) as unknown as {
+        unread: FeedEntry[];
+        read: FeedEntry[];
+      };
+    }
+
+    const now = Date.now();
+    const scoreCache = new Map<unknown, number>();
+    const getScore = (entry: NonNullable<typeof entries>[number]) => {
+      if (scoreCache.has(entry)) return scoreCache.get(entry)!;
+      const articles = getEntryArticles(entry) as unknown as NewsArticle[];
+      const score = scoreFeedEntryInterest(articles, interestProfile, {
+        now,
+        followedTopics,
+      });
+      scoreCache.set(entry, score);
+      return score;
+    };
+
+    return partitionAndSortFeedEntries(entries, readIds, {
+      unreadComparator: (a, b) => {
+        const diff = getScore(b) - getScore(a);
+        if (Math.abs(diff) > 1e-6) return diff;
+        return compareFeedEntriesByLatest(a, b);
+      },
+    }) as unknown as { unread: FeedEntry[]; read: FeedEntry[] };
+  }, [clusteredNews, readIds, unreadSortMode, interestProfile, followedTopics]);
 
   // Paginate Unread and Read sections independently
   const itemsPerPage = settings.itemsPerPage ?? 20;
@@ -878,15 +942,12 @@ function App() {
     });
   }, []);
 
-  const handleMarkClusterRead = useCallback((cluster: NewsCluster) => {
-    if (!cluster) return;
-    const clusterArticlesList = [cluster.primary, ...(cluster.related || [])].filter(
-      (article) => article && article.id
-    );
-    if (clusterArticlesList.length === 0) return;
+  const markArticlesAsRead = useCallback((articlesList: NewsArticle[]) => {
+    const validArticles = articlesList.filter((article) => article && article.id);
+    if (validArticles.length === 0) return;
 
     const { readIds: currentReadIds, readingHistory: currentHistory } = stateRef.current;
-    const unreadArticles = clusterArticlesList.filter((article) => !currentReadIds.has(article.id));
+    const unreadArticles = validArticles.filter((article) => !currentReadIds.has(article.id));
 
     if (unreadArticles.length > 0) {
       const nowIso = new Date().toISOString();
@@ -947,7 +1008,7 @@ function App() {
           setStorageWriteError(null);
         })
         .catch((err) => {
-          console.error('Failed to record cluster articles read in SQLite:', err);
+          console.error('Failed to record articles read in SQLite:', err);
           // Roll back only the optimistically added IDs on persistence failure
           setReadingHistoryState((prev) => {
             const nextRecords = { ...(prev.history?.records || {}) };
@@ -972,14 +1033,34 @@ function App() {
         });
     }
 
-    const idSet = new Set(clusterArticlesList.map((article) => article.id));
+    const idSet = new Set(validArticles.map((article) => article.id));
     setAllNews((prev) =>
       prev.map((a) => (idSet.has(a.id) ? { ...a, isNew: false, isCached: true, isRead: true } : a))
     );
     markArticlesOpened(Array.from(idSet)).catch((err) => {
-      console.error('Failed to update cluster articles read state in SQLite cache:', err);
+      console.error('Failed to update articles read state in SQLite cache:', err);
     });
+
+    // Learn mild skip signal when user marks unread cards as read without opening them
+    if (unreadArticles.length > 0) {
+      const updatedProfile = applyQuickSkipToProfile(interestProfileRef.current, unreadArticles);
+      interestProfileRef.current = updatedProfile;
+      setInterestProfile(updatedProfile);
+      saveInterestProfile(updatedProfile).catch((err) => {
+        console.error('Failed to persist quick-skip interest update:', err);
+      });
+    }
   }, []);
+
+  const handleMarkArticleRead = useCallback((article: NewsArticle) => {
+    if (!article) return;
+    markArticlesAsRead([article]);
+  }, [markArticlesAsRead]);
+
+  const handleMarkClusterRead = useCallback((cluster: NewsCluster) => {
+    if (!cluster) return;
+    markArticlesAsRead([cluster.primary, ...(cluster.related || [])]);
+  }, [markArticlesAsRead]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -1298,10 +1379,28 @@ function App() {
                   <h3 id="unread-section-heading">অপঠিত সংবাদ</h3>
                   <span className="section-count unread-count">{unreadNews.length} টি</span>
                 </div>
-                <span className="sort-indicator">
-                  <Clock size={13} />
-                  সর্বশেষ আগে
-                </span>
+                <div className="unread-sort-toggle" role="group" aria-label="অপঠিত সংবাদ সাজানোর ধরন">
+                  <button
+                    type="button"
+                    className={`unread-sort-btn ${unreadSortMode === 'interest' ? 'active' : ''}`}
+                    onClick={() => handleUnreadSortChange('interest')}
+                    aria-pressed={unreadSortMode === 'interest'}
+                    title="আপনার পাঠাভ্যাস ও আগ্রহের ভিত্তিতে সাজানো"
+                  >
+                    <Sparkles size={13} />
+                    <span>আগ্রহ অনুযায়ী</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`unread-sort-btn ${unreadSortMode === 'latest' ? 'active' : ''}`}
+                    onClick={() => handleUnreadSortChange('latest')}
+                    aria-pressed={unreadSortMode === 'latest'}
+                    title="সর্বশেষ প্রকাশিত সংবাদ আগে"
+                  >
+                    <Clock size={13} />
+                    <span>সর্বশেষ আগে</span>
+                  </button>
+                </div>
               </div>
 
               {displayedUnread.length > 0 ? (
@@ -1312,7 +1411,7 @@ function App() {
                       const prevTs = index > 0 ? getValidTimestamp(displayedUnread[index - 1].primary) : null;
                       const isItemOlderThanVisit = itemTs !== null && itemTs < lastVisitTime;
                       const prevItemOlder = prevTs !== null && prevTs < lastVisitTime;
-                      const showSeparator = index > 0 && isItemOlderThanVisit && !prevItemOlder;
+                      const showSeparator = unreadSortMode === 'latest' && index > 0 && isItemOlderThanVisit && !prevItemOlder;
 
                       return (
                         <React.Fragment key={`unread-${item.id}`}>
@@ -1350,6 +1449,7 @@ function App() {
                                   e.stopPropagation();
                                   toggleBookmark(item.primary.id);
                                 }}
+                                onMarkAsRead={() => handleMarkArticleRead(item.primary)}
                               />
                             </div>
                           )}
@@ -1426,6 +1526,7 @@ function App() {
                                   e.stopPropagation();
                                   toggleBookmark(item.primary.id);
                                 }}
+                                onMarkAsRead={() => handleMarkArticleRead(item.primary)}
                               />
                             </div>
                           )}
@@ -1508,6 +1609,7 @@ function App() {
             }}
             hasPrev={displayedNews.findIndex(n => n.id === selectedNews.id) > 0}
             hasNext={displayedNews.findIndex(n => n.id === selectedNews.id) < displayedNews.length - 1}
+            onEngagementSession={handleEngagementSession}
           />
         </LazyFeatureBoundary>
       )}
@@ -1588,6 +1690,8 @@ function App() {
           />
         </LazyFeatureBoundary>
       )}
+
+      <UpdateBanner />
     </div>
   );
 }

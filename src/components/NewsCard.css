@@ -48,10 +48,17 @@
     background: rgba(0, 0, 0, 0.75);
 }
 
-.bookmark-btn {
+.card-top-actions {
     position: absolute;
     top: 8px;
     right: 8px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    z-index: 10;
+}
+
+.bookmark-btn {
     background: rgba(255, 255, 255, 0.9);
     border: none;
     border-radius: 50%;
@@ -61,7 +68,6 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    z-index: 10;
     box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
     transition: all 0.2s;
     color: var(--text-muted);
@@ -79,6 +85,57 @@
 
 [data-theme='dark'] .bookmark-btn {
     background: rgba(30, 30, 30, 0.9);
+}
+
+.mark-read-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(255, 255, 255, 0.9);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    cursor: pointer;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
+    transition: all 0.2s ease;
+}
+
+[data-theme='dark'] .mark-read-btn {
+    background: rgba(30, 30, 30, 0.9);
+    color: #cbd5e1;
+}
+
+.mark-read-btn:hover:not(:disabled) {
+    transform: scale(1.1);
+    color: var(--primary);
+    background: #ffffff;
+}
+
+[data-theme='dark'] .mark-read-btn:hover:not(:disabled) {
+    background: var(--primary);
+    color: #ffffff;
+}
+
+.mark-read-btn:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+.mark-read-btn.is-read,
+.mark-read-btn:disabled {
+    background: rgba(16, 185, 129, 0.9);
+    color: #ffffff;
+    cursor: default;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.15);
+}
+
+[data-theme='dark'] .mark-read-btn.is-read,
+[data-theme='dark'] .mark-read-btn:disabled {
+    background: rgba(16, 185, 129, 0.85);
+    color: #ffffff;
 }
 
 .card-image img {

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Clock, Bookmark, TrendingUp, RotateCcw } from 'lucide-react';
+import { Clock, Bookmark, TrendingUp, RotateCcw, Check } from 'lucide-react';
 import { estimateReadingTime } from '../utils/readingTime';
 import { formatPublicationDate } from '../utils/dateUtils';
 import { requestArticleSummary } from '../utils/textAnalysis';
@@ -12,10 +12,12 @@ interface NewsCardProps {
     isBookmarked?: boolean;
     isFocused?: boolean;
     onToggleBookmark?: (e: React.MouseEvent<HTMLButtonElement>) => void;
+    onMarkAsRead?: (e: React.MouseEvent<HTMLButtonElement>) => void;
     onClick?: () => void;
+    topAction?: React.ReactNode;
 }
 
-const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onClick }: NewsCardProps) => {
+const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onMarkAsRead, onClick, topAction }: NewsCardProps) => {
     const { title, pubDate, isDateUnknown, image, source, sourceColor, category, isNew, isCached, sentiment, content } = news;
     const [lazySummary, setLazySummary] = useState('');
     const readTime = estimateReadingTime(content || title);
@@ -58,20 +60,43 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onC
         }
     };
 
+    const handleMarkReadClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
+        if (!isRead && typeof onMarkAsRead === 'function') {
+            onMarkAsRead(e);
+        }
+    };
+
     const coverageCount = news.coverageCount ?? 0;
 
     return (
         <article className={classes.join(' ')}>
-            <button
-                type="button"
-                className={`bookmark-btn ${isBookmarked ? 'active' : ''}`}
-                onClick={handleBookmarkClick}
-                title={isBookmarked ? "বুকমার্ক সরান" : "বুকমার্ক করুন"}
-                aria-label={isBookmarked ? "বুকমার্ক সরান" : "বুকমার্ক করুন"}
-                aria-pressed={Boolean(isBookmarked)}
-            >
-                <Bookmark size={18} fill={isBookmarked ? "currentColor" : "none"} />
-            </button>
+            <div className="card-top-actions">
+                {topAction}
+                {!topAction && typeof onMarkAsRead === 'function' && (
+                    <button
+                        type="button"
+                        className={`mark-read-btn ${isRead ? 'is-read' : ''}`}
+                        onClick={handleMarkReadClick}
+                        disabled={Boolean(isRead)}
+                        title={isRead ? "সংবাদটি পঠিত হয়েছে" : "পঠিত হিসেবে চিহ্নিত করুন"}
+                        aria-label={isRead ? "সংবাদটি পঠিত হয়েছে" : "পঠিত হিসেবে চিহ্নিত করুন"}
+                        aria-pressed={Boolean(isRead)}
+                    >
+                        <Check size={17} />
+                    </button>
+                )}
+                <button
+                    type="button"
+                    className={`bookmark-btn ${isBookmarked ? 'active' : ''}`}
+                    onClick={handleBookmarkClick}
+                    title={isBookmarked ? "বুকমার্ক সরান" : "বুকমার্ক করুন"}
+                    aria-label={isBookmarked ? "বুকমার্ক সরান" : "বুকমার্ক করুন"}
+                    aria-pressed={Boolean(isBookmarked)}
+                >
+                    <Bookmark size={18} fill={isBookmarked ? "currentColor" : "none"} />
+                </button>
+            </div>
 
             <button
                 type="button"

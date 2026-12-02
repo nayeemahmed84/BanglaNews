@@ -56,9 +56,14 @@ export function compareFeedEntriesByLatest<T extends FeedArticleLike>(
   return compareByPubDateDesc(getEntryArticle(a), getEntryArticle(b));
 }
 
+export interface PartitionAndSortOptions<T extends FeedEntry> {
+  unreadComparator?: (a: T, b: T) => number;
+}
+
 /**
- * Partitions feed entries into `unread` and `read` arrays based on `readIds`,
- * sorting both arrays by latest publication date first.
+ * Partitions feed entries into `unread` and `read` arrays based on `readIds`.
+ * By default both arrays are sorted by latest publication date first; an optional
+ * `unreadComparator` can be supplied (e.g. dynamic user-interest ranking).
  *
  * A clustered card is placed in `read` only when all articles in that card
  * have been marked as read (so users can still see remaining unread sources
@@ -66,7 +71,8 @@ export function compareFeedEntriesByLatest<T extends FeedArticleLike>(
  */
 export function partitionAndSortFeedEntries<T extends FeedEntry>(
   entries: T[] | null | undefined,
-  readIds: Set<string> | Iterable<string> | null | undefined
+  readIds: Set<string> | Iterable<string> | null | undefined,
+  options?: PartitionAndSortOptions<T>
 ): { unread: T[]; read: T[] } {
   const list = Array.isArray(entries) ? entries : [];
   const readSet = readIds instanceof Set ? readIds : new Set<string>(readIds || []);
@@ -92,7 +98,7 @@ export function partitionAndSortFeedEntries<T extends FeedEntry>(
     }
   }
 
-  unread.sort(compareFeedEntriesByLatest);
+  unread.sort(options?.unreadComparator ?? compareFeedEntriesByLatest);
   read.sort(compareFeedEntriesByLatest);
 
   return { unread, read };

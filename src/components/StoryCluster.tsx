@@ -50,6 +50,28 @@ const StoryCluster = ({
         }
     };
 
+    const markAllReadButton = typeof onMarkAllRead === 'function' ? (
+        <button
+            type="button"
+            className={`cluster-mark-read-btn ${allRead ? 'is-read' : ''}`}
+            onClick={handleMarkAllRead}
+            disabled={allRead}
+            title={
+                allRead
+                    ? 'এই কার্ডের সব সংবাদ পঠিত হয়েছে'
+                    : 'এই কার্ডের সব সংবাদ পঠিত হিসেবে চিহ্নিত করুন'
+            }
+            aria-label={
+                allRead
+                    ? 'এই কার্ডের সব সংবাদ পঠিত হয়েছে'
+                    : 'সবগুলো পঠিত হিসেবে চিহ্নিত করুন'
+            }
+            aria-pressed={allRead}
+        >
+            <CheckCheck size={17} />
+        </button>
+    ) : null;
+
     return (
         <div className={`story-cluster ${isExpanded ? 'expanded' : ''} ${allRead ? 'all-read' : ''}`}>
             <div className="cluster-header">
@@ -72,29 +94,6 @@ const StoryCluster = ({
                         {isExpanded ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
                     </span>
                 </button>
-
-                {typeof onMarkAllRead === 'function' && (
-                    <button
-                        type="button"
-                        className={`cluster-mark-read-btn ${allRead ? 'is-read' : ''}`}
-                        onClick={handleMarkAllRead}
-                        disabled={allRead}
-                        title={
-                            allRead
-                                ? 'এই কার্ডের সব সংবাদ পঠিত হয়েছে'
-                                : 'এই কার্ডের সব সংবাদ পঠিত হিসেবে চিহ্নিত করুন'
-                        }
-                        aria-label={
-                            allRead
-                                ? 'এই কার্ডের সব সংবাদ পঠিত হয়েছে'
-                                : 'সবগুলো পঠিত হিসেবে চিহ্নিত করুন'
-                        }
-                        aria-pressed={allRead}
-                    >
-                        <CheckCheck size={15} />
-                        <span>{allRead ? 'সব পঠিত' : 'সব পঠিত করুন'}</span>
-                    </button>
-                )}
             </div>
 
             <div className="primary-article">
@@ -104,6 +103,7 @@ const StoryCluster = ({
                     isBookmarked={isBookmarked}
                     onToggleBookmark={onToggleBookmark}
                     onClick={() => onArticleClick(primary)}
+                    topAction={markAllReadButton}
                 />
             </div>
 
