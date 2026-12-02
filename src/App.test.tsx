@@ -316,4 +316,105 @@ describe('App Unread and Read sections', () => {
       expect(within(readSection).getByText('ঢাকার মেট্রোরেলের চলাচল স্থগিত, ভোগান্তিতে যাত্রীরা')).toBeTruthy();
     });
   });
+
+  it('preserves both clusters as read when marking two grouped cards read consecutively before persistence resolves', async () => {
+    const twoClusters: NewsArticle[] = [
+      {
+        id: 'c1-a',
+        title: 'ঢাকায় মেট্রোরেল চলাচল সাময়িক বন্ধ ঘোষণা',
+        pubDate: '2026-11-30T12:00:00Z',
+        isDateUnknown: false,
+        category: 'Bangladesh',
+        source: 'Prothom Alo',
+        link: 'https://example.com/c1-a',
+        content: '',
+      },
+      {
+        id: 'c1-b',
+        title: 'ঢাকার মেট্রোরেল চলাচল সাময়িক বন্ধ, ভোগান্তিতে যাত্রীরা',
+        pubDate: '2026-11-30T11:50:00Z',
+        isDateUnknown: false,
+        category: 'Bangladesh',
+        source: 'BBC Bangla',
+        link: 'https://example.com/c1-b',
+        content: '',
+      },
+      {
+        id: 'c2-a',
+        title: 'বাংলাদেশ ক্রিকেট দলের নতুন কোচ নিয়োগ সম্পন্ন',
+        pubDate: '2026-11-30T11:00:00Z',
+        isDateUnknown: false,
+        category: 'Sports',
+        source: 'Prothom Alo',
+        link: 'https://example.com/c2-a',
+        content: '',
+      },
+      {
+        id: 'c2-b',
+        title: 'বাংলাদেশ ক্রিকেট দলের নতুন কোচ নিয়োগ চূড়ান্ত',
+        pubDate: '2026-11-30T10:50:00Z',
+        isDateUnknown: false,
+        category: 'Sports',
+        source: 'Somoy News',
+        link: 'https://example.com/c2-b',
+        content: '',
+      },
+    ];
+
+    mockHistory = { version: 1, records: {} };
+    vi.mocked(getSettings).mockImplementationOnce(async (defaults: AppSettings) => ({
+      ...defaults,
+      enableClustering: true,
+      autoRefresh: false,
+    }));
+    vi.mocked(getFreshCachedArticles).mockImplementationOnce(async () => twoClusters);
+
+    // Defer both SQLite writes so they overlap and resolve out of order
+    const resolvers: Array<() => void> = [];
+    vi.mocked(recordArticlesReadAsync).mockImplementation(async (history, articles) => {
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve);
+      });
+      const nextRecords = { ...(history?.records || {}) };
+      for (const article of articles) {
+        if (article?.id) {
+          nextRecords[article.id] = {
+            id: article.id,
+            readAt: '2026-11-30T12:15:00Z',
+            dateKey: '2026-11-30',
+            category: article.category || null,
+            source: article.source || null,
+            sourceId: article.sourceId || null,
+          };
+        }
+      }
+      return { version: 1, records: nextRecords };
+    });
+
+    render(<App />);
+
+    const unreadSection = await screen.findByRole('region', { name: 'অপঠিত সংবাদ' });
+    const readSection = await screen.findByRole('region', { name: 'পঠিত সংবাদ' });
+
+    const markButtons = within(unreadSection).getAllByRole('button', {
+      name: 'সবগুলো পঠিত হিসেবে চিহ্নিত করুন',
+    });
+    expect(markButtons.length).toBe(2);
+
+    // Click both before either DB write resolves
+    fireEvent.click(markButtons[0]);
+    fireEvent.click(markButtons[1]);
+
+    // Resolve second write before first to simulate out-of-order completion
+    expect(resolvers.length).toBe(2);
+    resolvers[1]();
+    resolvers[0]();
+
+    await waitFor(() => {
+      expect(within(unreadSection).queryByText('ঢাকায় মেট্রোরেল চলাচল সাময়িক বন্ধ ঘোষণা')).toBeNull();
+      expect(within(unreadSection).queryByText('বাংলাদেশ ক্রিকেট দলের নতুন কোচ নিয়োগ সম্পন্ন')).toBeNull();
+      expect(within(readSection).getByText('ঢাকায় মেট্রোরেল চলাচল সাময়িক বন্ধ ঘোষণা')).toBeTruthy();
+      expect(within(readSection).getByText('বাংলাদেশ ক্রিকেট দলের নতুন কোচ নিয়োগ সম্পন্ন')).toBeTruthy();
+    });
+  });
 });

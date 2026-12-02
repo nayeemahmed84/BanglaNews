@@ -341,7 +341,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const statusTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const [template, setTemplate] = useState(image ? 'tv-dark' : 'quote-card');
-    const [ratioId, setRatioId] = useState('square');
+    const [ratioId, setRatioId] = useState('landscape');
     const [focalId, setFocalId] = useState('top');
     const [highlightEnabled, setHighlightEnabled] = useState(true);
     const [showCategory, setShowCategory] = useState(true);
@@ -352,7 +352,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const userModifiedPrefsRef = useRef(false);
     const latestPrefsRef = useRef<PhotoCardPrefs>({
         template: image ? 'tv-dark' : 'quote-card',
-        ratioId: 'square',
+        ratioId: 'landscape',
         focalId: 'top',
         highlightEnabled: true,
         showCategory: true,
@@ -574,7 +574,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         }, 3500);
     }, []);
 
-    const captureCardBlob = useCallback(async (): Promise<Blob> => {
+    const captureCardBlob = useCallback(async (mimeType: 'image/jpeg' | 'image/png' = 'image/jpeg'): Promise<Blob> => {
         if (!exportRef.current) {
             throw new Error('কার্ড এলিমেন্ট পাওয়া যায়নি');
         }
@@ -646,12 +646,33 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
 
         const canvas = await Promise.race([canvasPromise, timeoutPromise]);
 
+        // Guarantee exact 1080p pixel dimensions (1080x1080, 1080x1350, or 1080x1920)
+        const targetWidth = activeRatio.width * 2;
+        const targetHeight = activeRatio.height * 2;
+        let outputCanvas: HTMLCanvasElement = canvas;
+        if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+            const resized = document.createElement('canvas');
+            resized.width = targetWidth;
+            resized.height = targetHeight;
+            const ctx = resized.getContext('2d');
+            if (ctx) {
+                ctx.fillStyle = bgColor;
+                ctx.fillRect(0, 0, targetWidth, targetHeight);
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = 'high';
+                ctx.drawImage(canvas, 0, 0, targetWidth, targetHeight);
+                outputCanvas = resized;
+            }
+        }
+
+        const quality = mimeType === 'image/jpeg' ? 0.95 : 1.0;
+
         return new Promise<Blob>((resolve, reject) => {
             try {
-                canvas.toBlob((blob) => {
+                outputCanvas.toBlob((blob) => {
                     if (blob) resolve(blob);
                     else reject(new Error('ছবি তৈরি করা যায়নি'));
-                }, 'image/png', 1.0);
+                }, mimeType, quality);
             } catch (err) {
                 reject(err);
             }
@@ -659,14 +680,14 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     }, [activeRatio.height, activeRatio.width, exportImageUrl, hasUsableImage, template]);
 
     const saveBlobToDisk = useCallback(async (blob: Blob) => {
-        const filename = `bangla-news-${template}-${ratioId}-${Date.now()}.png`;
+        const filename = `bangla-news-${template}-${ratioId}-${Date.now()}.jpg`;
         if ((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
             const { save } = await import('@tauri-apps/plugin-dialog');
             const { writeFile } = await import('@tauri-apps/plugin-fs');
 
             const filePath = await save({
                 defaultPath: filename,
-                filters: [{ name: 'PNG Image', extensions: ['png'] }]
+                filters: [{ name: 'JPEG Image', extensions: ['jpg', 'jpeg'] }]
             });
 
             if (filePath) {
@@ -685,7 +706,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         if (exportingAction) return;
         setExportingAction('download');
         try {
-            const blob = await captureCardBlob();
+            const blob = await captureCardBlob('image/jpeg');
             const saved = await saveBlobToDisk(blob);
             if (saved) {
                 flashStatus('success', 'ফটো কার্ড সফলভাবে সংরক্ষণ করা হয়েছে!');
@@ -702,18 +723,20 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         if (exportingAction) return;
         setExportingAction('copy');
         try {
-            const blob = await captureCardBlob();
             if (
                 navigator.clipboard &&
                 typeof navigator.clipboard.write === 'function' &&
                 typeof window.ClipboardItem !== 'undefined'
             ) {
+                // Web Clipboard API requires image/png for reliable image writes
+                const pngBlob = await captureCardBlob('image/png');
                 await navigator.clipboard.write([
-                    new window.ClipboardItem({ 'image/png': blob })
+                    new window.ClipboardItem({ 'image/png': pngBlob })
                 ]);
                 flashStatus('success', 'ছবি ক্লিপবোর্ডে কপি হয়েছে! এখন ফেসবুকে পেস্ট করুন।');
             } else {
-                const saved = await saveBlobToDisk(blob);
+                const jpgBlob = await captureCardBlob('image/jpeg');
+                const saved = await saveBlobToDisk(jpgBlob);
                 if (saved) {
                     flashStatus('success', 'ক্লিপবোর্ড সমর্থিত নয় — ছবি ডাউনলোড করা হয়েছে।');
                 }
@@ -730,8 +753,8 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         if (exportingAction) return;
         setExportingAction('share');
         try {
-            const blob = await captureCardBlob();
-            const file = new File([blob], `bangla-news-${template}.png`, { type: 'image/png' });
+            const blob = await captureCardBlob('image/jpeg');
+            const file = new File([blob], `bangla-news-${template}.jpg`, { type: 'image/jpeg' });
 
             if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
                 await navigator.share({
@@ -799,7 +822,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                 ফটো কার্ড স্টুডিও
                             </h3>
                             <p className="share-card-subtitle">
-                                {activeRatio.width * 2} × {activeRatio.height * 2} px • হাই-রেজোলিউশন PNG
+                                {activeRatio.width * 2} × {activeRatio.height * 2} px • JPG
                             </p>
                         </div>
                     </div>
@@ -861,7 +884,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                         {/* Aspect Ratio Picker */}
                         <div className="sc-control-group">
                             <span className="sc-control-label">সাইজ (ফরম্যাট)</span>
-                            <div className="sc-segmented" role="radiogroup" aria-label="সাইজ নির্বাচন">
+                            <div className="sc-segmented sc-segmented--4" role="radiogroup" aria-label="সাইজ নির্বাচন">
                                 {ASPECT_RATIOS.map((ratio) => (
                                     <button
                                         key={ratio.id}
@@ -993,7 +1016,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                 </div>
             </div>
 
-            {/* Off-screen unscaled export stage for guaranteed crisp 1080px PNG capture */}
+            {/* Off-screen unscaled export stage for guaranteed crisp 1080p JPG capture */}
             <div className="share-card-export-stage" aria-hidden="true">
                 <div ref={exportRef}>
                     <PhotoCardSurface {...cardProps} />

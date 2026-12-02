@@ -9,6 +9,7 @@
         "core:default",
         "shell:allow-open",
         "dialog:allow-save",
+        "dialog:allow-message",
         {
             "identifier": "http:default",
             "allow": [

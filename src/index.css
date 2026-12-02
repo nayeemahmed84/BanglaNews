@@ -34,6 +34,7 @@ body {
   background-color: var(--background);
   color: var(--text-main);
   line-height: 1.5;
+  overflow-x: clip;
   transition: background-color 0.3s ease, color 0.3s ease;
 }
 
@@ -54,9 +55,16 @@ button {
 }
 
 .container {
-  max-width: 1200px;
+  width: 100%;
+  max-width: none;
   margin: 0 auto;
-  padding: 0 1.5rem;
+  padding: 0 clamp(0.75rem, 2vw, 2rem);
+}
+
+@media (max-width: 640px) {
+  :root {
+    --header-height: 60px;
+  }
 }
 
 /* Animations */

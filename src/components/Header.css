@@ -47,7 +47,8 @@
 
 .search-bar {
     flex: 1;
-    max-width: 500px;
+    min-width: 0;
+    max-width: 680px;
     position: relative;
     display: flex;
     align-items: center;
@@ -150,8 +151,40 @@
     color: var(--primary);
 }
 
+@media (max-width: 900px) {
+    .header-content {
+        gap: 0.75rem;
+    }
+
+    .logo-section h1 {
+        font-size: 1.25rem;
+    }
+}
+
 @media (max-width: 640px) {
+    .header-content {
+        gap: 0.5rem;
+    }
+
     .logo-section h1 {
         display: none;
+    }
+
+    .logo-icon {
+        padding: 6px;
+    }
+
+    .search-bar input {
+        padding: 8px 32px 8px 34px;
+        font-size: 0.9rem;
+    }
+
+    .header-actions {
+        gap: 4px;
+    }
+
+    .theme-toggle,
+    .settings-btn {
+        padding: 6px;
     }
 }

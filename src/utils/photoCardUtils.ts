@@ -30,6 +30,7 @@ export const PHOTO_CARD_TEMPLATES: PhotoCardTemplate[] = [
 ];
 
 export const ASPECT_RATIOS: AspectRatioOption[] = [
+    { id: 'landscape', label: '১৬:৯ 1080p', width: 960, height: 540 },
     { id: 'square', label: '১:১ ফিড', width: 540, height: 540 },
     { id: 'portrait', label: '৪:৫ পোর্ট্রেট', width: 540, height: 675 },
     { id: 'story', label: '৯:১৬ স্টোরি', width: 540, height: 960 }
@@ -105,13 +106,15 @@ export function getHeadlineFontSize(title: unknown, templateId: string, ratioId:
         baseSize -= 1;
     }
 
-    if (ratioId === 'portrait') {
+    if (ratioId === 'landscape') {
+        baseSize += 6;
+    } else if (ratioId === 'portrait') {
         baseSize += 2;
     } else if (ratioId === 'story') {
         baseSize += 4;
     }
 
-    return Math.max(18, Math.min(40, baseSize));
+    return Math.max(18, Math.min(44, baseSize));
 }
 
 export function escapeCssUrl(url: unknown): string {

@@ -63,6 +63,7 @@
 .header-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
@@ -183,7 +184,7 @@
 
 .news-grid {
   column-width: 320px;
-  column-gap: 2rem;
+  column-gap: clamp(1rem, 1.8vw, 1.75rem);
   width: 100%;
   display: block;
   /* Override grid */
@@ -204,12 +205,12 @@
 
 .news-grid.view-density-comfortable {
   column-width: 320px;
-  column-gap: 2rem;
+  column-gap: clamp(1rem, 1.8vw, 1.75rem);
 }
 
 .news-grid.view-density-spacious {
-  column-width: 360px;
-  column-gap: 3rem;
+  column-width: 380px;
+  column-gap: clamp(1.5rem, 2.5vw, 2.5rem);
 }
 
 .news-count {
@@ -299,17 +300,30 @@
 
   .header-actions {
     width: 100%;
-    justify-content: space-between;
+    justify-content: flex-start;
   }
 }
 
 @media (max-width: 640px) {
-  .news-grid {
-    grid-template-columns: 1fr;
+  .main-content {
+    padding-top: 1.25rem;
+    padding-bottom: 2.5rem;
+  }
+
+  .news-grid,
+  .news-grid.view-density-compact,
+  .news-grid.view-density-comfortable,
+  .news-grid.view-density-spacious {
+    column-count: 1;
+    column-width: auto;
   }
 
   .title-area {
     flex-wrap: wrap;
+  }
+
+  .title-area h2 {
+    font-size: 1.25rem;
   }
 }
 
@@ -398,8 +412,8 @@
 .news-grid.list-view .news-card {
   flex-direction: row;
   height: 140px;
-  max-width: 900px;
-  margin: 0 auto;
+  max-width: none;
+  margin: 0;
   width: 100%;
 }
 

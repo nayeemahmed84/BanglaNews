@@ -451,10 +451,22 @@ function App() {
 
     try {
       const nextHistory = await recordArticlesReadAsync(currentHistory, autoReadArticles);
+      const addedRecords: Record<string, (typeof nextHistory.records)[string]> = {};
+      for (const article of autoReadArticles) {
+        if (article?.id && nextHistory.records[article.id]) {
+          addedRecords[article.id] = nextHistory.records[article.id];
+        }
+      }
       setReadingHistoryState((prev) => ({
         ...prev,
         corrupted: false,
-        history: nextHistory,
+        history: {
+          version: nextHistory.version,
+          records: {
+            ...(prev.history?.records || {}),
+            ...addedRecords,
+          },
+        },
       }));
     } catch (err) {
       console.error('Failed to auto-mark related arrivals as read:', err);
@@ -834,10 +846,19 @@ function App() {
     if (settings.trackReadArticles && !readIds.has(newsItem.id)) {
       recordArticleReadAsync(currentHistory, newsItem)
         .then((nextHistory) => {
+          const persisted = nextHistory.records[newsItem.id];
           setReadingHistoryState(prev => ({
             ...prev,
             corrupted: false,
-            history: nextHistory
+            history: persisted
+              ? {
+                  version: nextHistory.version,
+                  records: {
+                    ...(prev.history?.records || {}),
+                    [newsItem.id]: persisted,
+                  },
+                }
+              : prev.history,
           }));
           setStorageWriteError(null);
         })
@@ -848,7 +869,7 @@ function App() {
     }
 
     setAllNews(prev =>
-      prev.map(a => a.id === newsItem.id ? { ...a, isNew: false, isCached: true } : a)
+      prev.map(a => a.id === newsItem.id ? { ...a, isNew: false, isCached: true, isRead: true } : a)
     );
     markArticleOpened(newsItem.id).catch((err) => {
       console.error('Failed to update article read state in SQLite cache:', err);
@@ -866,24 +887,92 @@ function App() {
     const unreadArticles = clusterArticlesList.filter((article) => !currentReadIds.has(article.id));
 
     if (unreadArticles.length > 0) {
+      const nowIso = new Date().toISOString();
+      const dateKey = nowIso.split('T')[0];
+      const optimisticRecords: Record<string, ReadingHistory['records'][string]> = {};
+      for (const article of unreadArticles) {
+        optimisticRecords[article.id] = {
+          id: article.id,
+          readAt: nowIso,
+          dateKey,
+          category: article.category || null,
+          source: article.source || null,
+          sourceId: article.sourceId || null,
+        };
+      }
+
+      // Optimistically merge into React state + ref so rapid consecutive clicks never race or revert
+      const optimisticIds = Object.keys(optimisticRecords);
+      setReadingHistoryState((prev) => {
+        const mergedHistory: ReadingHistory = {
+          version: prev.history?.version || 1,
+          records: {
+            ...(prev.history?.records || {}),
+            ...optimisticRecords,
+          },
+        };
+        stateRef.current = {
+          ...stateRef.current,
+          readingHistory: mergedHistory,
+          readIds: getReadIdsSet(mergedHistory),
+        };
+        return {
+          ...prev,
+          corrupted: false,
+          history: mergedHistory,
+        };
+      });
+
       recordArticlesReadAsync(currentHistory, unreadArticles)
         .then((nextHistory) => {
+          const persistedRecords: Record<string, ReadingHistory['records'][string]> = {};
+          for (const id of optimisticIds) {
+            if (nextHistory.records[id]) {
+              persistedRecords[id] = nextHistory.records[id];
+            }
+          }
           setReadingHistoryState((prev) => ({
             ...prev,
             corrupted: false,
-            history: nextHistory
+            history: {
+              version: nextHistory.version,
+              records: {
+                ...(prev.history?.records || {}),
+                ...persistedRecords,
+              },
+            },
           }));
           setStorageWriteError(null);
         })
         .catch((err) => {
           console.error('Failed to record cluster articles read in SQLite:', err);
+          // Roll back only the optimistically added IDs on persistence failure
+          setReadingHistoryState((prev) => {
+            const nextRecords = { ...(prev.history?.records || {}) };
+            for (const id of optimisticIds) {
+              delete nextRecords[id];
+            }
+            const rolledBackHistory: ReadingHistory = {
+              version: prev.history?.version || 1,
+              records: nextRecords,
+            };
+            stateRef.current = {
+              ...stateRef.current,
+              readingHistory: rolledBackHistory,
+              readIds: getReadIdsSet(rolledBackHistory),
+            };
+            return {
+              ...prev,
+              history: rolledBackHistory,
+            };
+          });
           setStorageWriteError('পঠিত ইতিহাস সংরক্ষণ করা যায়নি।');
         });
     }
 
     const idSet = new Set(clusterArticlesList.map((article) => article.id));
     setAllNews((prev) =>
-      prev.map((a) => (idSet.has(a.id) ? { ...a, isNew: false, isCached: true } : a))
+      prev.map((a) => (idSet.has(a.id) ? { ...a, isNew: false, isCached: true, isRead: true } : a))
     );
     markArticlesOpened(Array.from(idSet)).catch((err) => {
       console.error('Failed to update cluster articles read state in SQLite cache:', err);
@@ -1224,7 +1313,7 @@ function App() {
                       const showSeparator = index > 0 && isItemOlderThanVisit && !prevItemOlder;
 
                       return (
-                        <React.Fragment key={`unread-${item.id}-${index}`}>
+                        <React.Fragment key={`unread-${item.id}`}>
                           {showSeparator && (
                             <div className="new-separator">
                               <span>আগের খবর</span>
@@ -1306,7 +1395,7 @@ function App() {
                       const globalIndex = displayedUnread.length + index;
 
                       return (
-                        <React.Fragment key={`read-${item.id}-${index}`}>
+                        <React.Fragment key={`read-${item.id}`}>
                           {item.isCluster ? (
                             <StoryCluster
                               cluster={item}

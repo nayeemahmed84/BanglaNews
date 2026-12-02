@@ -8,13 +8,13 @@ import {
     resolveImageToDataUrl
 } from '../utils/photoCardUtils';
 
-const mockCanvasToBlob = vi.fn((cb: (blob: Blob | null) => void) => {
-    cb(new Blob(['png-bytes'], { type: 'image/png' }));
+const mockCanvasToBlob = vi.fn((cb: (blob: Blob | null) => void, type = 'image/jpeg') => {
+    cb(new Blob(['jpg-bytes'], { type }));
 });
 
 const mockHtml2Canvas = vi.fn((..._args: unknown[]) =>
     Promise.resolve({
-        width: 1080,
+        width: 1920,
         height: 1080,
         toBlob: mockCanvasToBlob
     })
@@ -125,7 +125,7 @@ describe('ShareCard Studio', () => {
         expect(container.querySelector('.pc-headline-highlight')).toBeNull();
     });
 
-    it('exports crisp fixed-size PNG via html2canvas on download', async () => {
+    it('exports crisp fixed-size 1080p JPG via html2canvas on download', async () => {
         const { getByRole, findByText } = render(
             <ShareCard news={sampleNews} onClose={() => {}} />
         );
@@ -142,8 +142,11 @@ describe('ShareCard Studio', () => {
 
         const [, options] = mockHtml2Canvas.mock.calls[0] as [unknown, { scale?: number; width?: number; height?: number }];
         expect(options.scale).toBe(2);
-        expect(options.width).toBe(540);
+        expect(options.width).toBe(960);
         expect(options.height).toBe(540);
+        expect(mockCanvasToBlob).toHaveBeenCalledWith(expect.any(Function), 'image/jpeg', 0.95);
+        const [, savedFilename] = mockSaveAs.mock.calls[0] as [Blob, string];
+        expect(savedFilename).toMatch(/\.jpg$/);
 
         expect(await findByText(/সফলভাবে সংরক্ষণ করা হয়েছে/)).not.toBeNull();
     });
