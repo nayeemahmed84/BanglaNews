@@ -1644,6 +1644,21 @@ const Settings = ({
                                 </label>
                                 <p className="help-text">খবরের উৎস এবং কাভারেজ সংক্রান্ত তথ্য দেখান</p>
                             </div>
+
+                            <div className="setting-item">
+                                <label htmlFor="custom-proxy-url">কাস্টম CORS প্রক্সি URL (ব্রাউজার মোড — ঐচ্ছিক)</label>
+                                <input
+                                    id="custom-proxy-url"
+                                    type="url"
+                                    className="select-input"
+                                    placeholder="https://my-proxy.workers.dev/?url="
+                                    value={settings.customProxyUrl || ''}
+                                    onChange={(e) => updateSetting('customProxyUrl', e.target.value)}
+                                />
+                                <p className="help-text">
+                                    নিজস্ব Cloudflare Worker বা প্রক্সি দিলে ব্রাউজারে দ্রুত ও নির্ভুলভাবে খবর লোড হবে। ফাঁকা রাখলে ডিফল্ট প্রক্সি ব্যবহৃত হবে।
+                                </p>
+                            </div>
                         </div>
                     )}
 

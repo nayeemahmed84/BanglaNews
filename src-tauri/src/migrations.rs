@@ -102,6 +102,18 @@ pub fn builtin_migrations() -> Vec<MigrationSpec> {
                     .to_string(),
             ),
         },
+        MigrationSpec {
+            version: 8,
+            name: "008_scraper_profiles".to_string(),
+            up_sql: include_str!("../../src/services/database/migrations/008_scraper_profiles.sql")
+                .to_string(),
+            down_sql: Some(
+                include_str!(
+                    "../../src/services/database/migrations/008_scraper_profiles_down.sql"
+                )
+                .to_string(),
+            ),
+        },
     ]
 }
 

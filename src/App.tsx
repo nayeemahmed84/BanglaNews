@@ -5,6 +5,7 @@ import NewsCard from './components/NewsCard';
 import TrendingBar from './components/TrendingBar';
 import LazyFeatureBoundary from './components/LazyFeatureBoundary';
 import { fetchNewsWithStatus, searchAllSources, DEFAULT_SOURCES } from './services/newsService';
+import { setCustomProxyUrl } from './services/scraperHttp';
 import { getValidTimestamp } from './utils/dateUtils';
 import { partitionAndSortFeedEntries } from './utils/feedSections';
 import { applyDocumentTheme } from './utils/themeUtils';
@@ -412,6 +413,7 @@ function App() {
   const stateRef = React.useRef({ readIds, settings, allNews, readingHistory });
   useEffect(() => {
     stateRef.current = { readIds, settings, allNews, readingHistory };
+    setCustomProxyUrl(settings.customProxyUrl);
   }, [readIds, settings, allNews, readingHistory]);
 
   // Auto-mark newly arrived articles as read if they cluster with a story the user already read

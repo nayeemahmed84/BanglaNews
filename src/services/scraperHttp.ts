@@ -23,7 +23,110 @@ export interface FetchResilientOptions {
     providers?: ProxyProvider[];
     fetchImpl?: typeof fetch;
     correlationId?: string;
+    etag?: string | null;
+    lastModified?: string | null;
 }
+
+export interface FetchResilientMetaResult {
+    text: string | null;
+    notModified: boolean;
+    etag: string | null;
+    lastModified: string | null;
+}
+
+// Optional user-configured CORS proxy URL (e.g. a free Cloudflare Worker) for browser mode
+let customProxyUrl: string | null = null;
+
+export const setCustomProxyUrl = (url: string | null | undefined): void => {
+    const trimmed = typeof url === 'string' ? url.trim() : '';
+    if (!trimmed) {
+        customProxyUrl = null;
+        return;
+    }
+    try {
+        const testUrl = trimmed.includes('{url}')
+            ? trimmed.replace('{url}', encodeURIComponent('https://example.com'))
+            : `${trimmed}${encodeURIComponent('https://example.com')}`;
+        const parsed = new URL(testUrl);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+            customProxyUrl = trimmed;
+            return;
+        }
+    } catch {
+        // Invalid URL; ignore
+    }
+    customProxyUrl = null;
+};
+
+export const getCustomProxyUrl = (): string | null => customProxyUrl;
+
+export const buildCustomProxyProvider = (templateUrl: string): ProxyProvider => ({
+    id: 'custom-proxy',
+    buildUrl: (targetUrl: string) =>
+        templateUrl.includes('{url}')
+            ? templateUrl.replace('{url}', encodeURIComponent(targetUrl))
+            : `${templateUrl}${encodeURIComponent(targetUrl)}`,
+    extractText: async (response: Response) => response.text(),
+});
+
+// Per-domain polite concurrency limiter (max 2 concurrent requests per host)
+const MAX_CONCURRENT_PER_DOMAIN = 2;
+const domainActiveCounts = new Map<string, number>();
+const domainWaitQueues = new Map<string, Array<() => void>>();
+
+const getHostKey = (url: string): string => {
+    try {
+        return new URL(url).hostname.replace(/^www\./i, '').toLowerCase();
+    } catch {
+        return 'unknown';
+    }
+};
+
+export const withDomainRateLimit = async <T>(
+    url: string,
+    task: () => Promise<T>,
+    signal?: AbortSignal
+): Promise<T> => {
+    if (signal?.aborted) throw createAbortError();
+    const host = getHostKey(url);
+    const active = domainActiveCounts.get(host) || 0;
+
+    if (active >= MAX_CONCURRENT_PER_DOMAIN) {
+        await new Promise<void>((resolve, reject) => {
+            const queue = domainWaitQueues.get(host) || [];
+            const onAbort = () => {
+                const idx = queue.indexOf(releaseWaiter);
+                if (idx >= 0) queue.splice(idx, 1);
+                reject(createAbortError());
+            };
+            const releaseWaiter = () => {
+                signal?.removeEventListener('abort', onAbort);
+                resolve();
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
+            queue.push(releaseWaiter);
+            domainWaitQueues.set(host, queue);
+        });
+    }
+
+    domainActiveCounts.set(host, (domainActiveCounts.get(host) || 0) + 1);
+    try {
+        return await task();
+    } finally {
+        const nextCount = Math.max(0, (domainActiveCounts.get(host) || 1) - 1);
+        if (nextCount === 0) {
+            domainActiveCounts.delete(host);
+        } else {
+            domainActiveCounts.set(host, nextCount);
+        }
+        const queue = domainWaitQueues.get(host);
+        if (queue && queue.length > 0) {
+            const next = queue.shift();
+            if (queue.length === 0) domainWaitQueues.delete(host);
+            next?.();
+        }
+    }
+};
 
 export const PROXY_PROVIDERS: ProxyProvider[] = [
     {
@@ -230,29 +333,64 @@ interface DirectTauriOptions {
     accept?: string;
     validate?: (text: string) => boolean;
     retries?: number;
+    etag?: string | null;
+    lastModified?: string | null;
 }
+
+const computeRetryDelayMs = (attempt: number, response?: Response): number => {
+    const retryAfter = response?.headers?.get?.('retry-after');
+    if (retryAfter) {
+        const secs = Number(retryAfter);
+        if (Number.isFinite(secs) && secs > 0) {
+            return Math.min(secs * 1000, 4000);
+        }
+    }
+    const base = 350 * Math.pow(2, attempt);
+    const jitter = Math.floor(Math.random() * 200);
+    return Math.min(base + jitter, 3500);
+};
 
 const fetchDirectTauri = async (
     url: string,
-    { signal, timeoutMs, accept, validate, retries = 1 }: DirectTauriOptions
-): Promise<string | null> => {
+    { signal, timeoutMs, accept, validate, retries = 1, etag, lastModified }: DirectTauriOptions
+): Promise<FetchResilientMetaResult | null> => {
     const { fetch: tauriFetch } = await import('@tauri-apps/plugin-http');
 
     for (let attempt = 0; attempt <= retries; attempt++) {
         if (signal?.aborted) throw createAbortError();
 
         const { controller, cleanup } = createLinkedController(signal, timeoutMs);
+        let lastResponse: Response | undefined;
         try {
+            const headers: Record<string, string> = { ...getBrowserHeaders(accept, attempt) };
+            if (etag) headers['If-None-Match'] = etag;
+            if (lastModified) headers['If-Modified-Since'] = lastModified;
+
             const response = await tauriFetch(url, {
                 method: 'GET',
-                headers: getBrowserHeaders(accept, attempt),
+                headers,
                 signal: controller.signal,
             });
+            lastResponse = response;
+
+            if (response.status === 304) {
+                return {
+                    text: null,
+                    notModified: true,
+                    etag: response.headers?.get?.('etag') || etag || null,
+                    lastModified: response.headers?.get?.('last-modified') || lastModified || null,
+                };
+            }
 
             if (response.ok) {
                 const text = await decodeResponseText(response);
                 if (!validate || validate(text)) {
-                    return text;
+                    return {
+                        text,
+                        notModified: false,
+                        etag: response.headers?.get?.('etag') || null,
+                        lastModified: response.headers?.get?.('last-modified') || null,
+                    };
                 }
                 // Blocked/invalid content on first attempt -> retry with rotated UA
             } else if (!RETRYABLE_STATUSES.has(response.status) && response.status !== 403) {
@@ -266,7 +404,7 @@ const fetchDirectTauri = async (
         }
 
         if (attempt < retries) {
-            await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+            await new Promise((resolve) => setTimeout(resolve, computeRetryDelayMs(attempt, lastResponse)));
         }
     }
 
@@ -280,6 +418,8 @@ interface ProxyRaceOptions {
     validate?: (text: string) => boolean;
     providers?: ProxyProvider[];
     fetchImpl?: typeof fetch;
+    etag?: string | null;
+    lastModified?: string | null;
 }
 
 const fetchViaProxyRace = async (
@@ -291,8 +431,10 @@ const fetchViaProxyRace = async (
         validate,
         providers = PROXY_PROVIDERS,
         fetchImpl,
+        etag,
+        lastModified,
     }: ProxyRaceOptions
-): Promise<string | null> => {
+): Promise<FetchResilientMetaResult | null> => {
     const fetchFn = fetchImpl
         || ((typeof window !== 'undefined' && typeof window.fetch === 'function')
             ? window.fetch.bind(window)
@@ -300,9 +442,14 @@ const fetchViaProxyRace = async (
 
     if (typeof fetchFn !== 'function') return null;
 
-    const ordered = getOrderedProxies(providers);
-    // Race up to 3 healthiest proxies first; if all fail, race the remaining ones
-    const batches = [ordered.slice(0, 3), ordered.slice(3)].filter((batch) => batch.length > 0);
+    const hasCustomProxy = Boolean(customProxyUrl && providers === PROXY_PROVIDERS);
+    const orderedPublic = getOrderedProxies(providers);
+    // Try user's custom proxy solo first (avoiding unnecessary public proxy requests),
+    // then race up to 3 healthiest public proxies, then remaining public proxies.
+    const batches = (hasCustomProxy
+        ? [[buildCustomProxyProvider(customProxyUrl!)], orderedPublic.slice(0, 3), orderedPublic.slice(3)]
+        : [orderedPublic.slice(0, 3), orderedPublic.slice(3)]
+    ).filter((batch) => batch.length > 0);
 
     for (const batch of batches) {
         if (signal?.aborted) throw createAbortError();
@@ -311,10 +458,26 @@ const fetchViaProxyRace = async (
             const { controller, cleanup } = createLinkedController(signal, timeoutMs);
             try {
                 const proxyUrl = provider.buildUrl(url);
+                const reqHeaders: Record<string, string> = {};
+                if (accept) reqHeaders.Accept = accept;
+                if (provider.id === 'custom-proxy') {
+                    if (etag) reqHeaders['If-None-Match'] = etag;
+                    if (lastModified) reqHeaders['If-Modified-Since'] = lastModified;
+                }
                 const response = await fetchFn(proxyUrl, {
                     signal: controller.signal,
-                    headers: accept ? { Accept: accept } : undefined,
+                    headers: Object.keys(reqHeaders).length > 0 ? reqHeaders : undefined,
                 });
+
+                if (response.status === 304) {
+                    recordProxySuccess(provider.id);
+                    return {
+                        text: null,
+                        notModified: true,
+                        etag: response.headers?.get?.('etag') || etag || null,
+                        lastModified: response.headers?.get?.('last-modified') || lastModified || null,
+                    };
+                }
 
                 if (!response.ok) {
                     recordProxyFailure(provider.id);
@@ -328,7 +491,12 @@ const fetchViaProxyRace = async (
                 }
 
                 recordProxySuccess(provider.id);
-                return text;
+                return {
+                    text,
+                    notModified: false,
+                    etag: response.headers?.get?.('etag') || null,
+                    lastModified: response.headers?.get?.('last-modified') || null,
+                };
             } catch (err) {
                 if (!isAbortError(err)) {
                     recordProxyFailure(provider.id);
@@ -351,15 +519,14 @@ const fetchViaProxyRace = async (
 };
 
 /**
- * Resilient URL fetcher:
- * 1. In Tauri desktop, tries native HTTP with UA rotation & retry first (fast, no CORS proxy limits)
- * 2. Falls back to concurrent proxy racing with payload validation & proxy health tracking
+ * Resilient URL fetcher returning text plus HTTP cache metadata (ETag / Last-Modified / 304).
  */
-export const fetchResilientText = async (
+export const fetchResilientTextWithMeta = async (
     url: string | null | undefined,
     options: FetchResilientOptions = {}
-): Promise<string | null> => {
-    if (!url) return null;
+): Promise<FetchResilientMetaResult> => {
+    const empty: FetchResilientMetaResult = { text: null, notModified: false, etag: null, lastModified: null };
+    if (!url) return empty;
     const {
         signal,
         timeoutMs = 8000,
@@ -370,6 +537,8 @@ export const fetchResilientText = async (
         providers = PROXY_PROVIDERS,
         fetchImpl,
         correlationId,
+        etag,
+        lastModified,
     } = options;
 
     const reqId = correlationId ?? logger.generateCorrelationId('fetch');
@@ -379,49 +548,70 @@ export const fetchResilientText = async (
 
     if (signal?.aborted) throw createAbortError();
 
-    // 1. Direct Tauri fetch (desktop app)
-    if (
-        !fetchImpl &&
-        typeof window !== 'undefined' &&
-        (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
-    ) {
-        const direct = await fetchDirectTauri(url, {
+    return withDomainRateLimit(url, async () => {
+        // 1. Direct Tauri fetch (desktop app)
+        if (
+            !fetchImpl &&
+            typeof window !== 'undefined' &&
+            (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+        ) {
+            const direct = await fetchDirectTauri(url, {
+                signal,
+                timeoutMs,
+                accept,
+                validate,
+                retries,
+                etag,
+                lastModified,
+            });
+            if (direct) {
+                log.info('Completed HTTP request via Tauri direct', {
+                    durationMs: Date.now() - startedAt,
+                    notModified: direct.notModified,
+                    bytes: direct.text?.length ?? 0,
+                });
+                return direct;
+            }
+            if (signal?.aborted) throw createAbortError();
+        }
+
+        // 2. Concurrent proxy race with health tracking & validation
+        const result = await fetchViaProxyRace(url, {
             signal,
-            timeoutMs,
+            timeoutMs: proxyTimeoutMs,
             accept,
             validate,
-            retries,
+            providers,
+            fetchImpl,
+            etag,
+            lastModified,
         });
-        if (direct) {
-            log.info('Completed HTTP request via Tauri direct', {
+        if (result) {
+            log.info('Completed HTTP request via proxy', {
                 durationMs: Date.now() - startedAt,
-                bytes: direct.length,
+                notModified: result.notModified,
+                bytes: result.text?.length ?? 0,
             });
-            return direct;
+            return result;
         }
-        if (signal?.aborted) throw createAbortError();
-    }
-
-    // 2. Concurrent proxy race with health tracking & validation
-    const result = await fetchViaProxyRace(url, {
-        signal,
-        timeoutMs: proxyTimeoutMs,
-        accept,
-        validate,
-        providers,
-        fetchImpl,
-    });
-    if (result) {
-        log.info('Completed HTTP request via proxy', {
-            durationMs: Date.now() - startedAt,
-            bytes: result.length,
-        });
-    } else {
         log.warn('HTTP request returned empty/failed', {
             durationMs: Date.now() - startedAt,
         });
-    }
-    return result;
+        return empty;
+    }, signal);
+};
+
+/**
+ * Resilient URL fetcher:
+ * 1. In Tauri desktop, tries native HTTP with UA rotation & retry first (fast, no CORS proxy limits)
+ * 2. Falls back to concurrent proxy racing with payload validation & proxy health tracking
+ */
+export const fetchResilientText = async (
+    url: string | null | undefined,
+    options: FetchResilientOptions = {}
+): Promise<string | null> => {
+    const res = await fetchResilientTextWithMeta(url, options);
+    return res.text;
 };
 
 // Resolve relative, protocol-relative, or root-relative URLs safely against a base URL

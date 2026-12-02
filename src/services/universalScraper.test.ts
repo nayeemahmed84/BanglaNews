@@ -1,0 +1,231 @@
+import { describe, it, expect, afterEach } from 'vitest';
+import {
+    parseJsonFeed,
+    parseWordPressPostsJson,
+    parseNewsSitemapXml,
+} from './universalFeedDiscovery';
+import {
+    extractArticleFromHtml,
+    extractNextPageUrl,
+    tryWordPressSinglePostApi,
+} from './articleScraper';
+import {
+    setCustomProxyUrl,
+    getCustomProxyUrl,
+    fetchResilientTextWithMeta,
+    resetProxyHealth,
+} from './scraperHttp';
+import { scrapeRenderedHtml, isTauriDesktop } from './webviewScraper';
+import { setupTestDatabase, teardownTestDatabase } from './database/testHelpers';
+import {
+    getDomainScraperProfile,
+    recordDomainScraperOutcome,
+    getFeedHttpCache,
+    saveFeedHttpCache,
+} from './database/repositories/scraperProfileRepository';
+
+const sampleSource = {
+    id: 'test-portal',
+    name: 'Test Portal',
+    color: '#ed1c24',
+    homepage: 'https://testportal.example.com',
+    url: 'https://testportal.example.com/feed',
+};
+
+afterEach(() => {
+    setCustomProxyUrl(null);
+    resetProxyHealth();
+});
+
+describe('Universal Feed Discovery', () => {
+    it('parses JSON Feed 1.1 documents into NewsArticle items', () => {
+        const jsonFeed = JSON.stringify({
+            version: 'https://jsonfeed.org/version/1.1',
+            title: 'Bangla JSON Feed',
+            items: [
+                {
+                    id: '1',
+                    url: 'https://testportal.example.com/news/dhaka-metro',
+                    title: 'ঢাকায় মেট্রোরেল চলাচল স্বাভাবিক হয়েছে আজ সকালে',
+                    content_html: '<p>রাজধানীর মেট্রোরেল চলাচল পুনরায় শুরু হয়েছে।</p>',
+                    image: 'https://testportal.example.com/img/metro.jpg',
+                    date_published: '2026-12-01T10:00:00Z',
+                },
+            ],
+        });
+
+        const items = parseJsonFeed(jsonFeed, sampleSource);
+        expect(items).toHaveLength(1);
+        expect(items[0].title).toContain('মেট্রোরেল');
+        expect(items[0].image).toBe('https://testportal.example.com/img/metro.jpg');
+        expect(items[0].isDateUnknown).toBe(false);
+    });
+
+    it('parses WordPress REST API posts with embedded featured media', () => {
+        const wpJson = JSON.stringify([
+            {
+                id: 101,
+                link: 'https://testportal.example.com/2026/12/cricket-win/',
+                date_gmt: '2026-12-01T08:30:00',
+                title: { rendered: 'বাংলাদেশ ক্রিকেট দলের ঐতিহাসিক জয়' },
+                content: { rendered: '<p>মিরপুরে দুর্দান্ত জয়ে সিরিজ নিশ্চিত করেছে বাংলাদেশ।</p>' },
+                _embedded: {
+                    'wp:featuredmedia': [{ source_url: 'https://testportal.example.com/wp-content/uploads/win.jpg' }],
+                },
+            },
+        ]);
+
+        const items = parseWordPressPostsJson(wpJson, sampleSource);
+        expect(items).toHaveLength(1);
+        expect(items[0].title).toBe('বাংলাদেশ ক্রিকেট দলের ঐতিহাসিক জয়');
+        expect(items[0].image).toBe('https://testportal.example.com/wp-content/uploads/win.jpg');
+        expect(items[0].content).toContain('মিরপুরে দুর্দান্ত জয়ে');
+    });
+
+    it('parses Google News Sitemap XML documents', () => {
+        const sitemapXml = `<?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+                xmlns:news="http://www.google.com/schemas/sitemap-news/0.9"
+                xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+            <url>
+                <loc>https://testportal.example.com/national/rain-alert</loc>
+                <news:news>
+                    <news:publication_date>2026-12-01T09:00:00+06:00</news:publication_date>
+                    <news:title>সারা দেশে ভারী বৃষ্টির পূর্বাভাস আবহাওয়া অফিসের</news:title>
+                </news:news>
+                <image:image>
+                    <image:loc>https://testportal.example.com/img/rain.jpg</image:loc>
+                </image:image>
+            </url>
+        </urlset>`;
+
+        const items = parseNewsSitemapXml(sitemapXml, sampleSource);
+        expect(items).toHaveLength(1);
+        expect(items[0].title).toBe('সারা দেশে ভারী বৃষ্টির পূর্বাভাস আবহাওয়া অফিসের');
+        expect(items[0].link).toBe('https://testportal.example.com/national/rain-alert');
+        expect(items[0].image).toBe('https://testportal.example.com/img/rain.jpg');
+    });
+});
+
+describe('Expanded Article Extractors', () => {
+    it('extracts Microdata [itemprop="articleBody"] content', async () => {
+        const html = `<!doctype html><html><head><title>Microdata News</title></head><body>
+            <article>
+                <h1 itemprop="headline">রাজধানীতে নতুন প্রযুক্তি পার্কের উদ্বোধন অনুষ্ঠিত</h1>
+                <div itemprop="articleBody">
+                    <p>রাজধানী ঢাকায় দেশের সর্ববৃহৎ তথ্যপ্রযুক্তি ও উদ্ভাবন পার্কের আনুষ্ঠানিক উদ্বোধন করা হয়েছে। এই পার্কে তরুণ উদ্যোক্তা ও সফটওয়্যার প্রকৌশলীদের জন্য আধুনিক কর্মপরিবেশ ও গবেষণাগার তৈরি করা হয়েছে।</p>
+                    <p>সংশ্লিষ্ট কর্মকর্তারা জানিয়েছেন, আগামী তিন বছরে এখানে পঞ্চাশ হাজারের বেশি নতুন কর্মসংস্থান সৃষ্টি হবে এবং সফটওয়্যার রপ্তানি আয় দ্বিগুণ হবে বলে আশা করা হচ্ছে।</p>
+                </div>
+            </article>
+        </body></html>`;
+
+        const extracted = await extractArticleFromHtml(html, 'https://example.com/tech-park');
+        expect(extracted?.best?.content).toContain('তথ্যপ্রযুক্তি ও উদ্ভাবন পার্কের');
+    });
+
+    it('extracts Nuxt 3 #__NUXT_DATA__ embedded article payloads', async () => {
+        const longBody = '<p>ঢাকা বিশ্ববিদ্যালয়ে আন্তর্জাতিক বিজ্ঞান সম্মেলন শুরু হয়েছে আজ সকালে। দেশ-বিদেশের তিন শতাধিক গবেষক ও বিজ্ঞানী এতে অংশগ্রহণ করেছেন এবং জলবায়ু পরিবর্তন মোকাবিলায় নতুন প্রযুক্তির ব্যবহার নিয়ে প্রবন্ধ উপস্থাপন করছেন।</p><p>সম্মেলনের মূল প্রবন্ধে বক্তারা বলেন, টেকসই উন্নয়নের জন্য নবায়নযোগ্য জ্বালানি ও কৃত্রিম বুদ্ধিমত্তার সমন্বিত ব্যবহার এখন সময়ের দাবি।</p>';
+        const html = `<!doctype html><html><head><title>Nuxt SPA News</title></head><body>
+            <div id="__nuxt"></div>
+            <script id="__NUXT_DATA__" type="application/json">${JSON.stringify(['meta', longBody])}</script>
+        </body></html>`;
+
+        const extracted = await extractArticleFromHtml(html, 'https://nuxtnews.example.com/science');
+        expect(extracted?.best?.strategy).toBe('nuxt-remix');
+        expect(extracted?.best?.content).toContain('আন্তর্জাতিক বিজ্ঞান সম্মেলন');
+    });
+
+    it('detects same-origin multi-page article rel="next" links', () => {
+        const doc = new DOMParser().parseFromString(
+            `<html><head><link rel="next" href="/story/budget-2026?page=2"></head><body></body></html>`,
+            'text/html'
+        );
+        const next = extractNextPageUrl(doc, 'https://example.com/story/budget-2026');
+        expect(next).toBe('https://example.com/story/budget-2026?page=2');
+    });
+
+    it('extracts full article via WordPress single-post REST API', async () => {
+        const wpPayload = JSON.stringify([
+            {
+                title: { rendered: 'ওয়ার্ডপ্রেস পোর্টালের পূর্ণাঙ্গ সংবাদ প্রতিবেদন' },
+                content: {
+                    rendered:
+                        '<p>দেশের কৃষি খাতে আধুনিক যন্ত্রপাতির ব্যবহার দ্রুত বাড়ছে। কৃষকরা এখন ড্রোন ও স্মার্ট সেচ ব্যবস্থা ব্যবহার করে ফসলের উৎপাদনশীলতা উল্লেখযোগ্য হারে বৃদ্ধি করতে সক্ষম হচ্ছেন।</p>',
+                },
+                date: '2026-12-01T12:00:00Z',
+                _embedded: {
+                    'wp:featuredmedia': [{ source_url: 'https://wpnews.example.com/img/farm.jpg' }],
+                    author: [{ name: 'নিজস্ব প্রতিবেদক' }],
+                },
+            },
+        ]);
+
+        const result = await tryWordPressSinglePostApi(
+            'https://wpnews.example.com/2026/12/modern-farming',
+            undefined,
+            async () => wpPayload
+        );
+        expect(result?.strategy).toBe('wp-rest');
+        expect(result?.content).toContain('আধুনিক যন্ত্রপাতির ব্যবহার');
+        expect(result?.image).toBe('https://wpnews.example.com/img/farm.jpg');
+    });
+});
+
+describe('Browser Safety, Custom Proxy, ETag 304 & Adaptive Domain Memory', () => {
+    it('webviewScraper safely returns null in browser mode without throwing', async () => {
+        expect(isTauriDesktop()).toBe(false);
+        const html = await scrapeRenderedHtml('https://example.com/article');
+        expect(html).toBeNull();
+    });
+
+    it('uses custom proxy URL and handles HTTP 304 Not Modified cleanly', async () => {
+        setCustomProxyUrl('https://my-worker.example.workers.dev/?url=');
+        expect(getCustomProxyUrl()).toBe('https://my-worker.example.workers.dev/?url=');
+
+        let requestedUrl = '';
+        let sentEtag: string | null = null;
+        const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            requestedUrl = String(input);
+            const headers = (init?.headers || {}) as Record<string, string>;
+            sentEtag = headers['If-None-Match'] || null;
+            return {
+                ok: false,
+                status: 304,
+                headers: new Headers({ etag: '"v2-etag"' }),
+                text: async () => '',
+            } as Response;
+        }) as typeof fetch;
+
+        const res = await fetchResilientTextWithMeta('https://news.example.com/rss.xml', {
+            etag: '"v1-etag"',
+            fetchImpl: mockFetch,
+        });
+
+        expect(requestedUrl).toContain('my-worker.example.workers.dev');
+        expect(sentEtag).toBe('"v1-etag"');
+        expect(res.notModified).toBe(true);
+        expect(res.etag).toBe('"v2-etag"');
+    });
+
+    it('persists adaptive domain scraper profiles and feed ETag cache in SQLite', async () => {
+        await setupTestDatabase();
+        try {
+            await recordDomainScraperOutcome('https://www.portal.example.com/news/1', {
+                success: true,
+                strategy: 'wp-rest',
+                usedWebview: false,
+            });
+            const profile = await getDomainScraperProfile('https://portal.example.com/news/2');
+            expect(profile?.preferredStrategy).toBe('wp-rest');
+            expect(profile?.successCount).toBe(1);
+            expect(profile?.requiresWebview).toBe(false);
+
+            await saveFeedHttpCache('https://portal.example.com/rss.xml', '"abc123"', 'Tue, 01 Dec 2026 10:00:00 GMT');
+            const cached = await getFeedHttpCache('https://portal.example.com/rss.xml');
+            expect(cached?.etag).toBe('"abc123"');
+            expect(cached?.lastModified).toBe('Tue, 01 Dec 2026 10:00:00 GMT');
+        } finally {
+            await teardownTestDatabase();
+        }
+    });
+});

@@ -7,6 +7,7 @@ import {
 } from '../utils/dateUtils';
 import {
   fetchResilientText,
+  fetchResilientTextWithMeta,
   isValidFeedPayload,
   isValidHtmlPayload,
   createAbortError,
@@ -15,6 +16,17 @@ import {
   extractBestImgSrc,
   isLikelyJunkImageUrl
 } from './scraperHttp';
+import {
+  getFeedHttpCache,
+  saveFeedHttpCache,
+} from './database/repositories/scraperProfileRepository';
+import {
+  parseJsonFeed,
+  parseWordPressPostsJson,
+  parseNewsSitemapXml,
+  fetchWordPressFeed,
+  fetchNewsSitemapFeed,
+} from './universalFeedDiscovery';
 import type { NewsArticle, NewsSource, FeedOption } from '../types';
 import { logger } from './logger';
 
@@ -720,7 +732,59 @@ export const discoverSource = async (
       };
     }
 
-    // 6. No valid RSS feed: verify homepage scraping yields headlines
+    // 6. No standard RSS feed: try WordPress REST API & Google News Sitemap before homepage scraping
+    reportStage('WordPress API ও নিউজ সাইটম্যাপ পরীক্ষা করা হচ্ছে...');
+    const wpDiscovered = await fetchWordPressFeed(parsedUrl.origin, tempSource, {
+      ...options,
+      timeoutMs: options.probeTimeoutMs || 5000,
+    });
+    if (wpDiscovered && wpDiscovered.items.length > 0) {
+      return {
+        name,
+        id: baseId,
+        url: wpDiscovered.apiUrl,
+        homepage: url,
+        color: defaultColor,
+        fetchMode: 'rss',
+        articleCount: wpDiscovered.items.length,
+        sampleHeadlines: wpDiscovered.items.slice(0, 3).map((item) => item.title),
+        availableFeeds: [
+          {
+            url: wpDiscovered.apiUrl,
+            title: 'WordPress REST API',
+            itemCount: wpDiscovered.items.length,
+            sampleHeadlines: wpDiscovered.items.slice(0, 3).map((item) => item.title),
+          },
+        ],
+      };
+    }
+
+    const sitemapDiscovered = await fetchNewsSitemapFeed(parsedUrl.origin, tempSource, {
+      ...options,
+      timeoutMs: options.probeTimeoutMs || 5000,
+    });
+    if (sitemapDiscovered && sitemapDiscovered.items.length > 0) {
+      return {
+        name,
+        id: baseId,
+        url: sitemapDiscovered.sitemapUrl,
+        homepage: url,
+        color: defaultColor,
+        fetchMode: 'rss',
+        articleCount: sitemapDiscovered.items.length,
+        sampleHeadlines: sitemapDiscovered.items.slice(0, 3).map((item) => item.title),
+        availableFeeds: [
+          {
+            url: sitemapDiscovered.sitemapUrl,
+            title: 'News Sitemap',
+            itemCount: sitemapDiscovered.items.length,
+            sampleHeadlines: sitemapDiscovered.items.slice(0, 3).map((item) => item.title),
+          },
+        ],
+      };
+    }
+
+    // 7. Verify homepage scraping yields headlines
     reportStage('ওয়েবপেজ থেকে খবর পরীক্ষা করা হচ্ছে...');
     const homeItems = parseHomepageHtml(html, tempSource);
     if (homeItems.length > 0) {
@@ -1410,25 +1474,76 @@ const scrapeHomepage = async (source: SourceLike, options: FeedFetchOptions = {}
   }
 };
 
+const isValidUniversalFeedPayload = (text: string): boolean => {
+  if (!text) return false;
+  if (isValidFeedPayload(text)) return true;
+  const trimmed = text.trim();
+  if (/<urlset\b/i.test(trimmed)) return true;
+  if (trimmed.startsWith('{') && trimmed.includes('"items"')) return true;
+  if (trimmed.startsWith('[') && trimmed.includes('"link"')) return true;
+  return false;
+};
+
 const fetchFromRSS = async (source: SourceLike, options: FeedFetchOptions = {}): Promise<NewsArticle[]> => {
   if (!source.url) return [];
   if (options.signal?.aborted) throw createAbortError();
 
   try {
-    const text = await fetchFeedText(source.url, options);
+    const cachedHttp = !options.fetchImpl && !options.allowOld
+      ? await getFeedHttpCache(source.url).catch(() => null)
+      : null;
 
-    if (!text || (!text.includes('<item') && !text.includes('<entry'))) {
-      console.warn(`✗ ${source.name}: RSS invalid/empty`);
+    const res = await fetchResilientTextWithMeta(source.url, {
+      signal: options.signal,
+      timeoutMs: options.timeoutMs || REQUEST_TIMEOUT_MS,
+      accept: 'application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml, */*',
+      validate: isValidUniversalFeedPayload,
+      fetchImpl: options.fetchImpl,
+      etag: cachedHttp?.etag ?? null,
+      lastModified: cachedHttp?.lastModified ?? null,
+    });
+
+    if (res.notModified) {
+      console.log(`✓ ${source.name}: 304 Not Modified (using local SQLite cache)`);
       return [];
     }
 
-    const newsItems = parseFeedXml(text, source, options);
+    const text = res.text;
+    if (!text) {
+      console.warn(`✗ ${source.name}: Feed invalid/empty`);
+      return [];
+    }
+
+    if (!options.fetchImpl && (res.etag || res.lastModified)) {
+      saveFeedHttpCache(source.url, res.etag, res.lastModified).catch(() => {});
+    }
+
+    const trimmed = text.trim();
+    const safeSource = {
+      id: source.id || 'custom',
+      name: source.name || 'News',
+      color: source.color || '#ed1c24',
+      homepage: source.homepage,
+      url: source.url,
+    };
+
+    let newsItems: NewsArticle[] = [];
+    if (trimmed.startsWith('[')) {
+      newsItems = parseWordPressPostsJson(trimmed, safeSource);
+    } else if (trimmed.startsWith('{')) {
+      newsItems = parseJsonFeed(trimmed, safeSource);
+    } else if (/<urlset\b/i.test(trimmed)) {
+      newsItems = parseNewsSitemapXml(trimmed, safeSource);
+    } else if (trimmed.includes('<item') || trimmed.includes('<entry')) {
+      newsItems = parseFeedXml(trimmed, source, options);
+    }
+
     if (newsItems.length === 0) {
-      console.warn(`✗ ${source.name}: No RSS items`);
+      console.warn(`✗ ${source.name}: No feed items`);
       return [];
     }
 
-    console.log(`✓ ${source.name}: ${newsItems.length} news (RSS)`);
+    console.log(`✓ ${source.name}: ${newsItems.length} news (Feed)`);
     return newsItems;
   } catch (error) {
     if (isAbortError(error) || options.signal?.aborted) throw createAbortError();
@@ -1500,7 +1615,24 @@ const fetchSource = async (source: NewsSource, options: FeedFetchOptions = {}): 
   // Prefer RSS items first when merging so richer RSS summaries/dates win cleanly
   let allItems = [...rssItems, ...homeItems];
 
-  // If both direct RSS and homepage failed (e.g., strict Cloudflare 403 like Somoy TV), fall back to Google News RSS
+  // If both direct RSS and homepage failed, try WordPress REST API -> News Sitemap -> Google News RSS
+  if (allItems.length === 0 && (source.homepage || source.url)) {
+    try {
+      const origin = new URL(source.homepage || source.url || '').origin;
+      const wpFallback = await fetchWordPressFeed(origin, source, options);
+      if (wpFallback && wpFallback.items.length > 0) {
+        allItems = wpFallback.items;
+      } else {
+        const sitemapFallback = await fetchNewsSitemapFeed(origin, source, options);
+        if (sitemapFallback && sitemapFallback.items.length > 0) {
+          allItems = sitemapFallback.items;
+        }
+      }
+    } catch (err) {
+      if (isAbortError(err) || options.signal?.aborted) throw createAbortError();
+    }
+  }
+
   if (allItems.length === 0) {
     const googleItems = await fetchFromGoogleNewsFallback(source, options);
     if (googleItems.length > 0) {

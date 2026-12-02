@@ -31,6 +31,11 @@ import {
     getLearnedBoilerplateHashes,
     recordArticleBlockFingerprints,
 } from './database/repositories/boilerplateRepository';
+import {
+    getDomainScraperProfile,
+    recordDomainScraperOutcome,
+} from './database/repositories/scraperProfileRepository';
+import { scrapeRenderedHtml, isTauriDesktop } from './webviewScraper';
 import { logger } from './logger';
 
 export { isFooterOrBoilerplate, formatArticleHtmlForReadability };
@@ -40,6 +45,9 @@ export type ExtractionStrategy =
     | 'dom-selector'
     | 'json-ld'
     | 'embedded-json'
+    | 'nuxt-remix'
+    | 'microdata'
+    | 'wp-rest'
     | 'heuristic-container'
     | 'heuristic-paragraphs';
 
@@ -873,9 +881,12 @@ const scoreCandidate = (candidate: ExtractedCandidate | null | undefined, pageTi
 
     const strategyBonuses: Record<ExtractionStrategy, number> = {
         'readability': 300,
+        'wp-rest': 280,
         'dom-selector': 250,
-        'json-ld': 200,
+        'microdata': 240,
         'embedded-json': 220,
+        'nuxt-remix': 210,
+        'json-ld': 200,
         'heuristic-container': 120,
         'heuristic-paragraphs': 50,
     };
@@ -1280,6 +1291,218 @@ export const cleanArticleDom = (html: string, options: CleanArticleDomOptions = 
     return root.innerHTML;
 };
 
+// Strategy 6: Microdata ([itemprop="articleBody"])
+const extractMicrodataArticle = (doc: Document, url?: string | null): ExtractedCandidate | null => {
+    const bodyEl = doc.querySelector('[itemprop="articleBody"], [property="articleBody"]');
+    if (!bodyEl) return null;
+    const clone = bodyEl.cloneNode(true) as HTMLElement;
+    normalizeDomUrlsAndImages(clone, url || '');
+    const html = clone.innerHTML.trim();
+    const text = normalizeBanglaText(clone.textContent);
+    if (text.length < 120) return null;
+    const titleEl = doc.querySelector('[itemprop="headline"]');
+    const bylineEl = doc.querySelector('[itemprop="author"]');
+    return {
+        strategy: 'microdata',
+        content: text,
+        contentHtml: html,
+        title: titleEl ? normalizeBanglaText(titleEl.textContent) || null : null,
+        byline: bylineEl ? normalizeBanglaText(bylineEl.textContent) || null : null,
+    };
+};
+
+// Strategy 7: Nuxt 3 (#__NUXT_DATA__) & Remix (window.__remixContext) embedded SPA payloads
+const extractNuxtOrRemixArticle = (doc: Document, url?: string | null): ExtractedCandidate | null => {
+    const collectLongHtmlOrText = (node: unknown, out: string[], depth = 0): void => {
+        if (depth > 8 || node == null) return;
+        if (typeof node === 'string') {
+            const trimmed = node.trim();
+            if (trimmed.length >= 160 && (/<p[\s>]/i.test(trimmed) || trimmed.split(/\s+/).length >= 25)) {
+                // Skip JS/CSS blobs
+                if (!/^\s*(function|var |const |let |import |@media|\{[\s\S]*\})/.test(trimmed)) {
+                    out.push(trimmed);
+                }
+            }
+            return;
+        }
+        if (Array.isArray(node)) {
+            for (const item of node.slice(0, 300)) {
+                collectLongHtmlOrText(item, out, depth + 1);
+            }
+            return;
+        }
+        if (typeof node === 'object') {
+            const rec = node as Record<string, unknown>;
+            for (const key of Object.keys(rec)) {
+                if (/^(body|content|articleBody|description|html|details|story|text|paragraphs)$/i.test(key)) {
+                    collectLongHtmlOrText(rec[key], out, depth + 1);
+                } else if (depth < 4) {
+                    collectLongHtmlOrText(rec[key], out, depth + 1);
+                }
+            }
+        }
+    };
+
+    const chunks: string[] = [];
+
+    const nuxtScript = doc.querySelector('script#__NUXT_DATA__');
+    if (nuxtScript?.textContent) {
+        try {
+            const parsed = JSON.parse(nuxtScript.textContent);
+            collectLongHtmlOrText(parsed, chunks);
+        } catch {
+            // ignore malformed Nuxt payload
+        }
+    }
+
+    if (chunks.length === 0) {
+        const scripts = Array.from(doc.querySelectorAll('script:not([src])'));
+        for (const script of scripts) {
+            const raw = script.textContent || '';
+            const remixMatch = raw.match(/window\.__remixContext\s*=\s*(\{[\s\S]*?\});/);
+            if (remixMatch?.[1]) {
+                try {
+                    const parsed = JSON.parse(remixMatch[1]);
+                    collectLongHtmlOrText(parsed, chunks);
+                } catch {
+                    // ignore
+                }
+            }
+        }
+    }
+
+    if (chunks.length === 0) return null;
+
+    // Pick the longest unique HTML/prose blocks
+    const unique = Array.from(new Set(chunks)).sort((a, b) => b.length - a.length);
+    const bestChunk = unique[0];
+    const hasHtmlTags = /<(p|div|br|h[2-6])\b/i.test(bestChunk);
+    const contentHtml = hasHtmlTags
+        ? bestChunk
+        : bestChunk
+            .split(/\n{2,}/)
+            .map((p) => p.trim())
+            .filter(Boolean)
+            .map((p) => `<p>${p}</p>`)
+            .join('');
+
+    const tempDoc = new DOMParser().parseFromString(`<div>${contentHtml}</div>`, 'text/html');
+    const wrapper = tempDoc.body.firstElementChild as HTMLElement | null;
+    if (wrapper) normalizeDomUrlsAndImages(wrapper, url || '');
+    const normalizedHtml = wrapper ? wrapper.innerHTML : contentHtml;
+    const plain = normalizeBanglaText(wrapper ? wrapper.textContent : stripTags(contentHtml));
+
+    if (plain.length < 150) return null;
+    return {
+        strategy: 'nuxt-remix',
+        content: plain,
+        contentHtml: normalizedHtml,
+    };
+};
+
+// Detect same-origin pagination "next page" URL for multi-page articles
+export const extractNextPageUrl = (doc: Document, currentUrl?: string | null): string | null => {
+    if (!currentUrl) return null;
+    const candidates: Array<string | null> = [
+        doc.querySelector('link[rel="next"]')?.getAttribute('href') || null,
+        doc.querySelector('a[rel="next"]')?.getAttribute('href') || null,
+        doc.querySelector('.pagination a.next, .page-links a.next, nav.pagination a[aria-label*="Next" i]')?.getAttribute('href') || null,
+    ];
+
+    let baseHost = '';
+    let basePath = '';
+    try {
+        const parsed = new URL(currentUrl);
+        baseHost = parsed.hostname;
+        basePath = parsed.pathname.replace(/\/$/, '');
+    } catch {
+        return null;
+    }
+
+    for (const rawHref of candidates) {
+        if (!rawHref) continue;
+        const resolved = resolveUrl(rawHref, currentUrl);
+        if (!resolved || resolved === currentUrl) continue;
+        try {
+            const nextUrl = new URL(resolved);
+            if (nextUrl.hostname !== baseHost) continue;
+            // Must look like a paginated continuation of the same article (not a different story)
+            const nextPath = nextUrl.pathname.replace(/\/$/, '');
+            const isSameArticlePage =
+                nextPath.startsWith(basePath) ||
+                /[?&](page|p|paged)=\d+/i.test(nextUrl.search) ||
+                /\/page\/\d+$/i.test(nextPath);
+            if (isSameArticlePage) {
+                return resolved;
+            }
+        } catch {
+            // ignore
+        }
+    }
+    return null;
+};
+
+// WordPress REST API single-post extractor (works cleanly on WordPress-based news portals)
+export const tryWordPressSinglePostApi = async (
+    url: string,
+    signal?: AbortSignal,
+    fetcher?: (targetUrl: string, fetchSignal?: AbortSignal) => Promise<string | null>
+): Promise<ScrapedArticleResult | null> => {
+    try {
+        const parsed = new URL(url);
+        const segments = parsed.pathname.split('/').filter(Boolean);
+        const rawSlug = segments[segments.length - 1];
+        if (!rawSlug || rawSlug.length < 3 || /\.(html?|php|aspx?|xml|json)$/i.test(rawSlug)) {
+            return null;
+        }
+        const slug = encodeURIComponent(decodeURIComponent(rawSlug));
+        const apiUrl = `${parsed.origin}/wp-json/wp/v2/posts?slug=${slug}&_embed=1`;
+
+        const jsonText = fetcher
+            ? await fetcher(apiUrl, signal)
+            : await fetchResilientText(apiUrl, {
+                signal,
+                timeoutMs: 5500,
+                proxyTimeoutMs: 5000,
+                accept: 'application/json',
+                validate: (text) => text.trim().startsWith('['),
+                retries: 0,
+            });
+        if (!jsonText) return null;
+
+        const posts = JSON.parse(jsonText) as Array<{
+            title?: { rendered?: string };
+            content?: { rendered?: string };
+            date?: string;
+            _embedded?: {
+                'wp:featuredmedia'?: Array<{ source_url?: string }>;
+                author?: Array<{ name?: string }>;
+            };
+        }>;
+        const post = Array.isArray(posts) ? posts[0] : null;
+        const renderedHtml = post?.content?.rendered;
+        if (!renderedHtml || renderedHtml.length < 120) return null;
+
+        const cleanedHtml = formatArticleHtmlForReadability(cleanArticleDom(renderedHtml, {
+            title: post?.title?.rendered ? stripTags(post.title.rendered) : null,
+        }));
+        const plain = stripTags(cleanedHtml);
+        if (plain.length < 120) return null;
+
+        return {
+            content: plain,
+            contentHtml: cleanedHtml,
+            image: post?._embedded?.['wp:featuredmedia']?.[0]?.source_url || null,
+            title: post?.title?.rendered ? stripTags(post.title.rendered) : null,
+            byline: post?._embedded?.author?.[0]?.name || null,
+            publishedTime: post?.date || null,
+            strategy: 'wp-rest',
+        };
+    } catch {
+        return null;
+    }
+};
+
 // Pure HTML -> Article extraction pipeline (exported for direct unit testing)
 export const extractArticleFromHtml = async (
     html: string | null | undefined,
@@ -1302,11 +1525,17 @@ export const extractArticleFromHtml = async (
     const domResult = extractDomSelectorArticle(html, url, sourceId);
     if (domResult) candidates.push(domResult);
 
+    const microdataResult = extractMicrodataArticle(metaDoc, url);
+    if (microdataResult) candidates.push(microdataResult);
+
     const jsonLdResult = extractJsonLdArticleBody(html, url);
     if (jsonLdResult) candidates.push(jsonLdResult);
 
     const embeddedJsonResult = extractEmbeddedJsonArticle(metaDoc, url);
     if (embeddedJsonResult) candidates.push(embeddedJsonResult);
+
+    const nuxtRemixResult = extractNuxtOrRemixArticle(metaDoc, url);
+    if (nuxtRemixResult) candidates.push(nuxtRemixResult);
 
     const heuristicResult = extractHeuristicArticle(html, url);
     if (heuristicResult) candidates.push(heuristicResult);
@@ -1435,15 +1664,63 @@ export const scrapeArticle = async (
             const learnedHashes = sourceId
                 ? await getLearnedBoilerplateHashes(sourceId).catch(() => null)
                 : null;
+            const domainProfile = !fetcher
+                ? await getDomainScraperProfile(url).catch(() => null)
+                : null;
             const extractOpts = { learnedHashes, recordFingerprints: Boolean(sourceId && !fetcher) };
 
-            const html = await fetchHtml(url, signal);
+            let best: ScrapedArticleResult | null = null;
+            let primary: ExtractArticleResult | null = null;
+            let usedWebview = false;
+
+            // Fast-path: if adaptive profile learned this domain needs Tauri WebView rendering, try it first on desktop
+            if (!fetcher && domainProfile?.requiresWebview && isTauriDesktop() && !signal?.aborted) {
+                const webviewHtml = await (renderedFetcher || scrapeRenderedHtml)(url, signal);
+                if (webviewHtml && !signal?.aborted) {
+                    const renderedExtracted = await extractArticleFromHtml(webviewHtml, url, sourceId, extractOpts);
+                    if (renderedExtracted?.best && renderedExtracted.best.content.length >= 220) {
+                        best = renderedExtracted.best;
+                        usedWebview = true;
+                    }
+                }
+            }
+
+            const html = !best ? await fetchHtml(url, signal) : null;
             if (signal?.aborted) return null;
 
-            const primary = html ? await extractArticleFromHtml(html, url, sourceId, extractOpts) : null;
-            if (signal?.aborted) return null;
+            if (html) {
+                primary = await extractArticleFromHtml(html, url, sourceId, extractOpts);
+                if (signal?.aborted) return null;
+                best = primary?.best || null;
 
-            let best = primary?.best || null;
+                // Multi-page article stitching (follow up to 2 same-origin rel="next" pages)
+                if (best && best.content.length >= 150) {
+                    const visitedPages = new Set<string>([url]);
+                    let pageDoc = new DOMParser().parseFromString(html, 'text/html');
+                    let nextUrl = extractNextPageUrl(pageDoc, url);
+                    let extraPages = 0;
+
+                    while (nextUrl && !visitedPages.has(nextUrl) && extraPages < 2 && !signal?.aborted) {
+                        visitedPages.add(nextUrl);
+                        const nextHtml = await fetchHtml(nextUrl, signal);
+                        if (!nextHtml || signal?.aborted) break;
+                        const nextExtracted = await extractArticleFromHtml(nextHtml, nextUrl, sourceId, {
+                            learnedHashes,
+                            recordFingerprints: false,
+                        });
+                        if (nextExtracted?.best && nextExtracted.best.content.length >= 100) {
+                            best = {
+                                ...best,
+                                content: `${best.content}\n\n${nextExtracted.best.content}`,
+                                contentHtml: `${best.contentHtml}\n${nextExtracted.best.contentHtml}`,
+                            };
+                        }
+                        pageDoc = new DOMParser().parseFromString(nextHtml, 'text/html');
+                        nextUrl = extractNextPageUrl(pageDoc, nextUrl);
+                        extraPages += 1;
+                    }
+                }
+            }
 
             // Automatic AMP fallback if primary extraction is missing or suspiciously thin (< 350 chars)
             if ((!best || best.content.length < 350) && primary?.ampUrl && primary.ampUrl !== url) {
@@ -1462,11 +1739,39 @@ export const scrapeArticle = async (
                 }
             }
 
-            // Last-resort rendered-HTML fallback for JS-only Next.js/SPA portals & Cloudflare-blocked articles
+            // WordPress REST API fallback when HTML looks like WP or extraction is thin/missing
+            const looksLikeWp = Boolean(html && /wp-content|wp-includes|wp-json/i.test(html));
+            if ((!best || best.content.length < 280) && (looksLikeWp || domainProfile?.preferredStrategy === 'wp-rest') && !signal?.aborted) {
+                const wpResult = await tryWordPressSinglePostApi(url, signal, fetcher);
+                if (wpResult && (!best || wpResult.content.length > best.content.length)) {
+                    best = {
+                        ...wpResult,
+                        image: wpResult.image || best?.image || primary?.meta?.leadImage || null,
+                        title: wpResult.title || best?.title || primary?.meta?.title || null,
+                        byline: wpResult.byline || best?.byline || primary?.meta?.byline || null,
+                    };
+                }
+            }
+
+            // Last-resort rendered-HTML fallback for JS-only SPAs:
+            // 1. On Tauri desktop, tries hidden off-screen WebView first (no external service needed)
+            // 2. Falls back to Jina Reader in browser mode (or if hidden WebView fails)
             const allowRenderedFallback = !fetcher || Boolean(renderedFetcher);
             if ((!best || best.content.length < 220) && allowRenderedFallback && !signal?.aborted) {
                 console.log(`🌐 Falling back to rendered-HTML reader for: ${url}`);
-                const renderedHtml = await (renderedFetcher || fetchRenderedReaderHtml)(url, signal);
+                let renderedHtml: string | null = null;
+                if (renderedFetcher) {
+                    renderedHtml = await renderedFetcher(url, signal);
+                } else {
+                    if (isTauriDesktop() && !usedWebview) {
+                        renderedHtml = await scrapeRenderedHtml(url, signal);
+                        if (renderedHtml) usedWebview = true;
+                    }
+                    if (!renderedHtml && !signal?.aborted) {
+                        renderedHtml = await fetchRenderedReaderHtml(url, signal);
+                    }
+                }
+
                 if (renderedHtml && !signal?.aborted) {
                     const renderedExtracted = await extractArticleFromHtml(renderedHtml, url, sourceId, extractOpts);
                     if (renderedExtracted?.best && (!best || renderedExtracted.best.content.length > best.content.length)) {
@@ -1481,9 +1786,19 @@ export const scrapeArticle = async (
             }
 
             if (best && best.content.length >= 100) {
+                if (!fetcher) {
+                    recordDomainScraperOutcome(url, {
+                        success: true,
+                        strategy: best.strategy,
+                        usedWebview,
+                    }).catch(() => {});
+                }
                 return best;
             }
 
+            if (!fetcher) {
+                recordDomainScraperOutcome(url, { success: false }).catch(() => {});
+            }
             return null;
         } catch (error) {
             if (!(error instanceof Error && error.name === 'AbortError')) {

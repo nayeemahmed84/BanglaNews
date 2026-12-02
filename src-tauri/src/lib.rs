@@ -3,6 +3,7 @@ mod db_commands;
 mod db_pool;
 mod migrations;
 mod search;
+mod webview_scraper;
 
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -48,6 +49,7 @@ pub fn run() {
             search::get_search_suggestions,
             search::save_search_history,
             search::get_search_history,
+            webview_scraper::scrape_rendered_html,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
