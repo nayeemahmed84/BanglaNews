@@ -12,6 +12,7 @@ const makeArticle = (
 ) => ({
     id: overrides.id,
     title: overrides.title,
+    link: overrides.link,
     shortContent: overrides.shortContent || '',
     content: overrides.content || '',
     source: overrides.source,
@@ -177,6 +178,55 @@ describe('Intelligent multi-source storyClustering', () => {
 
         const clusters = clusterArticles(articles);
         expect(clusters).toHaveLength(2);
+    });
+
+    it('never clusters duplicate articles or same outlet with different sourceId formats (kaler-kantho vs kalerkantho)', () => {
+        const duplicateLinkArticles = [
+            makeArticle({
+                id: 'kk-1',
+                source: 'কালের কণ্ঠ',
+                sourceId: 'kalerkantho',
+                title: 'সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যু',
+                link: 'https://www.kalerkantho.com/online/country-news/2026/12/03/99111',
+                pubDate: null,
+                isDateUnknown: true,
+            }),
+            makeArticle({
+                id: 'kk-2',
+                source: 'কালের কণ্ঠ',
+                sourceId: 'kaler-kantho',
+                title: 'সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যু',
+                link: 'https://www.kalerkantho.com/online/country-news/2026/12/03/99111/',
+                pubDate: null,
+                isDateUnknown: true,
+            }),
+        ];
+
+        const deduped = clusterArticles(duplicateLinkArticles);
+        expect(deduped).toHaveLength(1);
+        expect(deduped[0].isCluster).toBe(false);
+        expect(deduped[0].related).toHaveLength(0);
+
+        const sameOutletDifferentUrls = [
+            makeArticle({
+                id: 'kk-a',
+                source: 'কালের কণ্ঠ',
+                sourceId: 'kalerkantho',
+                title: 'সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যু',
+                link: 'https://www.kalerkantho.com/online/country-news/2026/12/03/99111',
+            }),
+            makeArticle({
+                id: 'kk-b',
+                source: 'কালের কণ্ঠ',
+                sourceId: 'kaler-kantho',
+                title: 'সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যু',
+                link: 'https://www.kalerkantho.com/online/country-news/2026/12/03/99112',
+            }),
+        ];
+
+        const separate = clusterArticles(sameOutletDifferentUrls);
+        expect(separate).toHaveLength(2);
+        expect(separate.every((c) => !c.isCluster)).toBe(true);
     });
 });
 

@@ -422,6 +422,44 @@ describe('articleScraper multi-strategy extraction', () => {
         expect(cleaned).not.toContain('ছবি: ফেসবুক');
         expect(cleaned).toContain('মামলার এজাহারে অভিযোগকারী অভিনেত্রী');
     });
+
+    it('prefers target article over longer unrelated relatedNews inside __NEXT_DATA__', async () => {
+        const targetBody = '<p>বগুড়ায় সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে এক নারী শ্রমিকের মর্মান্তিক মৃত্যু হয়েছে। স্থানীয়রা তাকে উদ্ধার করে হাসপাতালে নিয়ে গেলে চিকিৎসক মৃত ঘোষণা করেন। পুলিশ ঘটনাস্থল পরিদর্শন করেছে এবং এ ঘটনায় অপমৃত্যুর মামলা দায়েরের প্রক্রিয়া চলছে।</p>';
+        const unrelatedLongerBody = '<p>পিলখানা হত্যাকাণ্ডের দ্রুত বিচারের দাবিতে বগুড়ায় মানববন্ধন অনুষ্ঠিত হয়েছে। পিলখানায় বিডিআর হত্যাকাণ্ডের সুষ্ঠু, নিরপেক্ষ ও দ্রুত বিচারের দাবিতে বিভিন্ন সংগঠনের নেতাকর্মীরা বক্তব্য রাখেন। তারা বলেন, দীর্ঘদিন পার হলেও প্রকৃত দোষীদের শাস্তি নিশ্চিত হয়নি। মানববন্ধনে অংশগ্রহণকারীরা অবিলম্বে তদন্ত প্রতিবেদন প্রকাশ ও দোষীদের দৃষ্টান্তমূলক শাস্তির দাবি জানান এবং পরবর্তী কর্মসূচি ঘোষণা করেন।</p>'.repeat(2);
+        const nextData = {
+            props: {
+                pageProps: {
+                    newsDetails: {
+                        title: 'সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যু',
+                        details: targetBody,
+                    },
+                    relatedNews: [
+                        {
+                            title: 'পিলখানা হত্যাকাণ্ডের দ্রুত বিচারের দাবিতে বগুড়ায় মানববন্ধন',
+                            details: unrelatedLongerBody,
+                        },
+                    ],
+                },
+            },
+        };
+        const html = `
+            <html>
+              <head>
+                <title>সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যু | কালের কণ্ঠ</title>
+                <meta property="article:published_time" content="2026-12-03T06:30:00+06:00" />
+              </head>
+              <body>
+                <script id="__NEXT_DATA__" type="application/json">${JSON.stringify(nextData)}</script>
+              </body>
+            </html>
+        `;
+
+        const extracted = await extractArticleFromHtml(html, 'https://www.kalerkantho.com/online/country-news/2026/12/03/99111', 'kaler-kantho');
+        expect(extracted?.best).toBeTruthy();
+        expect(extracted!.best!.content).toContain('সরিষা ভাঙানোর মেশিনের');
+        expect(extracted!.best!.content).not.toContain('পিলখানা হত্যাকাণ্ডের');
+        expect(extracted!.best!.publishedTime).toBe('2026-12-03T06:30:00+06:00');
+    });
 });
 
 describe('imageScraper enhanced extraction', () => {

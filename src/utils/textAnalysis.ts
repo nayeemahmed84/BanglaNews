@@ -20,6 +20,7 @@ import {
 } from './articleCleaner.js';
 import { scrapeArticle } from '../services/articleScraper.js';
 import { sanitizeArticleHtmlResult } from './sanitizeHtml.js';
+import { parsePublicationDate } from './dateUtils.js';
 import type { NewsArticle } from '../types';
 
 export type Sentiment = 'positive' | 'negative' | 'neutral';
@@ -332,6 +333,69 @@ const notifyArticleSummary = (articleId: string, summary: string): void => {
             // Isolate subscriber errors
         }
     }
+};
+
+const dateListeners = new Map<string, Set<(pubDate: string) => void>>();
+
+export const subscribeArticleDate = (
+    articleId: string | null | undefined,
+    listener: (pubDate: string) => void
+): (() => void) => {
+    if (!articleId) return () => {};
+    const id = String(articleId);
+    let set = dateListeners.get(id);
+    if (!set) {
+        set = new Set();
+        dateListeners.set(id, set);
+    }
+    set.add(listener);
+    return () => {
+        const current = dateListeners.get(id);
+        if (!current) return;
+        current.delete(listener);
+        if (current.size === 0) dateListeners.delete(id);
+    };
+};
+
+const notifyArticleDate = (articleId: string, pubDate: string): void => {
+    const listeners = dateListeners.get(articleId);
+    if (!listeners) return;
+    for (const listener of listeners) {
+        try {
+            listener(pubDate);
+        } catch {
+            // Isolate subscriber errors
+        }
+    }
+};
+
+/**
+ * Verifies that a background-scraped body actually relates to the card's headline,
+ * preventing an unrelated sidebar/SPA/redirect article from being persisted or
+ * shown as this card's summary.
+ */
+export const isScrapedContentRelevantToTitle = (
+    articleTitle: string | null | undefined,
+    scrapedBody: string | null | undefined,
+    scrapedTitle?: string | null
+): boolean => {
+    if (!articleTitle || !scrapedBody) return true;
+    const rawTokens = normalizeBanglaText(articleTitle)
+        .toLowerCase()
+        .split(/[\s,।?!:;\-–—|"'()[\]{}]+/)
+        .filter((w) => w.length >= 3 && !STOP_WORDS.has(w));
+    const uniqueTokens = Array.from(new Set(rawTokens));
+    if (uniqueTokens.length < 3) return true;
+
+    const haystack = normalizeBanglaText(`${scrapedTitle || ''} ${scrapedBody}`).toLowerCase();
+    for (const token of uniqueTokens) {
+        if (haystack.includes(token)) return true;
+        // Handle Bengali/English inflections by matching a 4+ char stem prefix
+        if (token.length >= 5 && haystack.includes(token.slice(0, token.length - 2))) {
+            return true;
+        }
+    }
+    return false;
 };
 
 const SUMMARY_LEADING_PREFIX_REGEX = /^(?:(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|staff\s*correspondent|online\s*desk)\s*[:\-–—|]+\s*|(?:ঢাকা|চট্টগ্রাম|সিলেট|রাজশাহী|খুলনা|বরিশাল|রংপুর|ময়মনসিংহ|কুমিল্লা|গাজীপুর|নারায়ণগঞ্জ|কক্সবাজার|যশোর|বগুড়া|লন্ডন|ওয়াশিংটন|নিউইয়র্ক|নয়াদিল্লি|কলকাতা|DHAKA|CHATTOGRAM|CHITTAGONG|SYLHET|LONDON|WASHINGTON|NEW\s+YORK)(?:\s*,\s*[A-Za-z0-9\s.]{2,15})?(?:\s*\((?:UNB|BSS|Reuters|AFP|AP|বাসস|ইউএনবি)\))?\s*[:\-–—]\s*)/i;
@@ -684,7 +748,7 @@ export function requestArticleSummary(
 export interface RequestFullArticleSummaryOptions {
     signal?: AbortSignal;
     concurrency?: number;
-    scraperFn?: (url: string, sourceId?: string | null, opts?: { signal?: AbortSignal }) => Promise<{ content?: string; contentHtml?: string; image?: string | null } | null>;
+    scraperFn?: (url: string, sourceId?: string | null, opts?: { signal?: AbortSignal }) => Promise<{ content?: string; contentHtml?: string; image?: string | null; title?: string | null; publishedTime?: string | null } | null>;
     summarizerFn?: (content: string, title?: string) => Promise<string> | string;
 }
 
@@ -850,7 +914,20 @@ export function requestFullArticleSummary(
                                 return;
                             }
 
-                            // Persist scraped full content so opening NewsModal later is instant (0ms)
+                            // Guard against unrelated sidebar/SPA/redirect scrapes overwriting this card's summary
+                            if (!isScrapedContentRelevantToTitle(article.title, fullText, scraped.title)) {
+                                failedFullSummaryIds.add(articleId);
+                                resolve('');
+                                return;
+                            }
+
+                            const parsedPublishedDate =
+                                (article.isDateUnknown || !article.pubDate) && scraped.publishedTime
+                                    ? parsePublicationDate(scraped.publishedTime)
+                                    : null;
+                            const backfilledPubDate = parsedPublishedDate ? parsedPublishedDate.toISOString() : null;
+
+                            // Persist scraped full content (and backfilled date) so opening NewsModal later is instant (0ms)
                             if (article.id) {
                                 const sanitized = scraped.contentHtml
                                     ? sanitizeArticleHtmlResult(scraped.contentHtml)
@@ -859,7 +936,12 @@ export function requestFullArticleSummary(
                                     content: scraped.content || fullText,
                                     contentHtml: sanitized?.ok ? sanitized.html : null,
                                     image: scraped.image || null,
+                                    pubDate: backfilledPubDate,
                                 }).catch(() => {});
+                            }
+
+                            if (backfilledPubDate) {
+                                notifyArticleDate(articleId, backfilledPubDate);
                             }
 
                             const summary = await summarizeAndCacheFullArticle(article, fullText, { summarizerFn });

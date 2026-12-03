@@ -8,6 +8,7 @@ import {
     findDuplicateSource,
     normalizeSourceUrl,
     parseHomepageHtml,
+    cleanExtractedHeadline,
     POPULAR_BANGLA_SOURCES
 } from './newsService';
 import type { NewsArticle, NewsSource } from '../types';
@@ -359,5 +360,60 @@ describe('parseHomepageHtml cleanup & filtering', () => {
 
         expect(items).toHaveLength(1);
         expect(items[0].title).toBe('ঢাকায় নতুন মেট্রোরেল লাইনের কাজ শুরু হয়েছে');
+    });
+
+    it('strips glued rank prefixes and section badges from Kaler Kantho style homepage links', () => {
+        const html = `
+            <html><body>
+                <article>
+                    <a href="/online/country-news/2026/12/03/99111">
+                        <span>২১</span>
+                        <p>সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যু</p>
+                        <span>সারাবাংলা</span>
+                    </a>
+                </article>
+            </body></html>
+        `;
+        const items = parseHomepageHtml(html, {
+            id: 'kaler-kantho',
+            name: 'কালের কণ্ঠ',
+            homepage: 'https://www.kalerkantho.com',
+            color: '#0f766e',
+        });
+
+        expect(items).toHaveLength(1);
+        expect(items[0].title).toBe('সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যু');
+        expect(cleanExtractedHeadline('২১সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যুসারাবাংলা'))
+            .toBe('সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যু');
+        // Legitimate numbers and ordinals must be preserved
+        expect(cleanExtractedHeadline('২১শে ফেব্রুয়ারি উপলক্ষে ঢাকায় নানা আয়োজন'))
+            .toBe('২১শে ফেব্রুয়ারি উপলক্ষে ঢাকায় নানা আয়োজন');
+        expect(cleanExtractedHeadline('২১ ফেব্রুয়ারি ভাষা শহীদদের প্রতি শ্রদ্ধা'))
+            .toBe('২১ ফেব্রুয়ারি ভাষা শহীদদের প্রতি শ্রদ্ধা');
+    });
+
+    it('deduplicates identical canonical article URLs across duplicate source entries', async () => {
+        const sources: NewsSource[] = [
+            { id: 'kaler-kantho', name: 'কালের কণ্ঠ', url: 'https://www.kalerkantho.com/rss.xml', homepage: 'https://www.kalerkantho.com', color: '#0f766e' },
+            { id: 'kalerkantho', name: 'কালের কণ্ঠ', url: 'https://www.kalerkantho.com', homepage: 'https://www.kalerkantho.com', color: '#2563eb' },
+        ];
+        const result = await fetchNewsWithStatus(sources, null, {
+            sourceFetcher: async (source) => ([
+                {
+                    id: `${source.id}-1`,
+                    title: 'সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যু',
+                    link: 'https://www.kalerkantho.com/online/country-news/2026/12/03/99111',
+                    pubDate: source.id === 'kaler-kantho' ? '2026-12-03T06:00:00Z' : null,
+                    isDateUnknown: source.id !== 'kaler-kantho',
+                    content: 'বিস্তারিত দেখতে ক্লিক করুন...',
+                    source: source.name,
+                    sourceId: source.id,
+                    sourceColor: source.color,
+                } as NewsArticle,
+            ]),
+        });
+
+        expect(result.items).toHaveLength(1);
+        expect(result.items[0].isDateUnknown).toBe(false);
     });
 });

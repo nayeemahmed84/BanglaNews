@@ -1322,6 +1322,81 @@ const extractStructuredHomepageItems = (doc: Document, source: SourceLike): News
 
 const NON_ARTICLE_PATH_REGEX = /^\/(?:(?:tag|tags|category|categories|author|authors|about|contact|privacy|terms|login|register|search|video|videos|epaper|archive|rss|feed|wp-admin|wp-content)\/?$|(?:video|videos|multimedia\/video|photo-gallery|epaper|archive)\/)/i;
 
+const KNOWN_SECTION_BADGES = new Set([
+  'সারাবাংলা', 'সারা বাংলা', 'সারাদেশ', 'সারা দেশ', 'জাতীয়', 'জাতীয়', 'বাংলাদেশ',
+  'রাজনীতি', 'আন্তর্জাতিক', 'বিশ্ব', 'খেলা', 'খেলাধুলা', 'ক্রিকেট', 'ফুটবল',
+  'বিনোদন', 'অর্থনীতি', 'বাণিজ্য', 'অর্থ-বাণিজ্য', 'প্রযুক্তি', 'তথ্যপ্রযুক্তি',
+  'বিজ্ঞান', 'মতামত', 'লাইফস্টাইল', 'জীবনযাপন', 'চাকরি', 'শিক্ষা', 'স্বাস্থ্য',
+  'অপরাধ', 'নগরজীবন', 'রাজধানী', 'দেশ', 'দেশজুড়ে', 'দেশজুড়ে', 'প্রবাস', 'ধর্ম',
+  'কৃষি', 'ভ্রমণ', 'ফিচার', 'সাহিত্য', 'সংস্কৃতি', 'সর্বশেষ', 'জনপ্রিয়', 'জনপ্রিয়',
+  'ভিডিও', 'ছবি', 'ফটো', 'মাল্টিমিডিয়া', 'মাল্টিমিডিয়া', 'ক্যাম্পাস', 'আদালত',
+  'আইন-আদালত', 'নির্বাচন', 'সম্পাদকীয়', 'সম্পাদকীয়',
+  'national', 'international', 'politics', 'sports', 'entertainment', 'economy',
+  'business', 'tech', 'technology', 'opinion', 'lifestyle', 'world', 'country',
+  'crime', 'education', 'health', 'jobs', 'feature', 'video', 'latest', 'popular'
+]);
+
+const GLUED_TRAILING_BANGLA_BADGES = [
+  'সারাবাংলা', 'সারাদেশ', 'জাতীয়', 'জাতীয়', 'রাজনীতি', 'আন্তর্জাতিক',
+  'খেলাধুলা', 'বিনোদন', 'অর্থনীতি', 'বাণিজ্য', 'প্রযুক্তি', 'তথ্যপ্রযুক্তি',
+  'লাইফস্টাইল', 'জীবনযাপন', 'মতামত', 'অপরাধ', 'স্বাস্থ্য', 'শিক্ষা', 'চাকরি',
+  'নগরজীবন', 'রাজধানী', 'দেশজুড়ে', 'দেশজুড়ে', 'প্রবাস', 'ফিচার', 'মাল্টিমিডিয়া',
+  'মাল্টিমিডিয়া', 'ক্যাম্পাস', 'সম্পাদকীয়', 'সম্পাদকীয়'
+];
+
+const GLUED_LEADING_RANK_REGEX = /^(?:[০-৯]{1,2}|[0-9]{1,2})(?!(?:শে|লা|রা|ঠা|তম|টি|টা|জন|দিন|মাস|বছর|ঘণ্টা|ঘন্টা|মিনিট|সেকেন্ড|টাকা|কোটি|লাখ|হাজার|শতাংশ|কেজি|লিটার|ডলার|নম্বর|নং))(?=[\u0985-\u09B9\u09DC-\u09DF])/;
+const GLUED_TRAILING_BADGE_REGEX = new RegExp(`(?<=[\u0980-\u09FF])(?:${GLUED_TRAILING_BANGLA_BADGES.join('|')})$`);
+const PURE_RANK_TEXT_REGEX = /^[০-৯0-9]{1,3}[.)।:\-]?$/;
+const RELATIVE_TIME_BADGE_REGEX = /^(?:[০-৯0-9]+\s*(?:সেকেন্ড|মিনিট|ঘণ্টা|ঘন্টা|দিন|সপ্তাহ|মাস)\s*আগে|[0-9]+\s*(?:sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days)\s*ago)$/i;
+
+/**
+ * Strips glued list-rank prefixes (e.g. "২১সরিষা...") and glued section-badge
+ * suffixes (e.g. "...মৃত্যুসারাবাংলা") produced when DOM elements concatenate
+ * without whitespace, while preserving legitimate numbers and words in headlines.
+ */
+export const cleanExtractedHeadline = (rawTitle: string | null | undefined): string => {
+  if (!rawTitle) return '';
+  let cleaned = String(rawTitle).replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+
+  const withoutLeadingRank = cleaned.replace(GLUED_LEADING_RANK_REGEX, '').trim();
+  if (withoutLeadingRank.length >= 12) {
+    cleaned = withoutLeadingRank;
+  }
+
+  const withoutTrailingBadge = cleaned.replace(GLUED_TRAILING_BADGE_REGEX, '').trim();
+  if (withoutTrailingBadge.length >= 12) {
+    cleaned = withoutTrailingBadge;
+  }
+
+  return cleaned.replace(/\s+/g, ' ').trim();
+};
+
+const stripAnchorNoiseNodes = (root: Element): void => {
+  root.querySelectorAll(
+    '.badge, .tag, .category, .cat, .cat-name, .category-name, .section, .topic, .kicker, .label, .time, .date, .time-ago, .news-time, .rank, .count, .serial, .sl, .num, .number, .index, .duration, .meta, time, svg'
+  ).forEach((el) => el.remove());
+
+  const leafCandidates = Array.from(root.querySelectorAll('span, div, small, em, i, b, strong, sup, sub, p'));
+  for (const el of leafCandidates) {
+    if (!root.contains(el) || el.children.length > 0) continue;
+    const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!txt) continue;
+
+    const isNoise =
+      PURE_RANK_TEXT_REGEX.test(txt) ||
+      KNOWN_SECTION_BADGES.has(txt.toLowerCase()) ||
+      RELATIVE_TIME_BADGE_REGEX.test(txt);
+
+    if (!isNoise) continue;
+
+    const fullTextLen = (root.textContent || '').replace(/\s+/g, ' ').trim().length;
+    if (fullTextLen - txt.length >= 15) {
+      el.remove();
+    }
+  }
+};
+
 // Parse homepage HTML into normalized news items (exported for unit testing)
 export const parseHomepageHtml = (html: string | null | undefined, source: SourceLike | null | undefined): NewsArticle[] => {
   if (!html || !source?.homepage) return [];
@@ -1382,13 +1457,14 @@ export const parseHomepageHtml = (html: string | null | undefined, source: Sourc
   const extractCleanAnchorTitle = (anchor: Element): string => {
     const headingEl = anchor.querySelector('h1, h2, h3, h4, h5, h6, .news-title, .card-title, .title, .headline, .story-title');
     if (headingEl) {
-      const headingText = (headingEl.textContent || '').replace(/\s+/g, ' ').trim();
+      const headingClone = headingEl.cloneNode(true) as Element;
+      stripAnchorNoiseNodes(headingClone);
+      const headingText = cleanExtractedHeadline(headingClone.textContent);
       if (headingText.length >= 15) return headingText;
     }
     const clone = anchor.cloneNode(true) as Element;
-    clone.querySelectorAll('.badge, .tag, .category, .cat, .time, .date, .rank, .count, .serial, .number, .duration, time, svg')
-      .forEach((el) => el.remove());
-    return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+    stripAnchorNoiseNodes(clone);
+    return cleanExtractedHeadline(clone.textContent);
   };
 
   for (const anchor of candidates) {
@@ -1435,8 +1511,10 @@ export const parseHomepageHtml = (html: string | null | undefined, source: Sourc
         extractedDate = parsePublicationDate(timeEl.getAttribute('datetime') || timeEl.textContent);
       }
       if (!extractedDate) {
-        const dateEl = parent.querySelector('.time, .date, .meta-time, .post-date, .published, .publish-time');
-        if (dateEl) extractedDate = parsePublicationDate(dateEl.textContent);
+        const dateEl = parent.querySelector('[datetime], .time, .date, .time-ago, .news-time, .meta-time, .post-date, .published, .publish-time, .pub-date, .timestamp, .date-time');
+        if (dateEl) {
+          extractedDate = parsePublicationDate(dateEl.getAttribute('datetime') || dateEl.textContent);
+        }
       }
     }
 
@@ -1781,9 +1859,32 @@ export const fetchNewsWithStatus = async (
   }
 
   const allNews: NewsArticle[] = [];
+  const seenCanonicalLinks = new Map<string, number>();
+
+  const getArticleRichness = (item: NewsArticle): number => {
+    let score = 0;
+    if (item.pubDate && !item.isDateUnknown) score += 4;
+    if (item.image) score += 2;
+    if (item.content && item.content.length > 80 && item.content !== 'বিস্তারিত দেখতে ক্লিক করুন...') score += 3;
+    if (item.summary) score += 1;
+    return score;
+  };
+
   for (let i = 0; i < total; i++) {
-    if (Array.isArray(itemsByIndex[i])) {
-      allNews.push(...itemsByIndex[i]);
+    if (!Array.isArray(itemsByIndex[i])) continue;
+    for (const item of itemsByIndex[i]) {
+      const canonicalLink = item?.link ? normalizeComparableUrl(item.link.split('?')[0]) : '';
+      if (canonicalLink) {
+        const existingIdx = seenCanonicalLinks.get(canonicalLink);
+        if (existingIdx !== undefined) {
+          if (getArticleRichness(item) > getArticleRichness(allNews[existingIdx])) {
+            allNews[existingIdx] = item;
+          }
+          continue;
+        }
+        seenCanonicalLinks.set(canonicalLink, allNews.length);
+      }
+      allNews.push(item);
     }
   }
 

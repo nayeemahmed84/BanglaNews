@@ -6,6 +6,8 @@ import {
     requestFullArticleSummary,
     summarizeAndCacheFullArticle,
     subscribeArticleSummary,
+    subscribeArticleDate,
+    isScrapedContentRelevantToTitle,
     clearSummaryCache,
     resetSummaryMemoryCache,
     MAX_SUMMARY_INPUT_CHARS,
@@ -256,5 +258,63 @@ describe('Lazy, bounded, SQLite-persisted summary generation (Action 5)', () => 
         expect(summary).toContain('চা');
         expect(summary.length).toBeLessThanOrEqual(HARD_MAX_CARD_SUMMARY_CHARS);
         expect(notified).toEqual([summary]);
+    });
+
+    it('rejects mismatched background-scraped body and backfills unknown pubDate on valid scrape', async () => {
+        const unrelatedBody = 'পিলখানা হত্যাকাণ্ডের দ্রুত বিচারের দাবিতে বগুড়ায় মানববন্ধন অনুষ্ঠিত হয়েছে। পিলখানায় বিডিআর হত্যাকাণ্ডের সুষ্ঠু, নিরপেক্ষ ও দ্রুত বিচারের দাবিতে বক্তারা অবিলম্বে তদন্ত প্রতিবেদন প্রকাশের দাবি জানান।';
+        expect(
+            isScrapedContentRelevantToTitle(
+                'সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যু',
+                unrelatedBody
+            )
+        ).toBe(false);
+
+        const mismatchedScraper = vi.fn(async () => ({
+            content: unrelatedBody,
+            contentHtml: `<p>${unrelatedBody}</p>`,
+            image: null,
+            publishedTime: '2026-12-03T06:30:00Z',
+        }));
+
+        const rejectedSummary = await requestFullArticleSummary(
+            {
+                id: 'mismatch-1',
+                title: 'সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যু',
+                link: 'https://www.kalerkantho.com/online/country-news/2026/12/03/99111',
+                sourceId: 'kaler-kantho',
+                content: 'বিস্তারিত দেখতে ক্লিক করুন...',
+                isDateUnknown: true,
+            },
+            { scraperFn: mismatchedScraper }
+        );
+        expect(rejectedSummary).toBe('');
+
+        const matchingBody = 'সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে এক নারী শ্রমিকের মৃত্যু হয়েছে। স্থানীয়রা তাকে উদ্ধার করে হাসপাতালে নিলে চিকিৎসক মৃত ঘোষণা করেন। পুলিশ ঘটনাস্থল পরিদর্শন করেছে।';
+        const matchingScraper = vi.fn(async () => ({
+            content: matchingBody,
+            contentHtml: `<p>${matchingBody}</p>`,
+            image: null,
+            publishedTime: '2026-12-03T06:30:00Z',
+        }));
+
+        const resolvedDates: string[] = [];
+        const unsubDate = subscribeArticleDate('date-backfill-1', (d) => resolvedDates.push(d));
+        const validSummary = await requestFullArticleSummary(
+            {
+                id: 'date-backfill-1',
+                title: 'সরিষা ভাঙানোর মেশিনের ফিতায় জড়িয়ে নারী শ্রমিকের মৃত্যু',
+                link: 'https://www.kalerkantho.com/online/country-news/2026/12/03/99112',
+                sourceId: 'kaler-kantho',
+                content: 'বিস্তারিত দেখতে ক্লিক করুন...',
+                pubDate: null,
+                isDateUnknown: true,
+            },
+            { scraperFn: matchingScraper }
+        );
+        unsubDate();
+
+        expect(validSummary).toContain('সরিষা');
+        expect(resolvedDates).toHaveLength(1);
+        expect(resolvedDates[0]).toContain('2026-12-03');
     });
 });

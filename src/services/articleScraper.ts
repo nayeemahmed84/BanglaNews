@@ -505,8 +505,11 @@ export const extractJsonLdArticleBody = (html: string, baseUrl: string | null = 
     }
 };
 
+// Keys in embedded Next.js / SPA state that hold lists of OTHER articles (sidebars, related, latest, etc.)
+const IGNORED_EMBEDDED_JSON_KEYS = /^(?:related|latest|popular|most_?read|trending|recommended|more_?news|other_?news|recent|breaking|sidebar|widget|menu|nav|footer|header|top_?news|featured|slider|marquee|category_?news|district_?news|sub_?news|extra_?news|read_?more)/i;
+
 // Extract article body from Next.js App Router RSC streaming payloads (self.__next_f.push)
-const extractNextAppRouterArticle = (doc: Document): ExtractedCandidate | null => {
+const extractNextAppRouterArticle = (doc: Document, pageTitle: string | null = null): ExtractedCandidate | null => {
     const scripts = Array.from(doc.querySelectorAll('script'));
     let combinedPayload = '';
 
@@ -529,16 +532,22 @@ const extractNextAppRouterArticle = (doc: Document): ExtractedCandidate | null =
 
     if (combinedPayload.length < 200) return null;
 
-    // Look for embedded JSON string fields holding HTML article bodies
+    // Look for embedded JSON string fields holding HTML article bodies, preferring title-relevant bodies
     const fieldRegex = /"(?:content|details|body|articleBody|news_details|description_html|story_details|content_details)"\s*:\s*("(?:[^"\\]|\\.)*")/gi;
     let bestHtml = '';
+    let bestScore = -1;
     for (const match of combinedPayload.matchAll(fieldRegex)) {
         try {
             const val = JSON.parse(match[1]);
             if (typeof val === 'string') {
                 const plain = stripTags(val);
-                if (plain.length > stripTags(bestHtml).length && plain.length >= 180 && !isFooterOrBoilerplate(plain)) {
-                    bestHtml = val;
+                if (plain.length >= 180 && !isFooterOrBoilerplate(plain)) {
+                    const relevance = computeTitleRelevanceBonus(plain, pageTitle);
+                    const score = relevance * 4 + Math.min(plain.length, 4000);
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestHtml = val;
+                    }
                 }
             }
         } catch {
@@ -564,10 +573,14 @@ const extractNextAppRouterArticle = (doc: Document): ExtractedCandidate | null =
 };
 
 // Strategy 2: Embedded SPA state (__NEXT_DATA__ / Next.js App Router __next_f / Quintype story-elements)
-const extractEmbeddedJsonArticle = (doc: Document, baseUrl?: string | null): ExtractedCandidate | null => {
+const extractEmbeddedJsonArticle = (
+    doc: Document,
+    baseUrl?: string | null,
+    pageTitle: string | null = null
+): ExtractedCandidate | null => {
     const nextScript = doc.querySelector('script#__NEXT_DATA__');
     if (!nextScript?.textContent) {
-        return extractNextAppRouterArticle(doc);
+        return extractNextAppRouterArticle(doc, pageTitle);
     }
 
     try {
@@ -575,6 +588,7 @@ const extractEmbeddedJsonArticle = (doc: Document, baseUrl?: string | null): Ext
         const visited = new Set<object>();
         const textBlocks: string[] = [];
         let bestHtml = '';
+        let bestScore = -1;
         let bestImage: string | null = null;
         let bestTitle: string | null = null;
 
@@ -607,31 +621,43 @@ const extractEmbeddedJsonArticle = (doc: Document, baseUrl?: string | null): Ext
                 }
             }
 
-            // Common Next.js article body fields
+            const rawTitle = node.headline || node.title || node.news_title || node.n_head;
+            const nodeTitle = typeof rawTitle === 'string' && rawTitle.trim().length > 10 ? rawTitle.trim() : null;
+            if (!bestTitle && nodeTitle) {
+                bestTitle = nodeTitle;
+            }
+
+            const rawImg =
+                node.cover_image ||
+                node.featured_image ||
+                node.og_image ||
+                (typeof node.image === 'string' ? node.image : (node.image as { url?: string } | null)?.url);
+            const resolvedNodeImg = typeof rawImg === 'string' ? resolveUrl(rawImg, baseUrl) : null;
+            const validNodeImg = resolvedNodeImg && !isLikelyJunkImageUrl(resolvedNodeImg) ? resolvedNodeImg : null;
+            if (!bestImage && validNodeImg) {
+                bestImage = validNodeImg;
+            }
+
+            // Common Next.js article body fields — score by title relevance so a longer related/latest article cannot win
             const htmlField = node.content || node.details || node.body || node.articleBody || node.description_html || node.news_details;
-            if (typeof htmlField === 'string' && htmlField.trim().length > bestHtml.length) {
-                const plain = stripTags(htmlField);
-                if (plain.length > 180) {
-                    bestHtml = htmlField.trim();
+            if (typeof htmlField === 'string') {
+                const trimmed = htmlField.trim();
+                const plain = stripTags(trimmed);
+                if (plain.length > 180 && !isFooterOrBoilerplate(plain)) {
+                    const bodyRelevance = computeTitleRelevanceBonus(plain, pageTitle);
+                    const titleRelevance = nodeTitle ? computeTitleRelevanceBonus(nodeTitle, pageTitle) : 0;
+                    const score = titleRelevance * 6 + bodyRelevance * 4 + Math.min(plain.length, 4000);
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestHtml = trimmed;
+                        if (nodeTitle) bestTitle = nodeTitle;
+                        if (validNodeImg) bestImage = validNodeImg;
+                    }
                 }
             }
 
-            const rawTitle = node.headline || node.title;
-            if (!bestTitle && typeof rawTitle === 'string' && rawTitle.length > 10) {
-                bestTitle = rawTitle;
-            }
-
-            if (!bestImage) {
-                const rawImg =
-                    node.cover_image ||
-                    node.featured_image ||
-                    node.og_image ||
-                    (typeof node.image === 'string' ? node.image : (node.image as { url?: string } | null)?.url);
-                const resolved = typeof rawImg === 'string' ? resolveUrl(rawImg, baseUrl) : null;
-                if (resolved && !isLikelyJunkImageUrl(resolved)) bestImage = resolved;
-            }
-
-            for (const val of Object.values(node)) {
+            for (const [key, val] of Object.entries(node)) {
+                if (IGNORED_EMBEDDED_JSON_KEYS.test(key)) continue;
                 if (val && typeof val === 'object') walk(val, depth + 1);
             }
         };
@@ -882,7 +908,7 @@ const computeTitleRelevanceBonus = (plainText: string | null | undefined, title:
         if (lowerBody.includes(word)) matches++;
     }
     const ratio = matches / uniqueWords.length;
-    return Math.round(ratio * 250);
+    return Math.round(ratio * 1200);
 };
 
 // Score extraction candidates to pick the richest, cleanest full article
@@ -896,7 +922,8 @@ const scoreCandidate = (candidate: ExtractedCandidate | null | undefined, pageTi
     const effectiveLen = Math.min(plain.length, 15000);
     const pCount = (candidate.contentHtml.match(/<p[\s>]/gi) || []).length;
     const hasImages = /<img\s/i.test(candidate.contentHtml) ? 120 : 0;
-    const relevanceBonus = computeTitleRelevanceBonus(plain, candidate.title || pageTitle);
+    const effectiveTitle = pageTitle || candidate.title;
+    const relevanceBonus = computeTitleRelevanceBonus(plain, effectiveTitle);
 
     const strategyBonuses: Record<ExtractionStrategy, number> = {
         'readability': 300,
@@ -1637,7 +1664,7 @@ export const extractArticleFromHtml = async (
     const jsonLdResult = extractJsonLdArticleBody(html, url);
     if (jsonLdResult) candidates.push(jsonLdResult);
 
-    const embeddedJsonResult = extractEmbeddedJsonArticle(metaDoc, url);
+    const embeddedJsonResult = extractEmbeddedJsonArticle(metaDoc, url, meta.title);
     if (embeddedJsonResult) candidates.push(embeddedJsonResult);
 
     const nuxtRemixResult = extractNuxtOrRemixArticle(metaDoc, url);

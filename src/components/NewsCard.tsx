@@ -6,6 +6,7 @@ import {
     requestArticleSummary,
     requestFullArticleSummary,
     subscribeArticleSummary,
+    subscribeArticleDate,
 } from '../utils/textAnalysis';
 import type { NewsArticle } from '../types';
 import './NewsCard.css';
@@ -26,12 +27,14 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
     const articleKey = String(news.id || news.link || '');
     const [lazySummary, setLazySummary] = useState('');
     const [fullSummary, setFullSummary] = useState('');
+    const [backfilledDate, setBackfilledDate] = useState<string | null>(null);
     const cardRef = useRef<HTMLElement>(null);
     const readTime = estimateReadingTime(content || title);
 
     // 1. Immediate local summary from available RSS text (instant, sentence-bounded)
     useEffect(() => {
         setFullSummary('');
+        setBackfilledDate(null);
         if (news.summary) return undefined;
         let cancelled = false;
         requestArticleSummary(news)
@@ -48,12 +51,19 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
         };
     }, [news]);
 
-    // 2. Live sync: if NewsModal or background scraper finishes a whole-article summary, upgrade immediately
+    // 2. Live sync: if NewsModal or background scraper finishes a whole-article summary or backfills date, upgrade immediately
     useEffect(() => {
         if (!articleKey) return undefined;
-        return subscribeArticleSummary(articleKey, (updated) => {
+        const unsubSummary = subscribeArticleSummary(articleKey, (updated) => {
             if (updated) setFullSummary(updated);
         });
+        const unsubDate = subscribeArticleDate(articleKey, (resolvedDate) => {
+            if (resolvedDate) setBackfilledDate(resolvedDate);
+        });
+        return () => {
+            unsubSummary();
+            unsubDate();
+        };
     }, [articleKey]);
 
     // 3. Viewport lazy-upgrade: when the card scrolls into view, fetch/reuse full article & summarize
@@ -195,7 +205,7 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
                     <span className="dot">•</span>
                     <span className="pub-date">
                         <Clock size={12} />
-                        {formatPublicationDate(pubDate, isDateUnknown)}
+                        {formatPublicationDate(backfilledDate || pubDate, backfilledDate ? false : isDateUnknown)}
                     </span>
                     {readTime.label && (
                         <>

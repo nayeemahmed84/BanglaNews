@@ -49,7 +49,7 @@ interface SimilarityFeatures {
 
 interface ArticleFeature<T extends Partial<NewsArticle>> extends SimilarityFeatures {
     article: T;
-    sourceKey: string;
+    sourceKeys: string[];
     titleTokens: string[];
     bodyTokens: string[];
 }
@@ -315,9 +315,61 @@ function computeVectorMetrics(
     return { cosine, overlap, sharedCount };
 }
 
-function getSourceKey(article: Partial<NewsArticle> | null | undefined): string {
-    const raw = article?.sourceId || article?.source || '';
-    return String(raw).trim().toLowerCase();
+const NON_DISTINCT_HOSTS = new Set([
+    'news.google.com',
+    'feedproxy.google.com',
+    'feeds.feedburner.com',
+    'example.com',
+    'example.org',
+    'example.net',
+    'localhost',
+]);
+
+function getCanonicalArticleLink(link: string | null | undefined): string {
+    if (!link || typeof link !== 'string') return '';
+    try {
+        const parsed = new URL(link.trim());
+        const host = parsed.hostname.toLowerCase().replace(/^(?:www\.|m\.|amp\.)/, '');
+        const path = parsed.pathname.replace(/\/+$/, '').toLowerCase();
+        if (!host || !path || path === '/') return '';
+        return `${host}${path}`;
+    } catch {
+        return '';
+    }
+}
+
+/**
+ * Returns all canonical source identity keys for an article (normalized sourceId,
+ * display source name, and publisher hostname) so duplicate outlet entries like
+ * `kaler-kantho` vs `kalerkantho` are recognized as the same source.
+ */
+function getSourceIdentityKeys(article: Partial<NewsArticle> | null | undefined): string[] {
+    const keys = new Set<string>();
+
+    const rawId = String(article?.sourceId || '').trim().toLowerCase();
+    if (rawId) {
+        keys.add(`id:${rawId}`);
+        const compactId = rawId.replace(/[^a-z0-9\u0980-\u09FF]+/g, '');
+        if (compactId) keys.add(`id:${compactId}`);
+    }
+
+    const rawName = String(article?.source || '').normalize('NFC').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (rawName) {
+        keys.add(`name:${rawName}`);
+    }
+
+    if (article?.link && typeof article.link === 'string') {
+        try {
+            const host = new URL(article.link.trim()).hostname.toLowerCase().replace(/^(?:www\.|m\.|amp\.)/, '');
+            if (host && !NON_DISTINCT_HOSTS.has(host)) {
+                keys.add(`host:${host}`);
+            }
+        } catch {
+            // ignore invalid link
+        }
+    }
+
+    return Array.from(keys);
 }
 
 function getSpecificCategory(article: Partial<NewsArticle> | null | undefined): string | null {
@@ -434,7 +486,7 @@ function prepareFeatures<T extends Partial<NewsArticle>>(
 
         return {
             article,
-            sourceKey: getSourceKey(article),
+            sourceKeys: getSourceIdentityKeys(article),
             category: getSpecificCategory(article),
             timestamp: getValidTimestamp(article),
             titleTokens,
@@ -501,7 +553,19 @@ export function clusterArticles<T extends Partial<NewsArticle>>(
     const requireDifferentSources = options.requireDifferentSources ?? true;
 
     // Sort by date descending to prioritize newest as primary (unknown dates last)
-    const sorted = [...articles].sort(compareByPubDateDesc);
+    // and drop exact duplicate canonical article URLs before clustering
+    const sortedRaw = [...articles].sort(compareByPubDateDesc);
+    const seenCanonicalLinks = new Set<string>();
+    const sorted: T[] = [];
+    for (const item of sortedRaw) {
+        const canonicalLink = getCanonicalArticleLink(item?.link);
+        if (canonicalLink) {
+            if (seenCanonicalLinks.has(canonicalLink)) continue;
+            seenCanonicalLinks.add(canonicalLink);
+        }
+        sorted.push(item);
+    }
+
     const { features, idfMap } = prepareFeatures(sorted);
 
     // Each cluster tracks its member features, seen source keys, and aggregate centroid
@@ -513,7 +577,11 @@ export function clusterArticles<T extends Partial<NewsArticle>>(
 
         for (const cluster of clusters) {
             // Keep each cluster focused on distinct sources so same-source stories aren't falsely merged
-            if (requireDifferentSources && candidate.sourceKey && cluster.sourceKeys.has(candidate.sourceKey)) {
+            if (
+                requireDifferentSources &&
+                candidate.sourceKeys.length > 0 &&
+                candidate.sourceKeys.some((key) => cluster.sourceKeys.has(key))
+            ) {
                 continue;
             }
 
@@ -536,13 +604,12 @@ export function clusterArticles<T extends Partial<NewsArticle>>(
 
         if (bestCluster) {
             bestCluster.members.push(candidate);
-            if (candidate.sourceKey) {
-                bestCluster.sourceKeys.add(candidate.sourceKey);
+            for (const key of candidate.sourceKeys) {
+                bestCluster.sourceKeys.add(key);
             }
             bestCluster.centroid = buildClusterCentroid(bestCluster.members, idfMap);
         } else {
-            const sourceKeys = new Set<string>();
-            if (candidate.sourceKey) sourceKeys.add(candidate.sourceKey);
+            const sourceKeys = new Set<string>(candidate.sourceKeys);
             clusters.push({
                 members: [candidate],
                 sourceKeys,

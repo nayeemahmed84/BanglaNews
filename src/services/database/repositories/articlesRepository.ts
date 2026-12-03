@@ -38,6 +38,8 @@ interface PayloadOnlyRow {
 interface FullContentRow {
     content: string | null;
     image_url: string | null;
+    pub_date: string | null;
+    is_date_unknown: number | boolean | null;
     payload_json: string | null;
     [key: string]: unknown;
 }
@@ -57,6 +59,7 @@ export interface FullContentUpdate {
     content?: string;
     contentHtml?: string | null;
     image?: string | null;
+    pubDate?: string | null;
 }
 
 export interface PruneArticlesOptions {
@@ -293,13 +296,13 @@ export async function updateArticleImage(
  */
 export async function updateArticleFullContent(
     articleId: string | null | undefined,
-    { content, contentHtml, image }: FullContentUpdate = {}
+    { content, contentHtml, image, pubDate }: FullContentUpdate = {}
 ): Promise<boolean> {
     if (!articleId) return false;
     const db = await getDatabase();
     return db.transaction(async (tx) => {
         const rows = await tx.select<FullContentRow>(
-            'SELECT content, image_url, payload_json FROM articles WHERE id = ?',
+            'SELECT content, image_url, pub_date, is_date_unknown, payload_json FROM articles WHERE id = ?',
             [String(articleId)]
         );
         if (!rows.length) return false;
@@ -312,16 +315,22 @@ export async function updateArticleFullContent(
                 : (row.content || content || '');
         const nextImage =
             row.image_url || image || (typeof payload.image === 'string' ? payload.image : null) || null;
+        const wasUnknownDate = Boolean(row.is_date_unknown) || !row.pub_date;
+        const hasValidBackfillDate = Boolean(pubDate && getValidTimestamp(pubDate) !== null);
+        const nextPubDate = wasUnknownDate && hasValidBackfillDate ? pubDate! : (row.pub_date || null);
+        const nextIsDateUnknown = wasUnknownDate && hasValidBackfillDate ? false : Boolean(row.is_date_unknown);
         const nextPayload = {
             ...payload,
             content: nextContent,
             contentHtml: contentHtml || payload.contentHtml || null,
             image: nextImage,
+            pubDate: nextPubDate,
+            isDateUnknown: nextIsDateUnknown,
         };
 
         await tx.execute(
-            'UPDATE articles SET content = ?, image_url = ?, payload_json = ? WHERE id = ?',
-            [nextContent, nextImage, serializePayload(nextPayload), String(articleId)]
+            'UPDATE articles SET content = ?, image_url = ?, pub_date = ?, is_date_unknown = ?, payload_json = ? WHERE id = ?',
+            [nextContent, nextImage, nextPubDate, nextIsDateUnknown ? 1 : 0, serializePayload(nextPayload), String(articleId)]
         );
         return true;
     });
