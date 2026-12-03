@@ -7,6 +7,7 @@ import {
     generateSourceId,
     findDuplicateSource,
     normalizeSourceUrl,
+    parseHomepageHtml,
     POPULAR_BANGLA_SOURCES
 } from './newsService';
 import type { NewsArticle, NewsSource } from '../types';
@@ -322,5 +323,41 @@ describe('discoverSource & testSource enhancements', () => {
         expect(diag.fetchMode).toBe('rss');
         expect(diag.count).toBe(2);
         expect(diag.sampleHeadlines).toHaveLength(2);
+    });
+});
+
+describe('parseHomepageHtml cleanup & filtering', () => {
+    it('extracts clean headline text without glued rank/badge labels and skips video/archive paths', () => {
+        const html = `
+            <!doctype html>
+            <html><body>
+                <article>
+                    <a href="/online/national/2026/12/02/99999">
+                        <span class="rank">২</span>
+                        <h3>ঢাকায় নতুন মেট্রোরেল লাইনের কাজ শুরু হয়েছে</h3>
+                        <span class="badge">আনকাট</span>
+                    </a>
+                </article>
+                <article>
+                    <a href="/video/12345">
+                        <h3>ভিডিও শিরোনাম যা পাঠ্য সংবাদ নয়</h3>
+                    </a>
+                </article>
+                <article>
+                    <a href="/multimedia/video/67890">
+                        <h3>মাল্টিমিডিয়া ভিডিও শিরোনাম যা বাদ পড়া উচিত</h3>
+                    </a>
+                </article>
+            </body></html>
+        `;
+        const items = parseHomepageHtml(html, {
+            id: 'kaler-kantho',
+            name: 'কালের কণ্ঠ',
+            homepage: 'https://www.kalerkantho.com',
+            color: '#0f766e',
+        });
+
+        expect(items).toHaveLength(1);
+        expect(items[0].title).toBe('ঢাকায় নতুন মেট্রোরেল লাইনের কাজ শুরু হয়েছে');
     });
 });

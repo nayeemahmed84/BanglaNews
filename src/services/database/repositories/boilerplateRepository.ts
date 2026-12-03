@@ -1,31 +1,81 @@
 import { getDatabase } from '../index.js';
-import { hashArticleBlock, normalizeBanglaText } from '../../../utils/articleCleaner.js';
+import {
+    createEmptyLearnedProfile,
+    hashArticleBlock,
+    normalizeBanglaText,
+    type CleanerObservation,
+    type LearnedCleanerProfile,
+} from '../../../utils/articleCleaner.js';
 
 export const DEFAULT_BOILERPLATE_THRESHOLD = 3;
+export const SUSPECT_BOILERPLATE_THRESHOLD = 2;
+export const SELECTOR_LEARNING_THRESHOLD = 2;
+export const MEDIA_LEARNING_THRESHOLD = 3;
+export const INLINE_PATTERN_THRESHOLD = 3;
+
 const MAX_FINGERPRINTS_PER_SOURCE = 500;
+const MAX_PATTERNS_PER_TYPE = 250;
+const MAX_RECENT_ARTICLE_IDS = 8;
+
+type CleanerPatternType = 'selector' | 'media_url' | 'inline_prefix' | 'inline_suffix' | 'suspect_hash';
 
 interface FingerprintRow {
     block_hash: string;
     [key: string]: unknown;
 }
 
-// Lightweight in-memory cache of learned boilerplate hashes per sourceId
+interface PatternRow {
+    pattern_type: CleanerPatternType;
+    pattern_value: string;
+    seen_count: number;
+    [key: string]: unknown;
+}
+
+interface ExistingPatternRow {
+    seen_count: number;
+    recent_article_ids: string;
+    [key: string]: unknown;
+}
+
+// Lightweight in-memory caches per sourceId (0ms on repeat article loads)
 const learnedCache = new Map<string, Set<string>>();
+const profileCache = new Map<string, LearnedCleanerProfile>();
 
 export function clearLearnedBoilerplateCache(): void {
     learnedCache.clear();
+    profileCache.clear();
 }
+
+const invalidateSourceCaches = (src: string): void => {
+    profileCache.delete(src);
+    for (const key of Array.from(learnedCache.keys())) {
+        if (key.startsWith(`${src}::`)) {
+            learnedCache.delete(key);
+        }
+    }
+};
+
+const parseArticleIdList = (raw: string | null | undefined): string[] =>
+    String(raw || '')
+        .split('|')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+const encodeArticleIdList = (ids: string[]): string =>
+    ids.slice(-MAX_RECENT_ARTICLE_IDS).join('|');
 
 /**
  * Returns a Set of block hashes learned as recurring boilerplate for `sourceId`
- * (blocks that have appeared verbatim in >= minSeenCount distinct articles).
+ * (blocks that have appeared verbatim in >= minSeenCount distinct articles, plus
+ * unusual/suspect blocks promoted after 2 distinct articles).
  */
 export async function getLearnedBoilerplateHashes(
     sourceId: string | null | undefined,
     minSeenCount: number = DEFAULT_BOILERPLATE_THRESHOLD
 ): Promise<Set<string>> {
     if (!sourceId) return new Set();
-    const key = `${sourceId}::${minSeenCount}`;
+    const src = String(sourceId);
+    const key = `${src}::${minSeenCount}`;
     const cached = learnedCache.get(key);
     if (cached) {
         return cached;
@@ -37,13 +87,98 @@ export async function getLearnedBoilerplateHashes(
             `SELECT block_hash
              FROM source_block_fingerprints
              WHERE source_id = ? AND seen_count >= ?`,
-            [String(sourceId), minSeenCount]
+            [src, minSeenCount]
         );
         const hashes = new Set(rows.map((r) => r.block_hash));
+
+        // Also include fast-promoted unusual/suspect hashes (threshold = 2 distinct articles)
+        try {
+            const suspectRows = await db.select<{ pattern_value: string }>(
+                `SELECT pattern_value
+                 FROM source_cleaner_patterns
+                 WHERE source_id = ? AND pattern_type = 'suspect_hash' AND seen_count >= ?`,
+                [src, SUSPECT_BOILERPLATE_THRESHOLD]
+            );
+            for (const row of suspectRows) {
+                if (row.pattern_value) hashes.add(row.pattern_value);
+            }
+        } catch {
+            // Table may not exist on unmigrated mock DBs; non-fatal
+        }
+
         learnedCache.set(key, hashes);
         return hashes;
     } catch {
         return new Set();
+    }
+}
+
+/**
+ * Loads the complete adaptive cleaner memory for `sourceId` (cached in memory for 0ms lookup):
+ * - learnedHashes: recurring boilerplate blocks (3+ articles, or 2+ for unusual/suspect blocks)
+ * - learnedSelectors: unusual DOM classes/IDs repeatedly stripped across 2+ articles
+ * - learnedMediaUrls: recurring in-body promo/banner image URLs across 3+ articles
+ * - learnedPrefixes / learnedSuffixes: recurring source-specific inline tags across 3+ articles
+ */
+export async function getLearnedCleanerProfile(
+    sourceId: string | null | undefined
+): Promise<LearnedCleanerProfile> {
+    if (!sourceId) return createEmptyLearnedProfile();
+    const src = String(sourceId);
+    const cached = profileCache.get(src);
+    if (cached) {
+        return cached;
+    }
+
+    const profile = createEmptyLearnedProfile();
+    try {
+        const hashes = await getLearnedBoilerplateHashes(src, DEFAULT_BOILERPLATE_THRESHOLD);
+        for (const h of hashes) profile.learnedHashes.add(h);
+
+        const db = await getDatabase();
+        const rows = await db.select<PatternRow>(
+            `SELECT pattern_type, pattern_value, seen_count
+             FROM source_cleaner_patterns
+             WHERE source_id = ? AND seen_count >= ?`,
+            [src, SUSPECT_BOILERPLATE_THRESHOLD]
+        );
+
+        for (const row of rows) {
+            const count = Number(row.seen_count) || 0;
+            if (!row.pattern_value) continue;
+            switch (row.pattern_type) {
+                case 'suspect_hash':
+                    if (count >= SUSPECT_BOILERPLATE_THRESHOLD) {
+                        profile.learnedHashes.add(row.pattern_value);
+                    }
+                    break;
+                case 'selector':
+                    if (count >= SELECTOR_LEARNING_THRESHOLD) {
+                        profile.learnedSelectors.add(row.pattern_value);
+                    }
+                    break;
+                case 'media_url':
+                    if (count >= MEDIA_LEARNING_THRESHOLD) {
+                        profile.learnedMediaUrls.add(row.pattern_value);
+                    }
+                    break;
+                case 'inline_prefix':
+                    if (count >= INLINE_PATTERN_THRESHOLD) {
+                        profile.learnedPrefixes.add(row.pattern_value);
+                    }
+                    break;
+                case 'inline_suffix':
+                    if (count >= INLINE_PATTERN_THRESHOLD) {
+                        profile.learnedSuffixes.add(row.pattern_value);
+                    }
+                    break;
+            }
+        }
+
+        profileCache.set(src, profile);
+        return profile;
+    } catch {
+        return profile;
     }
 }
 
@@ -72,7 +207,7 @@ export async function recordArticleBlockFingerprints(
     const uniqueBlocks = new Map<string, string>();
     for (const raw of blockTexts) {
         const text = normalizeBanglaText(raw);
-        if (text.length < 25 || text.length > 600) continue;
+        if (text.length < 12 || text.length > 600) continue;
         const hash = hashArticleBlock(text);
         if (hash && !uniqueBlocks.has(hash)) {
             uniqueBlocks.set(hash, text.slice(0, 160));
@@ -116,13 +251,149 @@ export async function recordArticleBlockFingerprints(
             );
         });
 
-        // Invalidate cached sets for this source so newly learned hashes take effect immediately
-        for (const key of Array.from(learnedCache.keys())) {
-            if (key.startsWith(`${src}::`)) {
-                learnedCache.delete(key);
-            }
-        }
+        invalidateSourceCaches(src);
     } catch {
         // Non-fatal: fingerprinting is a best-effort intelligence layer
+    }
+}
+
+/**
+ * Records all self-learning observations from a loaded article in one fast transaction:
+ * - Standard block text fingerprints (3+ distinct articles -> learned boilerplate)
+ * - Unusual/suspect block hashes (2+ distinct articles -> fast-promoted boilerplate)
+ * - Unusual removed DOM selectors (2+ distinct articles -> auto-stripped wrappers)
+ * - Recurring in-body banner/promo media URLs (3+ distinct articles -> auto-stripped images)
+ * - Recurring source-specific inline prefixes & suffixes (3+ distinct articles -> auto-stripped tags)
+ *
+ * Uses a per-pattern recent article ID ring buffer so reopening or alternating between
+ * already-seen articles NEVER falsely inflates `seen_count`.
+ */
+export async function recordCleanerObservations(
+    sourceId: string | null | undefined,
+    articleKey: string | null | undefined,
+    observation: Partial<CleanerObservation> | null | undefined
+): Promise<void> {
+    if (!sourceId || !articleKey || !observation) return;
+
+    const src = String(sourceId);
+    const artKey = String(articleKey).replace(/\|/g, '_').slice(0, 180);
+    const now = Date.now();
+
+    // 1. Record standard block fingerprints (keeps existing table & APIs in sync)
+    if (observation.blockTexts && observation.blockTexts.length > 0) {
+        await recordArticleBlockFingerprints(src, artKey, observation.blockTexts);
+    }
+
+    // 2. Collect deduplicated pattern observations for `source_cleaner_patterns`
+    const patternEntries: Array<{ type: CleanerPatternType; value: string; sample: string }> = [];
+    const seenKeys = new Set<string>();
+    const addPattern = (type: CleanerPatternType, value: string, sample = '') => {
+        const cleanVal = value.trim();
+        if (!cleanVal) return;
+        const composite = `${type}::${cleanVal}`;
+        if (seenKeys.has(composite)) return;
+        seenKeys.add(composite);
+        patternEntries.push({ type, value: cleanVal, sample: sample.slice(0, 140) });
+    };
+
+    for (const raw of observation.suspectBlockTexts || []) {
+        const text = normalizeBanglaText(raw);
+        if (text.length < 12 || text.length > 600) continue;
+        const hash = hashArticleBlock(text);
+        if (hash) addPattern('suspect_hash', hash, text);
+    }
+
+    for (const selector of observation.removedSelectors || []) {
+        if (selector && (selector.startsWith('.') || selector.startsWith('#'))) {
+            addPattern('selector', selector, selector);
+        }
+    }
+
+    for (const mediaUrl of observation.bodyMediaUrls || []) {
+        if (mediaUrl) {
+            addPattern('media_url', mediaUrl, mediaUrl);
+        }
+    }
+
+    for (const prefix of observation.inlinePrefixCandidates || []) {
+        if (prefix && prefix.length >= 3 && prefix.length <= 35) {
+            addPattern('inline_prefix', prefix, prefix);
+        }
+    }
+
+    for (const suffix of observation.inlineSuffixCandidates || []) {
+        if (suffix && suffix.length >= 2 && suffix.length <= 35) {
+            addPattern('inline_suffix', suffix, suffix);
+        }
+    }
+
+    if (patternEntries.length === 0) return;
+
+    try {
+        const db = await getDatabase();
+        const touchedTypes = new Set<CleanerPatternType>();
+
+        await db.transaction(async (tx) => {
+            for (const entry of patternEntries) {
+                touchedTypes.add(entry.type);
+                const existingRows = await tx.select<ExistingPatternRow>(
+                    `SELECT seen_count, recent_article_ids
+                     FROM source_cleaner_patterns
+                     WHERE source_id = ? AND pattern_type = ? AND pattern_value = ?`,
+                    [src, entry.type, entry.value]
+                );
+                const existing = existingRows[0];
+
+                if (!existing) {
+                    await tx.execute(
+                        `INSERT INTO source_cleaner_patterns
+                            (source_id, pattern_type, pattern_value, sample_text, seen_count, recent_article_ids, updated_at)
+                         VALUES (?, ?, ?, ?, 1, ?, ?)`,
+                        [src, entry.type, entry.value, entry.sample, artKey, now]
+                    );
+                    continue;
+                }
+
+                const recentIds = parseArticleIdList(existing.recent_article_ids);
+                if (recentIds.includes(artKey)) {
+                    // Already observed in this exact article; refresh timestamp without inflating seen_count
+                    await tx.execute(
+                        `UPDATE source_cleaner_patterns
+                         SET updated_at = ?
+                         WHERE source_id = ? AND pattern_type = ? AND pattern_value = ?`,
+                        [now, src, entry.type, entry.value]
+                    );
+                } else {
+                    const nextCount = (Number(existing.seen_count) || 0) + 1;
+                    recentIds.push(artKey);
+                    await tx.execute(
+                        `UPDATE source_cleaner_patterns
+                         SET seen_count = ?, recent_article_ids = ?, updated_at = ?
+                         WHERE source_id = ? AND pattern_type = ? AND pattern_value = ?`,
+                        [nextCount, encodeArticleIdList(recentIds), now, src, entry.type, entry.value]
+                    );
+                }
+            }
+
+            // Keep table bounded per (source_id, pattern_type)
+            for (const pType of touchedTypes) {
+                await tx.execute(
+                    `DELETE FROM source_cleaner_patterns
+                     WHERE source_id = ? AND pattern_type = ?
+                       AND pattern_value NOT IN (
+                           SELECT pattern_value
+                           FROM source_cleaner_patterns
+                           WHERE source_id = ? AND pattern_type = ?
+                           ORDER BY seen_count DESC, updated_at DESC
+                           LIMIT ?
+                       )`,
+                    [src, pType, src, pType, MAX_PATTERNS_PER_TYPE]
+                );
+            }
+        });
+
+        invalidateSourceCaches(src);
+    } catch {
+        // Non-fatal: adaptive cleaner memory should never interrupt reading
     }
 }

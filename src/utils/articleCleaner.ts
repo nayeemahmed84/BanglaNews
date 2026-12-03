@@ -55,7 +55,7 @@ export const hashArticleBlock = (rawText: unknown): string => {
         .replace(/\s+/g, ' ')
         .trim();
 
-    if (canonical.length < 18) return '';
+    if (canonical.length < 12) return '';
 
     let h1 = 0x811c9dc5;
     let h2 = 0x9e3779b9;
@@ -87,11 +87,174 @@ export const extractFingerprintableBlocks = (html: unknown): string[] => {
             .some((child) => normalizeBanglaText(child.textContent).length > 15);
         if (hasNestedBlocks) continue;
         const text = normalizeBanglaText(el.textContent);
-        if (text.length >= 25 && text.length <= 600) {
+        if (text.length >= 12 && text.length <= 600) {
             blocks.push(text);
         }
     }
     return blocks;
+};
+
+/**
+ * Per-source adaptive memory loaded from SQLite (`source_block_fingerprints` + `source_cleaner_patterns`).
+ * Gets smarter every time a new article loads or the cleaner encounters unusual elements.
+ */
+export interface LearnedCleanerProfile {
+    learnedHashes: Set<string>;
+    learnedSelectors: Set<string>;
+    learnedMediaUrls: Set<string>;
+    learnedPrefixes: Set<string>;
+    learnedSuffixes: Set<string>;
+}
+
+export interface CleanerObservation {
+    blockTexts: string[];
+    suspectBlockTexts: string[];
+    removedSelectors: string[];
+    bodyMediaUrls: string[];
+    inlinePrefixCandidates: string[];
+    inlineSuffixCandidates: string[];
+}
+
+export const createEmptyLearnedProfile = (): LearnedCleanerProfile => ({
+    learnedHashes: new Set(),
+    learnedSelectors: new Set(),
+    learnedMediaUrls: new Set(),
+    learnedPrefixes: new Set(),
+    learnedSuffixes: new Set(),
+});
+
+export const createEmptyCleanerObservation = (): CleanerObservation => ({
+    blockTexts: [],
+    suspectBlockTexts: [],
+    removedSelectors: [],
+    bodyMediaUrls: [],
+    inlinePrefixCandidates: [],
+    inlineSuffixCandidates: [],
+});
+
+/**
+ * Normalize an in-body media URL (origin + pathname, lowercase host) for cross-article
+ * recurring banner/ad/badge learning. Ignores data URIs and invalid URLs.
+ */
+export const normalizeMediaUrlForLearning = (rawSrc: unknown): string => {
+    const src = String(rawSrc || '').trim();
+    if (!src || src.startsWith('data:') || src.startsWith('blob:')) return '';
+    try {
+        const parsed = new URL(src);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+        const host = parsed.hostname.toLowerCase();
+        const path = parsed.pathname.replace(/\/+$/, '');
+        if (!host || !path || path === '/') return '';
+        return `${host}${path}`;
+    } catch {
+        return '';
+    }
+};
+
+// Generic layout/utility/content tokens that must NEVER be learned as noise selectors
+const GENERIC_SELECTOR_TOKEN_REGEX = /^(?:flex|grid|block|inline|inline-block|inline-flex|hidden|relative|absolute|fixed|sticky|static|container|wrapper|inner|outer|row|col|column|columns|main|body|article|content|post|entry|story|news|detail|details|description|text|para|paragraph|section|box|card|item|list|group|media|image|img|photo|figure|caption|title|heading|header|footer|link|btn|button|active|open|show|visible|clearfix|first|last|left|right|center|top|bottom|full|auto|none|bold|italic|small|large|medium|big|dark|light|white|black|gray|grey|red|blue|green|yellow|primary|secondary|default|article-lead-p|article-dateline|article-subheading|article-pullquote)$/i;
+const UTILITY_CLASS_PREFIX_REGEX = /^(?:p|px|py|pt|pb|pl|pr|m|mx|my|mt|mb|ml|mr|w|h|min-w|max-w|min-h|max-h|text|bg|border|rounded|shadow|font|leading|tracking|space|gap|items|justify|self|place|overflow|z|opacity|cursor|select|pointer|transition|duration|ease|transform|scale|rotate|translate|col|row|sm|md|lg|xl|2xl|hover|focus|dark|grid-cols|flex)-/i;
+
+/**
+ * Extract specific semantic `.class` / `#id` tokens from an unusual/removed DOM element
+ * so the cleaner can learn site-specific promo/ad/widget wrappers automatically.
+ */
+export const extractElementNoiseSelectors = (el: Element | null | undefined): string[] => {
+    if (!el || typeof el.getAttribute !== 'function') return [];
+    const selectors: string[] = [];
+
+    const id = (el.getAttribute('id') || '').trim();
+    if (
+        id &&
+        id.length >= 4 &&
+        id.length <= 64 &&
+        /^[a-zA-Z][a-zA-Z0-9_-]*$/.test(id) &&
+        !/\d{5,}/.test(id) &&
+        !GENERIC_SELECTOR_TOKEN_REGEX.test(id)
+    ) {
+        selectors.push(`#${id}`);
+    }
+
+    const classAttr = (el.getAttribute('class') || '').trim();
+    if (classAttr) {
+        for (const token of classAttr.split(/\s+/)) {
+            if (
+                token.length < 4 ||
+                token.length > 64 ||
+                !/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(token) ||
+                /\d{5,}/.test(token) ||
+                GENERIC_SELECTOR_TOKEN_REGEX.test(token) ||
+                UTILITY_CLASS_PREFIX_REGEX.test(token)
+            ) {
+                continue;
+            }
+            selectors.push(`.${token}`);
+        }
+    }
+
+    return selectors.slice(0, 4);
+};
+
+/**
+ * Strip DOM elements matching learned source-specific unusual selectors while
+ * strictly protecting genuine journalistic prose from false-positive removal.
+ */
+export const stripLearnedSelectorsFromRoot = (
+    root: Element | null | undefined,
+    learnedSelectors: Set<string> | null | undefined
+): void => {
+    if (!root || !learnedSelectors || learnedSelectors.size === 0) return;
+
+    for (const selector of learnedSelectors) {
+        if (!selector || (!selector.startsWith('.') && !selector.startsWith('#'))) continue;
+        let matches: Element[] = [];
+        try {
+            matches = Array.from(root.querySelectorAll(selector));
+        } catch {
+            continue;
+        }
+        for (const el of matches) {
+            if (!root.contains(el)) continue;
+            // Prose safety guard: never strip an element containing multi-paragraph or strong journalistic prose
+            const childParagraphs = Array.from(el.querySelectorAll('p'));
+            const text = normalizeBanglaText(el.textContent);
+            if (childParagraphs.length >= 2 && text.length > 250) continue;
+            if (text.length > 220 && scoreJournalisticProse(text) >= 5.0) continue;
+            el.remove();
+        }
+    }
+};
+
+/**
+ * Strip recurring in-body banner/promo images whose normalized URL has been
+ * learned across 3+ distinct articles from the same source.
+ */
+export const stripLearnedMediaFromRoot = (
+    root: Element | null | undefined,
+    learnedMediaUrls: Set<string> | null | undefined
+): void => {
+    if (!root || !learnedMediaUrls || learnedMediaUrls.size === 0) return;
+
+    Array.from(root.querySelectorAll('img')).forEach((img) => {
+        if (!root.contains(img)) return;
+        const normUrl = normalizeMediaUrlForLearning(img.getAttribute('src'));
+        if (!normUrl || !learnedMediaUrls.has(normUrl)) return;
+        const wrapper = img.closest('a, figure') || img;
+        let parent = wrapper.parentElement;
+        wrapper.remove();
+        while (parent && parent !== root) {
+            if (
+                !normalizeBanglaText(parent.textContent) &&
+                !parent.querySelector('img, video, audio, table, figure')
+            ) {
+                const next = parent.parentElement;
+                parent.remove();
+                parent = next;
+            } else {
+                break;
+            }
+        }
+    });
 };
 
 // --- Weighted Boilerplate / Non-News Signal Definitions ---
@@ -178,6 +341,13 @@ export interface TextBlockClassification {
 
 export interface BoilerplateOptions {
     learnedHashes?: Set<string> | null;
+    onRemovedElement?: (el: Element) => void;
+    onSuspectBlock?: (text: string) => void;
+}
+
+export interface CleanInlineNoiseOptions {
+    learnedPrefixes?: Set<string> | null;
+    learnedSuffixes?: Set<string> | null;
 }
 
 export interface DeduplicateOptions {
@@ -354,6 +524,14 @@ export const classifyTextBlock = (
         reasons.push('link-heavy');
     }
 
+    // Numeric/calendar widget blocks (e.g. year dropdown "20132014...2026" or day grids "1 2 3 ... 31")
+    const blockLetters = (text.match(/[\u0980-\u09FFa-zA-Z]/g) || []).length;
+    const blockDigits = (text.match(/[0-9০-৯]/g) || []).length;
+    if (blockDigits >= 20 && blockLetters < 25) {
+        score += 3.5;
+        reasons.push('numeric-widget');
+    }
+
     const proseScore = scoreJournalisticProse(text, { linkRatio, dominantScript });
 
     // Guard 1: Long narrative prose (> 350 chars with multiple normal sentences and only weak hits)
@@ -389,6 +567,33 @@ export const classifyTextBlock = (
 };
 
 /**
+ * Detect non-prose payloads such as archive calendar/datepicker widgets
+ * (e.g. "December 2026 20132014...2026 29 30 1 2 3 ... 31") or raw number dumps.
+ */
+const isNonProseOrCalendarNoise = (normalized: string): boolean => {
+    const letterCount = (normalized.match(/[\u0980-\u09FFa-zA-Z]/g) || []).length;
+    const digitCount = (normalized.match(/[0-9০-৯]/g) || []).length;
+
+    // A genuine news article must contain meaningful alphabetic/Bangla prose, not just digits/symbols
+    if (letterCount < 45) return true;
+
+    const alnumCount = letterCount + digitCount;
+    if (alnumCount > 0 && digitCount / alnumCount > 0.55 && letterCount < 200) {
+        return true;
+    }
+
+    // Calendar grid signature: month name + sequential day numbers with minimal prose
+    const hasMonth = new RegExp(ENGLISH_MONTHS_REGEX.source, 'i').test(normalized)
+        || new RegExp(BANGLA_MONTHS_REGEX.source).test(normalized);
+    const hasSequentialDays = /(?:\b1\s+2\s+3\s+4\s+5\s+6\b|১\s+২\s+৩\s+৪\s+৫\s+৬)/.test(normalized);
+    if (hasMonth && hasSequentialDays && letterCount < 250) {
+        return true;
+    }
+
+    return false;
+};
+
+/**
  * Determine whether an entire extracted text payload is predominantly site footer,
  * newspaper masthead/imprint, or non-news boilerplate rather than an actual article.
  */
@@ -400,6 +605,7 @@ export const isFooterOrBoilerplate = (
     const raw = String(text);
     const normalized = normalizeBanglaText(raw);
     if (normalized.length < 80) return true;
+    if (isNonProseOrCalendarNoise(normalized)) return true;
 
     const { learnedHashes = null } = options;
 
@@ -467,7 +673,7 @@ export const stripBoilerplateBlocksFromRoot = (
 ): void => {
     if (!root) return;
 
-    const { learnedHashes = null } = options;
+    const { learnedHashes = null, onRemovedElement, onSuspectBlock } = options;
     const candidates = collectLeafTextBlocks(root);
     if (candidates.length === 0) return;
 
@@ -481,6 +687,9 @@ export const stripBoilerplateBlocksFromRoot = (
         const linkRatio = totalLen > 0 ? linkLen / totalLen : 0;
         const position: 'edge' | 'middle' = idx <= 1 || idx >= candidates.length - 2 ? 'edge' : 'middle';
         const classification = classifyTextBlock(text, { position, linkRatio, learnedHashes, dominantScript });
+        if (onSuspectBlock && (classification.isSuspect || (position === 'edge' && classification.proseScore === 0 && text.length < 120))) {
+            onSuspectBlock(text);
+        }
         return { el, text, linkRatio, ...classification };
     });
 
@@ -509,6 +718,7 @@ export const stripBoilerplateBlocksFromRoot = (
     for (const idx of toRemove) {
         const el = evaluated[idx].el;
         if (root.contains(el)) {
+            if (onRemovedElement) onRemovedElement(el);
             el.remove();
         }
     }
@@ -521,6 +731,7 @@ export const stripBoilerplateBlocksFromRoot = (
         const text = normalizeBanglaText(el.textContent);
         if (text && text.length <= 32 && STANDALONE_AD_LABEL_REGEX.test(text)) {
             let parent = el.parentElement;
+            if (onRemovedElement) onRemovedElement(el);
             el.remove();
             while (parent && parent !== root) {
                 if (
@@ -528,6 +739,7 @@ export const stripBoilerplateBlocksFromRoot = (
                     !parent.querySelector('img, video, audio, table, figure')
                 ) {
                     const nextParent = parent.parentElement;
+                    if (onRemovedElement) onRemovedElement(parent);
                     parent.remove();
                     parent = nextParent;
                 } else {
@@ -545,8 +757,12 @@ export const stripBoilerplateBlocksFromRoot = (
  * and trailing low-prose tails (comment prompts, short link cards, stray badges)
  * outside the contiguous news prose island.
  */
-export const trimToMainProseIsland = (root: Element | null | undefined): void => {
+export const trimToMainProseIsland = (
+    root: Element | null | undefined,
+    options: { onRemovedElement?: (el: Element) => void; onSuspectBlock?: (text: string) => void } = {}
+): void => {
     if (!root) return;
+    const { onRemovedElement, onSuspectBlock } = options;
 
     const blocks = collectLeafTextBlocks(root);
     if (blocks.length < 3) return;
@@ -581,7 +797,11 @@ export const trimToMainProseIsland = (root: Element | null | undefined): void =>
     for (let i = 0; i < firstProseIdx; i++) {
         const b = scored[i];
         if (!b.hasSentence && b.proseScore < 1.5 && b.text.length < 95) {
-            if (root.contains(b.el)) b.el.remove();
+            if (root.contains(b.el)) {
+                if (onRemovedElement) onRemovedElement(b.el);
+                if (onSuspectBlock) onSuspectBlock(b.text);
+                b.el.remove();
+            }
         }
     }
 
@@ -592,6 +812,8 @@ export const trimToMainProseIsland = (root: Element | null | undefined): void =>
             (!b.hasSentence && b.proseScore < 1.5 && b.text.length < 110) ||
             (b.linkRatio >= 0.7 && b.proseScore < 2.0);
         if (isTrailingJunk && root.contains(b.el)) {
+            if (onRemovedElement) onRemovedElement(b.el);
+            if (onSuspectBlock) onSuspectBlock(b.text);
             b.el.remove();
         }
     }
@@ -814,16 +1036,66 @@ const getLastMeaningfulChild = (el: Element): ChildNode | null => {
     return curr;
 };
 
+const INLINE_PREFIX_CANDIDATE_REGEX = /^([^\s।.?!][^।.?!]{2,34}?)\s*[:\-–—|]\s+\S/;
+const INLINE_SUFFIX_CANDIDATE_REGEX = /(?:\s*[—–\-|/]\s*|\s*[\(\[])([^\s।.?!][^।.?!]{1,34}?)(?:[\)\]])?\s*\.?\s*$/;
+
+const normalizeInlineTag = (raw: string): string =>
+    normalizeBanglaText(raw).toLowerCase().replace(/^[\s:,\-–—|/(\[]+|[\s:,\-–—|/)\].]+$/g, '').trim();
+
+/**
+ * Extracts short delimiter-separated leading prefix (from paragraph 1) and
+ * trailing signature/tag (from the last paragraph) so source-specific desk/byline
+ * tags that repeat across 3+ distinct articles are automatically learned.
+ */
+export const extractInlinePatternCandidates = (
+    root: Element | null | undefined
+): { prefixes: string[]; suffixes: string[] } => {
+    const prefixes: string[] = [];
+    const suffixes: string[] = [];
+    if (!root) return { prefixes, suffixes };
+
+    const paragraphs = Array.from(root.querySelectorAll('p'))
+        .filter((p) => root.contains(p) && normalizeBanglaText(p.textContent).length >= 40);
+    if (paragraphs.length === 0) return { prefixes, suffixes };
+
+    const firstText = normalizeBanglaText(paragraphs[0].textContent);
+    // Exclude recognized city datelines (those are styled, not stripped)
+    if (!CITY_DATELINE_REGEX.test(firstText)) {
+        const prefixMatch = firstText.match(INLINE_PREFIX_CANDIDATE_REGEX);
+        if (prefixMatch) {
+            const norm = normalizeInlineTag(prefixMatch[1]);
+            if (norm.length >= 3 && norm.length <= 35 && !LEADING_DESK_PREFIX_REGEX.test(`${norm}: `)) {
+                prefixes.push(norm);
+            }
+        }
+    }
+
+    const lastText = normalizeBanglaText(paragraphs[paragraphs.length - 1].textContent);
+    const suffixMatch = lastText.match(INLINE_SUFFIX_CANDIDATE_REGEX);
+    if (suffixMatch && lastText.length - suffixMatch[0].length >= 25) {
+        const norm = normalizeInlineTag(suffixMatch[1]);
+        if (norm.length >= 2 && norm.length <= 35 && !/[।?!]/.test(norm)) {
+            suffixes.push(norm);
+        }
+    }
+
+    return { prefixes, suffixes };
+};
+
 /**
  * Performs surgical inline cleanup inside real news paragraphs without deleting them:
- * - Strips glued trailing reporter initials, agency tags, desk signatures, and inline "Read More" tails
- *   (both in plain text nodes AND wrapped inside trailing <span>/<strong>/<em>/<a> nodes)
- * - Strips redundant desk prefixes at paragraph 1 (even when wrapped in <strong>/<span>)
+ * - Strips glued trailing reporter initials, agency tags, desk signatures, learned source suffixes,
+ *   and inline "Read More" tails (both in plain text nodes AND wrapped inside trailing inline nodes)
+ * - Strips redundant desk prefixes & learned source prefixes at paragraph 1 (even when wrapped in <strong>/<span>)
  * - Styles Bangla & English city datelines cleanly (idempotently)
  * - Polishes glued Bangla dari & stray punctuation spacing
  */
-export const cleanInlineNoiseInRoot = (root: Element | null | undefined): void => {
+export const cleanInlineNoiseInRoot = (
+    root: Element | null | undefined,
+    options: CleanInlineNoiseOptions = {}
+): void => {
     if (!root) return;
+    const { learnedPrefixes = null, learnedSuffixes = null } = options;
 
     const paragraphs = Array.from(root.querySelectorAll('p'));
     if (paragraphs.length === 0) return;
@@ -843,7 +1115,9 @@ export const cleanInlineNoiseInRoot = (root: Element | null | undefined): void =
                 if (lastEl.querySelector('img, video, audio')) break;
                 const elText = normalizeBanglaText(lastEl.textContent);
                 const fullText = normalizeBanglaText(p.textContent);
-                if (elText && fullText.length - elText.length >= 20 && TRAILING_NOISE_ELEMENT_REGEX.test(elText)) {
+                const normElTag = normalizeInlineTag(elText);
+                const isLearnedSuffixEl = Boolean(learnedSuffixes && normElTag && learnedSuffixes.has(normElTag));
+                if (elText && fullText.length - elText.length >= 20 && (TRAILING_NOISE_ELEMENT_REGEX.test(elText) || isLearnedSuffixEl)) {
                     lastEl.remove();
                     continue;
                 }
@@ -876,6 +1150,20 @@ export const cleanInlineNoiseInRoot = (root: Element | null | undefined): void =
                     if (nextTxt !== txt && remainingTotal >= 15) {
                         txt = nextTxt;
                         modified = true;
+                    }
+                }
+                if (learnedSuffixes && learnedSuffixes.size > 0) {
+                    const suffixMatch = txt.match(INLINE_SUFFIX_CANDIDATE_REGEX);
+                    if (suffixMatch) {
+                        const normTag = normalizeInlineTag(suffixMatch[1]);
+                        if (normTag && learnedSuffixes.has(normTag)) {
+                            const nextTxt = txt.slice(0, txt.length - suffixMatch[0].length).trim();
+                            const remainingTotal = normalizeBanglaText(p.textContent).length - (txt.length - nextTxt.length);
+                            if (nextTxt !== txt && remainingTotal >= 15) {
+                                txt = nextTxt;
+                                modified = true;
+                            }
+                        }
                     }
                 }
                 if (modified) {
@@ -917,13 +1205,15 @@ export const cleanInlineNoiseInRoot = (root: Element | null | undefined): void =
     // Unwrap leading whitespace text nodes
     trimLeadingEmptyTextNodes(firstP);
 
-    // Strip leading desk prefix wrapped in <strong>/<b>/<span> (e.g. "<strong>অনলাইন ডেস্ক:</strong> ...")
+    // Strip leading desk prefix or learned source prefix wrapped in <strong>/<b>/<span> (e.g. "<strong>অনলাইন ডেস্ক:</strong> ...")
     if (firstP.firstChild && firstP.firstChild.nodeType === 1) {
         const firstEl = firstP.firstChild as Element;
         if (/^(?:STRONG|B|SPAN|EM|I)$/.test(firstEl.tagName)) {
             const leadElText = normalizeBanglaText(firstEl.textContent);
-            if (LEADING_DESK_PREFIX_REGEX.test(leadElText + ' ') && normalizeBanglaText(firstP.textContent).length - leadElText.length >= 25) {
-                const remainder = leadElText.replace(LEADING_DESK_PREFIX_REGEX, '').trim();
+            const normLeadEl = normalizeInlineTag(leadElText);
+            const isLearnedLeadEl = Boolean(learnedPrefixes && normLeadEl && learnedPrefixes.has(normLeadEl));
+            if ((LEADING_DESK_PREFIX_REGEX.test(leadElText + ' ') || isLearnedLeadEl) && normalizeBanglaText(firstP.textContent).length - leadElText.length >= 25) {
+                const remainder = isLearnedLeadEl ? '' : leadElText.replace(LEADING_DESK_PREFIX_REGEX, '').trim();
                 if (!remainder) {
                     firstEl.remove();
                     trimLeadingEmptyTextNodes(firstP);
@@ -943,6 +1233,22 @@ export const cleanInlineNoiseInRoot = (root: Element | null | undefined): void =
         if (withoutDesk !== leadText && withoutDesk.length >= 15) {
             leadText = withoutDesk;
             leadNode.textContent = leadText;
+        }
+
+        // Strip learned source-specific leading prefix (e.g. "কালবেলা অনলাইন: ")
+        if (learnedPrefixes && learnedPrefixes.size > 0 && !CITY_DATELINE_REGEX.test(leadText)) {
+            const prefixMatch = leadText.match(INLINE_PREFIX_CANDIDATE_REGEX);
+            if (prefixMatch) {
+                const normPrefix = normalizeInlineTag(prefixMatch[1]);
+                if (normPrefix && learnedPrefixes.has(normPrefix)) {
+                    const delimiterEnd = leadText.indexOf(prefixMatch[1]) + prefixMatch[1].length;
+                    const afterPrefix = leadText.slice(delimiterEnd).replace(/^\s*[:\-–—|]+\s*/, '').trim();
+                    if (afterPrefix.length >= 15) {
+                        leadText = afterPrefix;
+                        leadNode.textContent = leadText;
+                    }
+                }
+            }
         }
 
         // Style recognized city dateline (e.g. "ঢাকা: ..." or "DHAKA, Dec 2 (UNB) – ...") as <strong class="article-dateline">

@@ -1,7 +1,17 @@
 import React, { useState, useEffect, useMemo, useRef, lazy } from 'react';
 import { X, ExternalLink, Clock, Link2, Check, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff } from 'lucide-react';
 import { scrapeArticle, cleanArticleDom, isFooterOrBoilerplate } from '../services/articleScraper';
-import { formatArticleHtmlForReadability, formatPlainTextForReadability } from '../utils/articleCleaner';
+import {
+    formatArticleHtmlForReadability,
+    formatPlainTextForReadability,
+    createEmptyCleanerObservation,
+    type LearnedCleanerProfile,
+} from '../utils/articleCleaner';
+import {
+    getLearnedCleanerProfile,
+    recordCleanerObservations,
+} from '../services/database/repositories/boilerplateRepository';
+import { normalizeHostname } from '../services/database/repositories/scraperProfileRepository';
 import { summarizeAndCacheFullArticle } from '../utils/textAnalysis';
 import { estimateReadingTime } from '../utils/readingTime';
 import { saveForOffline, removeOfflineArticle, isArticleSaved } from '../services/offlineStorage';
@@ -43,6 +53,7 @@ interface NewsModalProps {
 const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = [], onArticleClick, onPrev, onNext, hasPrev, hasNext, onEngagementSession }: NewsModalProps) => {
     const [fullContent, setFullContent] = useState<string | null>(null);
     const [fullContentHtml, setFullContentHtml] = useState<string | null>(null);
+    const [learnedProfile, setLearnedProfile] = useState<LearnedCleanerProfile | null>(null);
     const [fullImage, setFullImage] = useState<string | null>(null);
     const [touchStart, setTouchStart] = useState<number | null>(null);
     const [touchEnd, setTouchEnd] = useState<number | null>(null);
@@ -162,10 +173,33 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         const modalContent = document.querySelector('.modal-content');
         if (modalContent) modalContent.scrollTop = 0;
 
+        const effectiveSourceId = sourceId || normalizeHostname(link) || null;
+        const articleLearningKey = link || news.id || null;
+
         if (news.contentHtml) {
+            let cancelled = false;
             setScraped(true);
             summarizeAndCacheFullArticle(news, news.contentHtml).catch(() => {});
-            return;
+            if (effectiveSourceId) {
+                getLearnedCleanerProfile(effectiveSourceId)
+                    .then((profile) => {
+                        if (cancelled) return;
+                        setLearnedProfile(profile);
+                        if (articleLearningKey) {
+                            const observations = createEmptyCleanerObservation();
+                            cleanArticleDom(news.contentHtml!, {
+                                title,
+                                learnedProfile: profile,
+                                observations,
+                            });
+                            recordCleanerObservations(effectiveSourceId, articleLearningKey, observations).catch(() => {});
+                        }
+                    })
+                    .catch(() => {});
+            }
+            return () => {
+                cancelled = true;
+            };
         }
         if (!link) return;
 
@@ -175,14 +209,35 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         const loadFullArticle = async () => {
             setLoading(true);
             try {
+                // Load self-learned per-source cleaner profile (0ms when cached)
+                const profile = effectiveSourceId
+                    ? await getLearnedCleanerProfile(effectiveSourceId).catch(() => null)
+                    : null;
+                if (!cancelled && profile) {
+                    setLearnedProfile(profile);
+                }
+
                 // 1. Check SQLite cache first for previously scraped full content (instant 0ms)
                 if (news.id) {
                     try {
                         const cached = await getArticleById(news.id);
                         if (!cancelled && cached?.contentHtml) {
-                            const cleanedCached = cleanArticleDom(cached.contentHtml, { title });
+                            const observations = effectiveSourceId && articleLearningKey
+                                ? createEmptyCleanerObservation()
+                                : null;
+                            const cleanedCached = cleanArticleDom(cached.contentHtml, {
+                                title,
+                                learnedProfile: profile,
+                                observations,
+                            });
+                            if (effectiveSourceId && articleLearningKey && observations) {
+                                recordCleanerObservations(effectiveSourceId, articleLearningKey, observations).catch(() => {});
+                            }
                             const plainCached = cleanedCached.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-                            if (plainCached.length >= 100 && !isFooterOrBoilerplate(plainCached)) {
+                            if (
+                                plainCached.length >= 100 &&
+                                !isFooterOrBoilerplate(plainCached, { learnedHashes: profile?.learnedHashes ?? null })
+                            ) {
                                 setFullContentHtml(cleanedCached);
                                 if (cached.content && cached.content.length > (content?.length || 0)) {
                                     setFullContent(cached.content);
@@ -393,10 +448,10 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     const sanitizedMainResult = useMemo(() => {
         const result = sanitizeArticleHtmlResult(displayContentHtml);
         if (!result.ok || !result.html) return result;
-        const cleaned = cleanArticleDom(result.html, { title });
+        const cleaned = cleanArticleDom(result.html, { title, learnedProfile });
         const formatted = formatArticleHtmlForReadability(cleaned);
         return { ...result, html: formatted };
-    }, [displayContentHtml, title]);
+    }, [displayContentHtml, title, learnedProfile]);
 
     // Hide broken in-article images (and their enclosing <figure>/<figcaption>) if a remote photo fails to load
     useEffect(() => {

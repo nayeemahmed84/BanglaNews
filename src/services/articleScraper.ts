@@ -25,14 +25,23 @@ import {
     deduplicateBlocksInRoot,
     cleanInlineNoiseInRoot,
     extractFingerprintableBlocks,
+    extractElementNoiseSelectors,
+    extractInlinePatternCandidates,
+    normalizeMediaUrlForLearning,
+    stripLearnedSelectorsFromRoot,
+    stripLearnedMediaFromRoot,
+    createEmptyCleanerObservation,
     formatArticleHtmlForReadability,
+    type CleanerObservation,
+    type LearnedCleanerProfile,
 } from '../utils/articleCleaner';
 import {
-    getLearnedBoilerplateHashes,
-    recordArticleBlockFingerprints,
+    getLearnedCleanerProfile,
+    recordCleanerObservations,
 } from './database/repositories/boilerplateRepository';
 import {
     getDomainScraperProfile,
+    normalizeHostname,
     recordDomainScraperOutcome,
 } from './database/repositories/scraperProfileRepository';
 import { scrapeRenderedHtml, isTauriDesktop } from './webviewScraper';
@@ -87,10 +96,13 @@ export interface ExtractArticleResult {
 export interface CleanArticleDomOptions {
     title?: string | null;
     learnedHashes?: Set<string> | null;
+    learnedProfile?: LearnedCleanerProfile | null;
+    observations?: CleanerObservation | null;
 }
 
 export interface ExtractArticleOptions {
     learnedHashes?: Set<string> | null;
+    learnedProfile?: LearnedCleanerProfile | null;
     recordFingerprints?: boolean;
 }
 
@@ -173,7 +185,10 @@ const GENERIC_SELECTORS = [
 
 // Safe junk selectors (avoids overly broad rules like `section[aria-labelledby]` that can strip real articles)
 const JUNK_SELECTORS = [
-    'script', 'style', 'nav', 'footer', 'aside', 'noscript', 'iframe', 'form', 'button',
+    'script', 'style', 'nav', 'footer', 'aside', 'noscript', 'iframe', 'form', 'button', 'select', 'input', 'textarea',
+    '.datepicker', '.date-picker', '.ui-datepicker', '.flatpickr-calendar', '.react-datepicker', '.air-datepicker',
+    '.archive-calendar', '.archive-widget', '.calendar-widget', '.calendar-box',
+    '[class*="datepicker"]', '[class*="date-picker"]',
     '.sidebar', '.advertisement', '.ad', '.ads', '.ad-container', '.ad-wrapper',
     '.inline-ad', '.ad-slot', '.ad-unit', '.ad-box', '.ad-label', '.ad-banner',
     '.social-share', '.share-buttons', '.share-box',
@@ -743,9 +758,13 @@ const extractReadabilityArticle = async (html: string, url?: string | null): Pro
         // Hydrate lazy-loaded & <noscript> images before safePreClean removes <noscript>
         normalizeDomUrlsAndImages(doc, url);
 
-        // Remove unambiguous chrome/footer/nav/ads before Readability (preserve article sections)
+        // Remove unambiguous chrome/footer/nav/ads/form/calendar widgets before Readability (preserve article sections)
         const safePreClean = [
             'script', 'style', 'noscript', 'iframe', 'footer', 'nav', 'aside', 'header',
+            'form', 'button', 'select', 'input', 'textarea',
+            '.datepicker', '.date-picker', '.ui-datepicker', '.flatpickr-calendar', '.react-datepicker', '.air-datepicker',
+            '.archive-calendar', '.archive-widget', '.calendar-widget', '.calendar-box',
+            '[class*="datepicker"]', '[class*="date-picker"]',
             '.footer', '#footer', '[role="contentinfo"]', '[role="navigation"]', '[role="complementary"]',
             '.advertisement', '.inline-ad', '.ad-slot', '.ad-unit', '.ad-box', '.ad-label', '.adsbygoogle', '.google-ads', '.outbrain', '.taboola',
             '.related-news', '.social-share', '.jeg_ad', '.jeg_ad_section',
@@ -1054,18 +1073,63 @@ const removeIfEmptyWrapper = (el: Element | null, root: Element): void => {
 // cross-article boilerplate, title echoes, inline noise, and non-prose edge chrome.
 export const cleanArticleDom = (html: string, options: CleanArticleDomOptions = {}): string => {
     if (!html || typeof html !== 'string') return html;
-    const { title = null, learnedHashes = null } = options;
+    const {
+        title = null,
+        learnedHashes = null,
+        learnedProfile = null,
+        observations = null,
+    } = options;
+
+    const effectiveHashes = learnedProfile?.learnedHashes && learnedProfile.learnedHashes.size > 0
+        ? (learnedHashes && learnedHashes.size > 0
+            ? new Set([...learnedHashes, ...learnedProfile.learnedHashes])
+            : learnedProfile.learnedHashes)
+        : learnedHashes;
+    const learnedSelectors = learnedProfile?.learnedSelectors ?? null;
+    const learnedMediaUrls = learnedProfile?.learnedMediaUrls ?? null;
+    const learnedPrefixes = learnedProfile?.learnedPrefixes ?? null;
+    const learnedSuffixes = learnedProfile?.learnedSuffixes ?? null;
 
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
     const root = doc.body;
     if (!root) return html;
 
+    const noteRemoved = observations
+        ? (el: Element | null | undefined) => {
+            if (!el) return;
+            const selectors = extractElementNoiseSelectors(el);
+            for (const s of selectors) observations.removedSelectors.push(s);
+        }
+        : undefined;
+
+    const noteSuspect = observations
+        ? (text: string) => {
+            if (text) observations.suspectBlockTexts.push(text);
+        }
+        : undefined;
+
+    // Collect pre-clean observations (in-body media URLs, fingerprintable text blocks, inline tag candidates)
+    if (observations) {
+        const blocks = extractFingerprintableBlocks(html);
+        for (const b of blocks) observations.blockTexts.push(b);
+
+        Array.from(root.querySelectorAll('img')).forEach((img) => {
+            const normUrl = normalizeMediaUrlForLearning(img.getAttribute('src'));
+            if (normUrl) observations.bodyMediaUrls.push(normUrl);
+        });
+    }
+
+    // 0. Apply self-learned per-source unusual DOM selectors & recurring banner/promo images
+    stripLearnedSelectorsFromRoot(root, learnedSelectors);
+    stripLearnedMediaFromRoot(root, learnedMediaUrls);
+
     // 1. Remove Google News / social follow / app-download promo links & banners
     Array.from(root.querySelectorAll('a[href]')).forEach((a) => {
         const href = a.getAttribute('href') || '';
         if (PROMO_HREF_REGEX.test(href)) {
             const parent = a.parentElement;
+            if (noteRemoved) noteRemoved(a);
             a.remove();
             removeIfEmptyWrapper(parent, root);
         }
@@ -1087,6 +1151,10 @@ export const cleanArticleDom = (html: string, options: CleanArticleDomOptions = 
         if (isPromoOrAd) {
             const wrapper = img.closest('a, figure') || img;
             const parent = wrapper.parentElement;
+            if (noteRemoved) {
+                noteRemoved(img);
+                noteRemoved(wrapper);
+            }
             wrapper.remove();
             removeIfEmptyWrapper(parent, root);
         }
@@ -1151,6 +1219,7 @@ export const cleanArticleDom = (html: string, options: CleanArticleDomOptions = 
 
             if (!hasSubstantialProse && containerTotal > 0 && containerNonLink / containerTotal < 0.55) {
                 const parent = cardContainer.parentElement;
+                if (noteRemoved) noteRemoved(cardContainer);
                 cardContainer.remove();
                 removeIfEmptyWrapper(parent, root);
                 continue;
@@ -1273,16 +1342,30 @@ export const cleanArticleDom = (html: string, options: CleanArticleDomOptions = 
 
     // 7. Intelligent block-level news vs. non-news classifier (strips mastheads,
     //    imprints, contact/phone/fax/email footers, learned source boilerplate & promo clusters)
-    stripBoilerplateBlocksFromRoot(root, { learnedHashes });
+    stripBoilerplateBlocksFromRoot(root, {
+        learnedHashes: effectiveHashes,
+        onRemovedElement: noteRemoved,
+        onSuspectBlock: noteSuspect,
+    });
 
     // 8. Main prose island trimmer (prunes leading/trailing low-prose chrome outside the story)
-    trimToMainProseIsland(root);
+    trimToMainProseIsland(root, {
+        onRemovedElement: noteRemoved,
+        onSuspectBlock: noteSuspect,
+    });
 
     // 9. Title-echo & duplicate paragraph deduplication
     deduplicateBlocksInRoot(root, { title });
 
-    // 10. Surgical inline noise cleanup (glued reporter initials, inline Read More tails, datelines)
-    cleanInlineNoiseInRoot(root);
+    // Observe inline leading prefix / trailing signature candidates before inline surgery
+    if (observations) {
+        const inlineCandidates = extractInlinePatternCandidates(root);
+        for (const p of inlineCandidates.prefixes) observations.inlinePrefixCandidates.push(p);
+        for (const s of inlineCandidates.suffixes) observations.inlineSuffixCandidates.push(s);
+    }
+
+    // 10. Surgical inline noise cleanup (glued reporter initials, inline Read More tails, learned tags, datelines)
+    cleanInlineNoiseInRoot(root, { learnedPrefixes, learnedSuffixes });
 
     // 11. Final sweep of empty wrapper elements
     Array.from(root.querySelectorAll('p, div, figure, section, span')).forEach((el) => {
@@ -1450,7 +1533,12 @@ export const extractNextPageUrl = (doc: Document, currentUrl?: string | null): s
 export const tryWordPressSinglePostApi = async (
     url: string,
     signal?: AbortSignal,
-    fetcher?: (targetUrl: string, fetchSignal?: AbortSignal) => Promise<string | null>
+    fetcher?: (targetUrl: string, fetchSignal?: AbortSignal) => Promise<string | null>,
+    learningOptions?: {
+        sourceId?: string | null;
+        learnedProfile?: LearnedCleanerProfile | null;
+        recordFingerprints?: boolean;
+    }
 ): Promise<ScrapedArticleResult | null> => {
     try {
         const parsed = new URL(url);
@@ -1487,9 +1575,18 @@ export const tryWordPressSinglePostApi = async (
         const renderedHtml = post?.content?.rendered;
         if (!renderedHtml || renderedHtml.length < 120) return null;
 
+        const effectiveSourceId = learningOptions?.sourceId || normalizeHostname(url) || null;
+        const shouldRecord = Boolean(learningOptions?.recordFingerprints && effectiveSourceId);
+        const observations = shouldRecord ? createEmptyCleanerObservation() : null;
+
         const cleanedHtml = formatArticleHtmlForReadability(cleanArticleDom(renderedHtml, {
             title: post?.title?.rendered ? stripTags(post.title.rendered) : null,
+            learnedProfile: learningOptions?.learnedProfile ?? null,
+            observations,
         }));
+        if (shouldRecord && effectiveSourceId && observations) {
+            recordCleanerObservations(effectiveSourceId, url, observations).catch(() => {});
+        }
         const plain = stripTags(cleanedHtml);
         if (plain.length < 120) return null;
 
@@ -1515,7 +1612,12 @@ export const extractArticleFromHtml = async (
     options: ExtractArticleOptions = {}
 ): Promise<ExtractArticleResult | null> => {
     if (!html) return null;
-    const { learnedHashes = null, recordFingerprints = false } = options;
+    const { learnedHashes = null, learnedProfile = null, recordFingerprints = false } = options;
+    const effectiveHashes = learnedProfile?.learnedHashes && learnedProfile.learnedHashes.size > 0
+        ? (learnedHashes && learnedHashes.size > 0
+            ? new Set([...learnedHashes, ...learnedProfile.learnedHashes])
+            : learnedProfile.learnedHashes)
+        : learnedHashes;
 
     const parser = new DOMParser();
     const metaDoc = parser.parseFromString(html, 'text/html');
@@ -1560,20 +1662,30 @@ export const extractArticleFromHtml = async (
     const deduplicatedHtml = deduplicateImages(winner.contentHtml, leadImage, sourceId);
     const articleTitle = winner.title || meta.title || null;
 
-    // Record raw candidate blocks into SQLite so recurring source boilerplate is auto-learned
-    if (recordFingerprints && sourceId && url) {
-        const fingerprintBlocks = extractFingerprintableBlocks(deduplicatedHtml);
-        recordArticleBlockFingerprints(sourceId, url, fingerprintBlocks).catch(() => {});
-    }
+    const effectiveSourceId = sourceId || normalizeHostname(url) || null;
+    const shouldRecord = Boolean(recordFingerprints && effectiveSourceId && url);
+    const observations = shouldRecord ? createEmptyCleanerObservation() : null;
 
     const cleanedHtml = cleanArticleDom(
         postProcessContent(deduplicatedHtml, sourceId),
-        { title: articleTitle, learnedHashes }
+        {
+            title: articleTitle,
+            learnedHashes: effectiveHashes,
+            learnedProfile,
+            observations,
+        }
     );
+
+    // Record all cleaner observations (block fingerprints, unusual/suspect blocks, removed DOM
+    // selectors, recurring in-body media, inline tags) into SQLite so the cleaner improves every load
+    if (shouldRecord && effectiveSourceId && url && observations) {
+        recordCleanerObservations(effectiveSourceId, url, observations).catch(() => {});
+    }
+
     const processedHtml = formatArticleHtmlForReadability(cleanedHtml);
     const cleanText = stripTags(processedHtml) || winner.content;
 
-    if (isFooterOrBoilerplate(cleanText, { learnedHashes }) || cleanText.length < 100) {
+    if (isFooterOrBoilerplate(cleanText, { learnedHashes: effectiveHashes }) || cleanText.length < 100) {
         return { ampUrl: meta.ampUrl, meta, best: null };
     }
 
@@ -1664,14 +1776,18 @@ export const scrapeArticle = async (
     const work = (async (): Promise<ScrapedArticleResult | null> => {
         try {
             console.log(`📄 Scraping: ${url}`);
-            // Load any cross-article learned boilerplate hashes for this source (0ms when cached)
-            const learnedHashes = sourceId
-                ? await getLearnedBoilerplateHashes(sourceId).catch(() => null)
+            // Load complete cross-article self-learned cleaner profile for this source (0ms when cached)
+            const effectiveSourceId = sourceId || normalizeHostname(url) || null;
+            const learnedProfile = effectiveSourceId
+                ? await getLearnedCleanerProfile(effectiveSourceId).catch(() => null)
                 : null;
             const domainProfile = !fetcher
                 ? await getDomainScraperProfile(url).catch(() => null)
                 : null;
-            const extractOpts = { learnedHashes, recordFingerprints: Boolean(sourceId && !fetcher) };
+            const extractOpts = {
+                learnedProfile,
+                recordFingerprints: Boolean(effectiveSourceId && !fetcher),
+            };
 
             let best: ScrapedArticleResult | null = null;
             let primary: ExtractArticleResult | null = null;
@@ -1709,7 +1825,7 @@ export const scrapeArticle = async (
                         const nextHtml = await fetchHtml(nextUrl, signal);
                         if (!nextHtml || signal?.aborted) break;
                         const nextExtracted = await extractArticleFromHtml(nextHtml, nextUrl, sourceId, {
-                            learnedHashes,
+                            learnedProfile,
                             recordFingerprints: false,
                         });
                         if (nextExtracted?.best && nextExtracted.best.content.length >= 100) {
@@ -1746,7 +1862,11 @@ export const scrapeArticle = async (
             // WordPress REST API fallback when HTML looks like WP or extraction is thin/missing
             const looksLikeWp = Boolean(html && /wp-content|wp-includes|wp-json/i.test(html));
             if ((!best || best.content.length < 280) && (looksLikeWp || domainProfile?.preferredStrategy === 'wp-rest') && !signal?.aborted) {
-                const wpResult = await tryWordPressSinglePostApi(url, signal, fetcher);
+                const wpResult = await tryWordPressSinglePostApi(url, signal, fetcher, {
+                    sourceId: effectiveSourceId,
+                    learnedProfile,
+                    recordFingerprints: Boolean(effectiveSourceId && !fetcher),
+                });
                 if (wpResult && (!best || wpResult.content.length > best.content.length)) {
                     best = {
                         ...wpResult,

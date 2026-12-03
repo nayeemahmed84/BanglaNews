@@ -13,8 +13,11 @@ import { setupTestDatabase } from '../services/database/testHelpers';
 import {
     recordArticleBlockFingerprints,
     getLearnedBoilerplateHashes,
+    getLearnedCleanerProfile,
+    recordCleanerObservations,
     clearLearnedBoilerplateCache,
 } from '../services/database/repositories/boilerplateRepository';
+import { createEmptyCleanerObservation } from './articleCleaner';
 
 const KALBELA_MASTHEAD_TEXT = `
 সম্পাদক: সন্তোষ শর্মা । প্রকাশক: মিয়া নুরুদ্দিন আহাম্মেদ অপু
@@ -419,5 +422,155 @@ describe('articleCleaner advanced intelligence (prose island, inline surgery, de
         expect(doc.querySelectorAll('p').length).toBeGreaterThanOrEqual(3);
         expect(doc.querySelector('h3.article-subheading')?.textContent).toBe('বিশেষজ্ঞদের মতামত');
         expect(doc.querySelector('blockquote.article-pullquote')?.textContent).toContain('রপ্তানি বহুমুখীকরণ');
+    });
+
+    it('rejects archive calendar / datepicker widget payloads as non-prose boilerplate', async () => {
+        const calendarText = `
+            December 2026
+            20132014201520162017201820192020202120222023202420252026
+            29 30 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+        `;
+        expect(isFooterOrBoilerplate(calendarText)).toBe(true);
+
+        const videoPageWithCalendarHtml = `
+            <!doctype html>
+            <html>
+                <head><title>আনকাট ভিডিও - কালের কণ্ঠ</title></head>
+                <body>
+                    <main>
+                        <div class="archive-calendar">
+                            <ul><li><h3>December 2026</h3></li></ul>
+                            <select>
+                                <option>2013</option><option>2014</option><option>2015</option><option>2016</option>
+                                <option>2017</option><option>2018</option><option>2019</option><option>2020</option>
+                                <option>2021</option><option>2022</option><option>2023</option><option>2024</option>
+                                <option>2025</option><option>2026</option>
+                            </select>
+                            <p>29 30 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31</p>
+                        </div>
+                    </main>
+                </body>
+            </html>
+        `;
+        const extracted = await extractArticleFromHtml(
+            videoPageWithCalendarHtml,
+            'https://www.kalerkantho.com/online/national/2026/12/02/12345',
+            'kaler-kantho'
+        );
+        expect(extracted?.best).toBeNull();
+    });
+
+    it('self-learns unusual DOM selectors from removed widgets across 2 distinct articles and strips rotating banners while protecting real prose', async () => {
+        await setupTestDatabase();
+        clearLearnedBoilerplateCache();
+
+        const art1 = `
+            <article>
+                <p>ঢাকায় আন্তর্জাতিক বাণিজ্য মেলায় প্রথম দিনেই দর্শনার্থীদের ব্যাপক ভিড় লক্ষ্য করা গেছে বলে আয়োজকরা জানিয়েছেন।</p>
+                <div class="portal-promo-box p-4 flex"><span>বিজ্ঞাপন</span></div>
+            </article>
+        `;
+        const art2 = `
+            <article>
+                <p>চট্টগ্রাম বন্দরে কনটেইনার হ্যান্ডলিং কার্যক্রম স্বাভাবিক গতিতে চলছে বলে বন্দর কর্তৃপক্ষ নিশ্চিত করেছে।</p>
+                <div class="portal-promo-box p-4 flex"><span>Advertisement</span></div>
+            </article>
+        `;
+
+        const obs1 = createEmptyCleanerObservation();
+        cleanArticleDom(art1, { observations: obs1 });
+        await recordCleanerObservations('adaptive-portal', 'https://adaptive.test/1', obs1);
+
+        // Re-observing article 1 (or alternating 1 -> 1) must NOT prematurely learn the selector
+        await recordCleanerObservations('adaptive-portal', 'https://adaptive.test/1', obs1);
+        let profile = await getLearnedCleanerProfile('adaptive-portal');
+        expect(profile.learnedSelectors.has('.portal-promo-box')).toBe(false);
+
+        const obs2 = createEmptyCleanerObservation();
+        cleanArticleDom(art2, { observations: obs2 });
+        await recordCleanerObservations('adaptive-portal', 'https://adaptive.test/2', obs2);
+
+        profile = await getLearnedCleanerProfile('adaptive-portal');
+        expect(profile.learnedSelectors.has('.portal-promo-box')).toBe(true);
+        // Generic utility classes must NEVER be learned
+        expect(profile.learnedSelectors.has('.p-4')).toBe(false);
+        expect(profile.learnedSelectors.has('.flex')).toBe(false);
+
+        // Article 3 has brand-new rotating text inside `.portal-promo-box` that no static regex catches
+        const art3 = `
+            <article>
+                <p>সিলেটে নতুন পর্যটন কেন্দ্র উদ্বোধন করেছেন সংশ্লিষ্ট মন্ত্রণালয়ের কর্মকর্তারা।</p>
+                <div class="portal-promo-box">আমাদের বিশেষ অফার দেখতে আজই ক্লিক করুন!</div>
+            </article>
+        `;
+        const cleaned3 = cleanArticleDom(art3, { learnedProfile: profile });
+        expect(cleaned3).toContain('সিলেটে নতুন পর্যটন কেন্দ্র');
+        expect(cleaned3).not.toContain('আমাদের বিশেষ অফার');
+    });
+
+    it('self-learns recurring in-body promo banner images and source-specific inline prefixes/suffixes across 3 distinct articles', async () => {
+        await setupTestDatabase();
+        clearLearnedBoilerplateCache();
+
+        const bannerImg = 'https://cdn.portal.test/static/follow-whatsapp-banner.png';
+        const makeArticle = (body: string, uniquePhoto: string) => `
+            <article>
+                <p>বিশেষ বুলেটিন: ${body} — পোর্টাল এক্সক্লুসিভ</p>
+                <figure><img src="${uniquePhoto}" alt="News photo"></figure>
+                <p><img src="${bannerImg}?v=1" alt="Banner"></p>
+            </article>
+        `;
+
+        const samples = [
+            makeArticle('রাজধানীতে শীতের তীব্রতা বাড়ায় জনজীবনে কিছুটা প্রভাব পড়েছে বলে আবহাওয়া অফিস জানিয়েছে।', 'https://cdn.portal.test/news/1.jpg'),
+            makeArticle('দেশের রপ্তানি আয় চলতি মাসে উল্লেখযোগ্য হারে বৃদ্ধি পেয়েছে বলে বাণিজ্য মন্ত্রণালয় জানিয়েছে।', 'https://cdn.portal.test/news/2.jpg'),
+            makeArticle('নতুন শিক্ষাবর্ষের পাঠ্যবই বিতরণ কার্যক্রম নির্ধারিত সময়েই শেষ হবে বলে কর্মকর্তারা জানান।', 'https://cdn.portal.test/news/3.jpg'),
+        ];
+
+        for (let i = 0; i < samples.length; i++) {
+            const obs = createEmptyCleanerObservation();
+            cleanArticleDom(samples[i], { observations: obs });
+            await recordCleanerObservations('custom-desk-portal', `https://portal.test/art-${i + 1}`, obs);
+        }
+
+        const profile = await getLearnedCleanerProfile('custom-desk-portal');
+        expect(profile.learnedMediaUrls.has('cdn.portal.test/static/follow-whatsapp-banner.png')).toBe(true);
+        expect(profile.learnedMediaUrls.has('cdn.portal.test/news/1.jpg')).toBe(false);
+        expect(profile.learnedPrefixes.has('বিশেষ বুলেটিন')).toBe(true);
+        expect(profile.learnedSuffixes.has('পোর্টাল এক্সক্লুসিভ')).toBe(true);
+
+        const art4 = makeArticle(
+            'খুলনায় নতুন কৃষি গবেষণা কেন্দ্র স্থাপনের উদ্যোগ নেওয়া হয়েছে বলে সংশ্লিষ্ট সূত্র নিশ্চিত করেছে।',
+            'https://cdn.portal.test/news/4.jpg'
+        );
+        const cleaned4 = cleanArticleDom(art4, { learnedProfile: profile });
+        expect(cleaned4).toContain('খুলনায় নতুন কৃষি গবেষণা কেন্দ্র');
+        expect(cleaned4).toContain('https://cdn.portal.test/news/4.jpg');
+        expect(cleaned4).not.toContain('follow-whatsapp-banner.png');
+        expect(cleaned4).not.toContain('বিশেষ বুলেটিন:');
+        expect(cleaned4).not.toContain('পোর্টাল এক্সক্লুসিভ');
+    });
+
+    it('fast-promotes unusual suspect blocks after just 2 distinct articles and resists A->B->A double-counting', async () => {
+        await setupTestDatabase();
+        clearLearnedBoilerplateCache();
+
+        const unusualEdge = 'সর্বশেষ আপডেট পেতে যুক্ত থাকুন';
+        await recordCleanerObservations('fast-portal', 'art-A', { suspectBlockTexts: [unusualEdge] });
+        await recordCleanerObservations('fast-portal', 'art-A', { suspectBlockTexts: [unusualEdge] });
+        let profile = await getLearnedCleanerProfile('fast-portal');
+        expect(profile.learnedHashes.has(hashArticleBlock(unusualEdge))).toBe(false);
+
+        await recordCleanerObservations('fast-portal', 'art-B', { suspectBlockTexts: [unusualEdge] });
+        profile = await getLearnedCleanerProfile('fast-portal');
+        expect(profile.learnedHashes.has(hashArticleBlock(unusualEdge))).toBe(true);
+
+        // Verify A->B->A does not reach count 3 for a normal 3-article threshold pattern (media_url)
+        const banner = 'cdn.fast.test/promo.png';
+        await recordCleanerObservations('fast-portal', 'art-A', { bodyMediaUrls: [banner] });
+        await recordCleanerObservations('fast-portal', 'art-B', { bodyMediaUrls: [banner] });
+        await recordCleanerObservations('fast-portal', 'art-A', { bodyMediaUrls: [banner] });
+        profile = await getLearnedCleanerProfile('fast-portal');
+        expect(profile.learnedMediaUrls.has(banner)).toBe(false);
     });
 });

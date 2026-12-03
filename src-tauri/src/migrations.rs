@@ -114,6 +114,18 @@ pub fn builtin_migrations() -> Vec<MigrationSpec> {
                 .to_string(),
             ),
         },
+        MigrationSpec {
+            version: 9,
+            name: "009_cleaner_learning".to_string(),
+            up_sql: include_str!("../../src/services/database/migrations/009_cleaner_learning.sql")
+                .to_string(),
+            down_sql: Some(
+                include_str!(
+                    "../../src/services/database/migrations/009_cleaner_learning_down.sql"
+                )
+                .to_string(),
+            ),
+        },
     ]
 }
 

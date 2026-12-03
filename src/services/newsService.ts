@@ -1320,7 +1320,7 @@ const extractStructuredHomepageItems = (doc: Document, source: SourceLike): News
   return items;
 };
 
-const NON_ARTICLE_PATH_REGEX = /^\/(tag|tags|category|categories|author|authors|about|contact|privacy|terms|login|register|search|video|videos|epaper|archive|rss|feed|wp-admin|wp-content)\/?$/i;
+const NON_ARTICLE_PATH_REGEX = /^\/(?:(?:tag|tags|category|categories|author|authors|about|contact|privacy|terms|login|register|search|video|videos|epaper|archive|rss|feed|wp-admin|wp-content)\/?$|(?:video|videos|multimedia\/video|photo-gallery|epaper|archive)\/)/i;
 
 // Parse homepage HTML into normalized news items (exported for unit testing)
 export const parseHomepageHtml = (html: string | null | undefined, source: SourceLike | null | undefined): NewsArticle[] => {
@@ -1379,8 +1379,20 @@ export const parseHomepageHtml = (html: string | null | undefined, source: Sourc
     });
   }
 
+  const extractCleanAnchorTitle = (anchor: Element): string => {
+    const headingEl = anchor.querySelector('h1, h2, h3, h4, h5, h6, .news-title, .card-title, .title, .headline, .story-title');
+    if (headingEl) {
+      const headingText = (headingEl.textContent || '').replace(/\s+/g, ' ').trim();
+      if (headingText.length >= 15) return headingText;
+    }
+    const clone = anchor.cloneNode(true) as Element;
+    clone.querySelectorAll('.badge, .tag, .category, .cat, .time, .date, .rank, .count, .serial, .number, .duration, time, svg')
+      .forEach((el) => el.remove());
+    return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+  };
+
   for (const anchor of candidates) {
-    const title = (anchor.textContent || '').replace(/\s+/g, ' ').trim();
+    const title = extractCleanAnchorTitle(anchor);
     const rawHref = anchor.getAttribute('href');
     if (!title || title.length < 15 || title.length > 260 || !rawHref) continue;
 
