@@ -910,7 +910,7 @@ async fn run_fts_query(
     let count_sql = format!(
         "SELECT COUNT(*) AS cnt FROM articles_fts JOIN articles ON articles_fts.rowid = articles.rowid WHERE {where_clause}"
     );
-    let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
+    let mut count_q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql));
     for val in &bind_values {
         count_q = match val {
             BindValue::Text(s) => count_q.bind(s),
@@ -938,7 +938,7 @@ async fn run_fts_query(
         "SELECT {select_columns} FROM articles_fts JOIN articles ON articles_fts.rowid = articles.rowid WHERE {where_clause} ORDER BY {order_by} LIMIT ? OFFSET ?"
     );
 
-    let mut search_q = sqlx::query(&search_sql);
+    let mut search_q = sqlx::query(sqlx::AssertSqlSafe(search_sql));
     for val in &bind_values {
         search_q = match val {
             BindValue::Text(s) => search_q.bind(s),
@@ -1023,7 +1023,7 @@ async fn search_articles_unicode_fallback(
     let sql = format!(
         "SELECT id, title, link, pub_date, source, source_id, category, author, image_url, content, short_content, fetched_at FROM articles {where_sql}"
     );
-    let mut q = sqlx::query(&sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
     for val in &bind_values {
         q = match val {
             BindValue::Text(s) => q.bind(s),

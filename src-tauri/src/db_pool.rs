@@ -319,7 +319,7 @@ impl PooledDatabase {
         let start = Instant::now();
         self.record_statement_access(sql).await;
 
-        let mut query = sqlx::query(sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.to_string()));
         for param in &params {
             query = bind_json_value(query, param);
         }
@@ -350,7 +350,7 @@ impl PooledDatabase {
         let start = Instant::now();
         self.record_statement_access(sql).await;
 
-        let mut query = sqlx::query(sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.to_string()));
         for param in &params {
             query = bind_json_value(query, param);
         }
@@ -423,13 +423,13 @@ impl PooledDatabase {
 
             if let Some(ref sp_raw) = stmt.savepoint {
                 let sp = sanitize_savepoint_name(sp_raw)?;
-                sqlx::query(&format!("SAVEPOINT {sp}"))
+                sqlx::query(sqlx::AssertSqlSafe(format!("SAVEPOINT {sp}")))
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| format!("Savepoint {sp} failed: {e}"))?;
             }
 
-            let mut query = sqlx::query(&stmt.sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(stmt.sql.clone()));
             for param in &stmt.params {
                 query = bind_json_value(query, param);
             }
@@ -438,7 +438,7 @@ impl PooledDatabase {
                 Ok(res) => {
                     if let Some(ref sp_raw) = stmt.savepoint {
                         let sp = sanitize_savepoint_name(sp_raw)?;
-                        sqlx::query(&format!("RELEASE SAVEPOINT {sp}"))
+                        sqlx::query(sqlx::AssertSqlSafe(format!("RELEASE SAVEPOINT {sp}")))
                             .execute(&mut *tx)
                             .await
                             .map_err(|e| format!("Release savepoint {sp} failed: {e}"))?;
@@ -451,7 +451,7 @@ impl PooledDatabase {
                 Err(e) => {
                     if let Some(ref sp_raw) = stmt.savepoint {
                         if let Ok(sp) = sanitize_savepoint_name(sp_raw) {
-                            let _ = sqlx::query(&format!("ROLLBACK TO SAVEPOINT {sp}"))
+                            let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ROLLBACK TO SAVEPOINT {sp}")))
                                 .execute(&mut *tx)
                                 .await;
                         }
@@ -518,7 +518,7 @@ impl PooledDatabase {
             return Err("Backup destination path cannot be empty".to_string());
         }
         let escaped = dest_path.replace('\'', "''");
-        sqlx::query(&format!("VACUUM INTO '{escaped}'"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM INTO '{escaped}'")))
             .execute(&self.pool)
             .await
             .map_err(|e| format!("Backup failed: {e}"))?;

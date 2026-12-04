@@ -274,7 +274,7 @@ impl MigrationManager {
                 .map_err(|e| format!("Transaction start failed: {e}"))?;
 
             for sql in &statements {
-                sqlx::query(sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
                     .persistent(false)
                     .execute(&mut *tx)
                     .await
@@ -297,7 +297,7 @@ impl MigrationManager {
             .await
             .map_err(|e| format!("Record migration failed: {e}"))?;
 
-            sqlx::query(&format!("PRAGMA user_version = {}", migration.version))
+            sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA user_version = {}", migration.version)))
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("Update user_version failed: {e}"))?;
@@ -363,7 +363,7 @@ impl MigrationManager {
                 .map_err(|e| format!("Transaction start failed: {e}"))?;
 
             for sql in &statements {
-                sqlx::query(sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
                     .persistent(false)
                     .execute(&mut *tx)
                     .await
@@ -400,7 +400,7 @@ impl MigrationManager {
             .map(|m| m.version)
             .max()
             .unwrap_or(0);
-        sqlx::query(&format!("PRAGMA user_version = {new_version}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA user_version = {new_version}")))
             .execute(&self.pool)
             .await
             .map_err(|e| format!("Update user_version after rollback failed: {e}"))?;
@@ -449,7 +449,11 @@ impl MigrationManager {
 pub fn calculate_checksum(sql: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(sql.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Splits a multi-statement SQL script into executable statements,

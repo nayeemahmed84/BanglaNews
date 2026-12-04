@@ -369,7 +369,11 @@ fn compute_file_sha256(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| format!("Failed to read file for SHA-256: {e}"))?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 fn is_release_newer(
@@ -1006,7 +1010,11 @@ pub async fn check_and_download_update(app: AppHandle, manager: UpdaterManager) 
         return st;
     }
 
-    let sha256_hex = format!("{:x}", hasher.finalize());
+    let sha256_hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
 
     // Remove any previously downloaded update binary before finalizing the new one.
     if let Some(old) = load_pending_update(&dir) {

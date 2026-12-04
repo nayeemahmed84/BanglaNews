@@ -90,9 +90,9 @@ export default defineConfig({
       writeBundle() {
         const locales = ['bn', 'en'];
         for (const lng of locales) {
-          const srcFile = path.resolve(__dirname, `src/i18n/locales/${lng}.json`);
+          const srcFile = path.resolve(import.meta.dirname, `src/i18n/locales/${lng}.json`);
           if (!existsSync(srcFile)) continue;
-          const destDir = path.resolve(__dirname, `dist/locales/${lng}`);
+          const destDir = path.resolve(import.meta.dirname, `dist/locales/${lng}`);
           mkdirSync(destDir, { recursive: true });
           copyFileSync(srcFile, path.join(destDir, 'common.json'));
         }
@@ -105,28 +105,49 @@ export default defineConfig({
     reportCompressedSize: true,
     rollupOptions: {
       output: {
-        manualChunks: {
-          'vendor-react': ['react', 'react-dom', 'react-dom/client'],
-          'vendor-ui': ['lucide-react', 'framer-motion'],
-          'vendor-charts': ['recharts'],
-          'vendor-i18n': ['i18next', 'react-i18next', 'i18next-browser-languagedetector'],
-          'vendor-state': ['zustand'],
-          'vendor-sentry': ['@sentry/react'],
-          'vendor-date': ['date-fns'],
-          'vendor-content': ['dompurify', '@mozilla/readability'],
-          'vendor-sql': ['sql.js'],
-          'vendor-tauri': ['@tauri-apps/api/core', '@tauri-apps/api/event', '@tauri-apps/plugin-http'],
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return;
+          if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('\\react\\') || id.includes('\\react-dom\\')) {
+            return 'vendor-react';
+          }
+          if (id.includes('lucide-react') || id.includes('framer-motion')) {
+            return 'vendor-ui';
+          }
+          if (id.includes('recharts')) {
+            return 'vendor-charts';
+          }
+          if (id.includes('i18next')) {
+            return 'vendor-i18n';
+          }
+          if (id.includes('zustand')) {
+            return 'vendor-state';
+          }
+          if (id.includes('@sentry/react')) {
+            return 'vendor-sentry';
+          }
+          if (id.includes('date-fns')) {
+            return 'vendor-date';
+          }
+          if (id.includes('dompurify') || id.includes('@mozilla/readability')) {
+            return 'vendor-content';
+          }
+          if (id.includes('sql.js')) {
+            return 'vendor-sql';
+          }
+          if (id.includes('@tauri-apps/')) {
+            return 'vendor-tauri';
+          }
         },
       },
     },
   },
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, 'src'),
-      '@services': path.resolve(__dirname, 'src/services'),
-      '@utils': path.resolve(__dirname, 'src/utils'),
-      '@components': path.resolve(__dirname, 'src/components'),
-      '@db': path.resolve(__dirname, 'src/services/database'),
+      '@': path.resolve(import.meta.dirname, 'src'),
+      '@services': path.resolve(import.meta.dirname, 'src/services'),
+      '@utils': path.resolve(import.meta.dirname, 'src/utils'),
+      '@components': path.resolve(import.meta.dirname, 'src/components'),
+      '@db': path.resolve(import.meta.dirname, 'src/services/database'),
     },
   },
   test: {

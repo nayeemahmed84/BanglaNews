@@ -74,9 +74,9 @@ fn resolve_sqlite_path(app: &AppHandle, db_url: &str) -> Result<PathBuf, String>
 }
 
 pub(crate) fn bind_json_value<'q>(
-    query: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    query: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments>,
     value: &'q JsonValue,
-) -> sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+) -> sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments> {
     match value {
         JsonValue::Null => query.bind(Option::<String>::None),
         JsonValue::Bool(b) => query.bind(*b),
@@ -213,7 +213,7 @@ pub async fn sqlite_execute(
             .ok_or_else(|| format!("SQLite database is not open: {db}"))?
     };
 
-    let mut q = sqlx::query(&query);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(query));
     for val in &values {
         q = bind_json_value(q, val);
     }
@@ -244,7 +244,7 @@ pub async fn sqlite_select(
             .ok_or_else(|| format!("SQLite database is not open: {db}"))?
     };
 
-    let mut q = sqlx::query(&query);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(query));
     for val in &values {
         q = bind_json_value(q, val);
     }
