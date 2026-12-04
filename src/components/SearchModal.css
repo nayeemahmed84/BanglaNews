@@ -250,3 +250,15 @@
     transform: rotate(360deg);
   }
 }
+
+.search-error {
+  padding: 1.5rem 1rem;
+  text-align: center;
+  color: #dc2626;
+  font-size: 0.9rem;
+}
+
+.search-results-list li.active {
+  background: var(--bg-hover, rgba(37, 99, 235, 0.08));
+  border-radius: 10px;
+}

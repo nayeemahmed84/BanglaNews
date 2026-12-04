@@ -3,6 +3,6 @@
     "eslint --fix"
   ],
   "*.rs": [
-    "rustfmt --check"
+    "rustfmt --edition 2021 --check"
   ]
 }

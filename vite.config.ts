@@ -68,7 +68,7 @@ export default defineConfig({
             handler: 'CacheFirst',
             options: {
               cacheName: 'image-cache',
-              expiration: { maxEntries: 200, maxAgeSeconds: 60 * 60 * 24 * 7 },
+              expiration: { maxEntries: 200, maxAgeSeconds: 60 * 60 * 24 * 3 },
             },
           },
           {
@@ -106,11 +106,16 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          'vendor-react': ['react', 'react-dom'],
+          'vendor-react': ['react', 'react-dom', 'react-dom/client'],
           'vendor-ui': ['lucide-react', 'framer-motion'],
           'vendor-charts': ['recharts'],
           'vendor-i18n': ['i18next', 'react-i18next', 'i18next-browser-languagedetector'],
           'vendor-state': ['zustand'],
+          'vendor-sentry': ['@sentry/react'],
+          'vendor-date': ['date-fns'],
+          'vendor-content': ['dompurify', '@mozilla/readability'],
+          'vendor-sql': ['sql.js'],
+          'vendor-tauri': ['@tauri-apps/api/core', '@tauri-apps/api/event', '@tauri-apps/plugin-http'],
         },
       },
     },

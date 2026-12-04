@@ -1,8 +1,7 @@
 {
-  "version": "0.0.12",
-  "tag": "Version_0.0.12",
+  "version": "0.0.18",
+  "tag": "Version_0.0.18",
   "builtTargets": [
-    "arm64",
-    "x64"
+    "arm64"
   ]
 }

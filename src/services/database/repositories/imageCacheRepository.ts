@@ -1,6 +1,8 @@
 import { getDatabase } from '../index.js';
+import { MAX_AGE_DAYS } from '../../../utils/dateUtils.js';
 import type { DatabaseTransaction } from '../types.js';
 
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 export const POSITIVE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const NEGATIVE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 export const MAX_CACHE_ENTRIES = 200;
@@ -165,6 +167,19 @@ export async function upsertImageCacheBatch(
         }
         await enforceExpiryAndCapacity(tx, { now, maxEntries, maxBytes });
     });
+}
+
+export async function pruneExpiredImageCache({
+    now = Date.now(),
+    retentionDays = MAX_AGE_DAYS,
+}: { now?: number; retentionDays?: number } = {}): Promise<number> {
+    const db = await getDatabase();
+    const cutoff = retentionDays > 0 ? now - retentionDays * MS_PER_DAY : 0;
+    const result = await db.execute(
+        'DELETE FROM image_cache WHERE expires_at <= ? OR last_accessed < ?',
+        [now, cutoff]
+    );
+    return Number(result?.rowsAffected ?? 0);
 }
 
 export async function clearImageCacheInDb(): Promise<void> {

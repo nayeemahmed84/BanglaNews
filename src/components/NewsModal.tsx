@@ -55,6 +55,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     const [fullContentHtml, setFullContentHtml] = useState<string | null>(null);
     const [learnedProfile, setLearnedProfile] = useState<LearnedCleanerProfile | null>(null);
     const [fullImage, setFullImage] = useState<string | null>(null);
+    const [scrapedPubDate, setScrapedPubDate] = useState<string | null>(null);
     const [touchStart, setTouchStart] = useState<number | null>(null);
     const [touchEnd, setTouchEnd] = useState<number | null>(null);
     const [fontSize, setFontSize] = useState(16);
@@ -166,6 +167,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         setFullContent(null);
         setFullContentHtml(null);
         setFullImage(null);
+        setScrapedPubDate(null);
         setScraped(false);
         setLoading(false);
         setShowShareCard(false);
@@ -279,13 +281,17 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                     if (foundImage) {
                         setFullImage(foundImage);
                     }
+                    if (result.publishedTime) {
+                        setScrapedPubDate(result.publishedTime);
+                    }
 
                     // 3. Persist sanitized full content back to SQLite so reopening is instant
-                    if (news.id && (sanitizedHtml || result.content)) {
+                    if (news.id && (sanitizedHtml || result.content || result.publishedTime)) {
                         updateArticleFullContent(news.id, {
                             content: result.content || content,
                             contentHtml: sanitizedHtml,
                             image: foundImage,
+                            pubDate: result.publishedTime ?? null,
                         }).catch(() => {});
                     }
 
@@ -586,7 +592,11 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                             </div>
                             <span className="modal-date">
                                 <Clock size={14} />
-                                {formatPublicationDate(pubDate, news.isDateUnknown)}
+                                {formatPublicationDate(
+                                    scrapedPubDate || pubDate,
+                                    scrapedPubDate ? false : news.isDateUnknown,
+                                    news.cachedAt ?? news.fetchedAt ?? Date.now()
+                                )}
                             </span>
                             {(() => {
                                 const rt = estimateReadingTime(displayContent || content || title);

@@ -124,7 +124,7 @@ const StoryCluster = ({
                                     </span>
                                     <span className="related-dot">•</span>
                                     <span className="related-time">
-                                        {formatPublicationTime(item.pubDate, item.isDateUnknown, 'bn-BD')}
+                                        {formatPublicationTime(item.pubDate, item.isDateUnknown, 'bn-BD', item.cachedAt ?? item.fetchedAt ?? Date.now())}
                                     </span>
                                     {itemRead && (
                                         <span className="related-read-tag">

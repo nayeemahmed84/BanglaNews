@@ -90,11 +90,62 @@ describe('Full-text search service (SQLite-backed)', () => {
         expect(suggestions).toEqual(['বাংলাদেশ ক্রিকেট দলের ঐতিহাসিক জয়']);
 
         await saveSearchHistory('ক্রিকেট', 2, 'a1');
+        // Saving the same query again should deduplicate instead of creating duplicate entries
+        await saveSearchHistory('ক্রিকেট', 2, 'a1');
         const history = await getSearchHistory();
         expect(history).toHaveLength(1);
         expect(history[0].query).toBe('ক্রিকেট');
         expect(history[0].resultCount).toBe(2);
         expect(history[0].selectedResultId).toBe('a1');
+    });
+
+    it('handles UTF-8 multilingual queries (CJK, Arabic, Cyrillic, accents), negation, and SQL wildcards', async () => {
+        const db = await getDatabase();
+        const now = Date.now();
+        const multiArticles = [
+            ['zh1', '人工智能发展迅速', '北京机器学习大会', 'Tech'],
+            ['ar1', 'مَدْرَسَة إسلامية في القاهرة', 'أخبار التعليم', 'Education'],
+            ['ru1', 'Москва и культура', 'Новости дня', 'World'],
+            ['fr1', 'Café & Résumé 100% <2026>', 'Économie à Montréal', 'World'],
+        ];
+        for (const [id, title, content, category] of multiArticles) {
+            await db.execute(
+                `INSERT INTO articles (id, link, source_id, source, title, content, short_content, category, pub_date, fetched_at, last_seen_at, payload_json)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [id, `https://example.com/${id}`, 'global', 'Global', title, content, '', category, '2026-12-01T15:00:00Z', now, now, '{}']
+            );
+        }
+
+        // CJK mid-word
+        const zh = await searchArticles({ query: '智能' });
+        expect(zh.totalCount).toBe(1);
+        expect(zh.results[0].id).toBe('zh1');
+
+        // Arabic without harakat
+        const ar = await searchArticles({ query: 'مدرسة القاهرة' });
+        expect(ar.totalCount).toBe(1);
+        expect(ar.results[0].id).toBe('ar1');
+
+        // Cyrillic case-insensitive
+        const ru = await searchArticles({ query: 'москва' });
+        expect(ru.totalCount).toBe(1);
+        expect(ru.results[0].id).toBe('ru1');
+
+        // French diacritics + safe HTML escaping
+        const fr = await searchArticles({ query: 'cafe montreal' });
+        expect(fr.totalCount).toBe(1);
+        expect(fr.results[0].id).toBe('fr1');
+        expect(fr.results[0].highlightedTitle).toContain('<mark>Café</mark>');
+        expect(fr.results[0].highlightedTitle).toContain('&lt;2026&gt;');
+
+        // Negation
+        const neg = await searchArticles({ query: 'World -москва' });
+        expect(neg.totalCount).toBe(1);
+        expect(neg.results[0].id).toBe('fr1');
+
+        // Punctuation-only / SQL wildcard query doesn't crash or match everything
+        const wildcard = await searchArticles({ query: '%%%' });
+        expect(wildcard.totalCount).toBe(0);
     });
 
     it('converts SearchResult to NewsArticle cleanly', () => {

@@ -1,4 +1,9 @@
 import { useEffect, useState, useCallback } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import packageJson from '../../package.json';
+
+export const APP_VERSION: string = packageJson.version;
 
 export interface UpdateStatus {
   status: 'idle' | 'checking' | 'downloading' | 'ready' | 'up_to_date' | 'error';
@@ -29,11 +34,6 @@ export function useAutoUpdater() {
 
     (async () => {
       try {
-        const [{ invoke }, { listen }] = await Promise.all([
-          import('@tauri-apps/api/core'),
-          import('@tauri-apps/api/event'),
-        ]);
-
         if (!active) return;
 
         const initial = await invoke<UpdateStatus>('get_update_status');
@@ -62,7 +62,6 @@ export function useAutoUpdater() {
   const applyUpdateNow = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
       await invoke<boolean>('apply_update_now');
     } catch {
       // Silently ignore; update will still apply automatically on next launch
@@ -70,21 +69,43 @@ export function useAutoUpdater() {
   }, []);
 
   const checkForUpdates = useCallback(async () => {
-    if (!isTauriRuntime()) return;
+    const fallbackVersion = updateStatus?.currentVersion || APP_VERSION;
+    if (!isTauriRuntime()) {
+      setUpdateStatus({
+        status: 'up_to_date',
+        currentVersion: fallbackVersion,
+      });
+      return;
+    }
+    setUpdateStatus((prev) => ({
+      status: 'checking',
+      currentVersion: prev?.currentVersion || fallbackVersion,
+      availableVersion: prev?.availableVersion ?? null,
+      tagName: prev?.tagName ?? null,
+      progressPercent: null,
+      releaseNotes: prev?.releaseNotes ?? null,
+      error: null,
+    }));
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
       const result = await invoke<UpdateStatus>('check_for_updates');
       setUpdateStatus(result);
-    } catch {
-      // Ignore network/runtime errors
+    } catch (err) {
+      setUpdateStatus({
+        status: 'error',
+        currentVersion: fallbackVersion,
+        error: err instanceof Error ? err.message : 'Update check failed',
+      });
     }
-  }, []);
+  }, [updateStatus?.currentVersion]);
 
   const dismiss = useCallback(() => {
     setDismissed(true);
   }, []);
 
+  const currentVersion = updateStatus?.currentVersion || APP_VERSION;
+
   return {
+    currentVersion,
     updateStatus,
     dismissed,
     dismiss,

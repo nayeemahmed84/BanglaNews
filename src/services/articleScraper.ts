@@ -46,6 +46,7 @@ import {
 } from './database/repositories/scraperProfileRepository';
 import { scrapeRenderedHtml, isTauriDesktop } from './webviewScraper';
 import { logger } from './logger';
+import { isNonArticleMediaUrl } from '../utils/mediaArticleFilter';
 
 export { isFooterOrBoilerplate, formatArticleHtmlForReadability };
 
@@ -1778,7 +1779,7 @@ export const scrapeArticle = async (
     sourceId?: string | null,
     options: ScrapeArticleOptions = {}
 ): Promise<ScrapedArticleResult | null> => {
-    if (!url) return null;
+    if (!url || isNonArticleMediaUrl(url)) return null;
     const { signal, fetcher, renderedFetcher } = options;
     const cacheKey = `${sourceId || ''}::${url}`;
 

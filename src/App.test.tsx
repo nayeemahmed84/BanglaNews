@@ -127,6 +127,7 @@ vi.mock('./services/newsService', () => ({
 
 vi.mock('./services/imageScraper', () => ({
   scrapeImagesForArticles: vi.fn().mockResolvedValue(undefined),
+  pruneImageMemoryCache: vi.fn().mockReturnValue(0),
 }));
 
 vi.mock('./services/offlineStorage', () => ({

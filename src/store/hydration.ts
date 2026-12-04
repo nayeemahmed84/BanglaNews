@@ -12,6 +12,7 @@ import { getFreshCachedArticles } from '../services/database/repositories/articl
 import { getOfflineArticles } from '../services/offlineStorage';
 import { normalizeCategoryId } from '../utils/categories';
 import { applyDocumentTheme } from '../utils/themeUtils';
+import { normalizeNewsRetentionDays } from '../utils/dateUtils';
 import type { AppSettings, NewsArticle } from '../types';
 
 export const hydrateStore = async (): Promise<void> => {
@@ -35,8 +36,10 @@ export const hydrateStore = async (): Promise<void> => {
   } = useStore.getState();
 
   try {
+    const settings = await getSettings({} as AppSettings);
+    const retentionDays = normalizeNewsRetentionDays(settings?.newsRetentionDays);
+
     const [
-      settings,
       followedTopics,
       bookmarks,
       viewMode,
@@ -46,14 +49,13 @@ export const hydrateStore = async (): Promise<void> => {
       freshCache,
       offlineNews,
     ] = await Promise.all([
-      getSettings({} as AppSettings),
       getFollowedTopics(),
       getBookmarks(),
       getPreference(PREFERENCE_KEYS.VIEW_MODE, 'grid'),
       getPreference(PREFERENCE_KEYS.NEWS_FONT_SIZE, 16),
       getPreference(PREFERENCE_KEYS.LAST_VISIT_TIME, Date.now()),
       loadReadingHistoryAsync(),
-      getFreshCachedArticles(),
+      getFreshCachedArticles({ maxAgeMs: retentionDays * 24 * 60 * 60 * 1000 }),
       getOfflineArticles(),
     ]);
 

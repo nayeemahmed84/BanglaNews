@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import Settings from './Settings';
 import * as newsService from '../services/newsService';
 import * as exportLogsModule from '../utils/exportLogs';
+import packageJson from '../../package.json';
 import type { AppSettings, NewsSource } from '../types';
 
 vi.mock('../services/newsService', async (importOriginal) => {
@@ -161,5 +162,46 @@ describe('Settings component', () => {
     await user.click(screen.getByRole('button', { name: /লগ এক্সপোর্ট করুন/ }));
 
     expect(exportLogsModule.exportLogs).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows configuring news pull and database retention days from the Data tab', async () => {
+    const user = userEvent.setup();
+    const onSettingsChange = vi.fn();
+    render(
+      <Settings
+        isOpen={true}
+        onClose={vi.fn()}
+        currentSettings={baseSettings}
+        onSettingsChange={onSettingsChange}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: 'ডেটা' }));
+    expect(screen.getByText(/সংবাদ সংগ্রহ ও ডেটাবেস সংরক্ষণ: 3 দিন/)).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: '7 দিন' }));
+    expect(onSettingsChange).toHaveBeenCalledWith(
+      expect.objectContaining({ newsRetentionDays: 7 })
+    );
+    expect(screen.getByText(/সংবাদ সংগ্রহ ও ডেটাবেস সংরক্ষণ: 7 দিন/)).toBeTruthy();
+  });
+
+  it('displays the current app version and check-for-updates button in the modal footer', async () => {
+    const user = userEvent.setup();
+    render(
+      <Settings
+        isOpen={true}
+        onClose={vi.fn()}
+        currentSettings={baseSettings}
+        onSettingsChange={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText(`সংস্করণ v${packageJson.version}`)).toBeTruthy();
+
+    const checkBtn = screen.getByRole('button', { name: /আপডেট পরীক্ষা করুন/ });
+    await user.click(checkBtn);
+
+    expect(await screen.findByText('আপনি সর্বশেষ সংস্করণ ব্যবহার করছেন')).toBeTruthy();
   });
 });

@@ -11,11 +11,16 @@ import {
     countCachedArticles,
     mergeFetchedArticles,
     pruneOldArticles,
+    pruneExpiredCaches,
     DEFAULT_RETENTION_DAYS,
+    DEFAULT_FEED_FRESHNESS_MS,
 } from './repositories/articlesRepository.js';
 import { addBookmark, getBookmarks } from './repositories/bookmarksRepository.js';
 import { recordArticleReadInDb, getReadingHistory } from './repositories/readingHistoryRepository.js';
 import { saveSettings, getSettings } from './repositories/preferencesRepository.js';
+import { saveSummaryToDb, getSummaryFromDb, countSummaryCacheEntries } from './repositories/summaryCacheRepository.js';
+import { setImageCacheEntryInDb, countImageCacheEntries } from './repositories/imageCacheRepository.js';
+import { saveFeedHttpCache, getFeedHttpCache } from './repositories/scraperProfileRepository.js';
 
 describe('Articles SQLite repository and feed cache (Action 4)', () => {
     beforeEach(async () => {
@@ -26,20 +31,21 @@ describe('Articles SQLite repository and feed cache (Action 4)', () => {
         await teardownTestDatabase();
     });
 
-    it('enforces 24h freshness for date-known and date-unknown articles and sorts newest-first', async () => {
+    it('enforces 3-day freshness for date-known and date-unknown articles and sorts newest-first', async () => {
+        expect(DEFAULT_FEED_FRESHNESS_MS).toBe(3 * 24 * 60 * 60 * 1000);
         const now = new Date('2026-11-30T12:00:00Z').getTime();
         const twoHoursAgo = new Date(now - 2 * 3600 * 1000).toISOString();
-        const tenHoursAgo = new Date(now - 10 * 3600 * 1000).toISOString();
         const twoDaysAgo = new Date(now - 48 * 3600 * 1000).toISOString();
+        const fourDaysAgo = new Date(now - 96 * 3600 * 1000).toISOString();
 
         await upsertArticles(
             [
                 {
                     id: 'older-fresh',
-                    title: 'Older Fresh',
+                    title: 'Older Fresh (2d)',
                     sourceId: 's1',
                     source: 'S1',
-                    pubDate: tenHoursAgo,
+                    pubDate: twoDaysAgo,
                     isDateUnknown: false,
                     cachedAt: now,
                     isNew: true,
@@ -57,30 +63,30 @@ describe('Articles SQLite repository and feed cache (Action 4)', () => {
                 },
                 {
                     id: 'stale-dated',
-                    title: 'Stale Dated',
+                    title: 'Stale Dated (4d)',
                     sourceId: 's1',
                     source: 'S1',
-                    pubDate: twoDaysAgo,
+                    pubDate: fourDaysAgo,
                     isDateUnknown: false,
                     cachedAt: now,
                 },
                 {
                     id: 'undated-fresh',
-                    title: 'Undated Fresh',
+                    title: 'Undated Fresh (2d)',
                     sourceId: 's1',
                     source: 'S1',
                     pubDate: null,
                     isDateUnknown: true,
-                    cachedAt: now - 3600 * 1000,
+                    cachedAt: now - 48 * 3600 * 1000,
                 },
                 {
                     id: 'undated-stale',
-                    title: 'Undated Stale',
+                    title: 'Undated Stale (4d)',
                     sourceId: 's1',
                     source: 'S1',
                     pubDate: null,
                     isDateUnknown: true,
-                    cachedAt: now - 30 * 3600 * 1000,
+                    cachedAt: now - 96 * 3600 * 1000,
                 },
             ],
             { now, pruneStale: false }
@@ -167,32 +173,38 @@ describe('Articles SQLite repository and feed cache (Action 4)', () => {
         expect(x2?.isNew).toBe(true);
     });
 
-    it('prunes stale unreferenced articles after 7 days gradually in batches while keeping bookmarked, offline, and history rows', async () => {
-        expect(DEFAULT_RETENTION_DAYS).toBe(7);
+    it('prunes stale unreferenced articles after 3 days (by pubDate or last_seen_at) in batches while keeping bookmarked, offline, and history rows', async () => {
+        expect(DEFAULT_RETENTION_DAYS).toBe(3);
 
         const now = new Date('2026-11-30T12:00:00Z').getTime();
-        const eightDaysAgo = now - 8 * 24 * 60 * 60 * 1000;
-        const fiveDaysAgo = now - 5 * 24 * 60 * 60 * 1000;
+        const fourDaysAgo = now - 4 * 24 * 60 * 60 * 1000;
+        const twoDaysAgo = now - 2 * 24 * 60 * 60 * 1000;
 
         await upsertArticles(
             [
                 { id: 'stale-unreferenced-1', title: 'Old 1' },
                 { id: 'stale-unreferenced-2', title: 'Old 2' },
-                { id: 'stale-unreferenced-3', title: 'Old 3' },
                 { id: 'stale-bookmarked', title: 'Old Bookmarked' },
                 { id: 'stale-history', title: 'Old History' },
                 { id: 'stale-offline', title: 'Old Offline' },
             ],
-            { now: eightDaysAgo, pruneStale: false }
+            { now: fourDaysAgo, pruneStale: false }
         );
-        await upsertArticles([{ id: 'within-7-days', title: 'Recent 5d' }], { now: fiveDaysAgo, pruneStale: false });
+        // Also insert an article recently seen, but published 4 days ago (must still be pruned!)
+        await upsertArticles(
+            [
+                { id: 'stale-by-pubdate', title: 'Old PubDate', pubDate: new Date(fourDaysAgo).toISOString(), isDateUnknown: false },
+                { id: 'within-3-days', title: 'Recent 2d', pubDate: new Date(twoDaysAgo).toISOString(), isDateUnknown: false },
+            ],
+            { now: twoDaysAgo, pruneStale: false }
+        );
 
         await addBookmark('stale-bookmarked');
         await recordArticleReadInDb({ id: 'stale-history', category: 'Tech', source: 'S1' });
         const db = await getDatabase();
         await db.execute(
             'INSERT INTO offline_articles (article_id, saved_at, article_json) VALUES (?, ?, ?)',
-            ['stale-offline', eightDaysAgo, JSON.stringify({ id: 'stale-offline', title: 'Old Offline' })]
+            ['stale-offline', fourDaysAgo, JSON.stringify({ id: 'stale-offline', title: 'Old Offline' })]
         );
 
         // Gradual batch 1 (batchSize = 2) deletes 2 oldest unreferenced rows and reports hasMore: true
@@ -205,11 +217,74 @@ describe('Articles SQLite repository and feed cache (Action 4)', () => {
 
         expect(await getArticleById('stale-unreferenced-1')).toBeNull();
         expect(await getArticleById('stale-unreferenced-2')).toBeNull();
-        expect(await getArticleById('stale-unreferenced-3')).toBeNull();
-        expect(await getArticleById('within-7-days')).not.toBeNull();
+        expect(await getArticleById('stale-by-pubdate')).toBeNull();
+        expect(await getArticleById('within-3-days')).not.toBeNull();
         expect(await getArticleById('stale-bookmarked')).not.toBeNull();
         expect(await getArticleById('stale-history')).not.toBeNull();
         expect(await getArticleById('stale-offline')).not.toBeNull();
+    });
+
+    it('prunes secondary caches (summary_cache, image_cache, feed_http_cache) older than 3 days', async () => {
+        const now = new Date('2026-11-30T12:00:00Z').getTime();
+        const fourDaysAgo = now - 4 * 24 * 60 * 60 * 1000;
+        const oneDayAgo = now - 24 * 60 * 60 * 1000;
+
+        await upsertArticles(
+            [{ id: 'fresh-art', title: 'Fresh', pubDate: new Date(oneDayAgo).toISOString(), isDateUnknown: false }],
+            { now: oneDayAgo, pruneStale: false }
+        );
+
+        // Summary cache: 1 fresh linked to fresh-art, 1 old (>3d), 1 orphaned (article deleted)
+        await saveSummaryToDb({
+            cacheKey: 'fresh-art::h1',
+            articleId: 'fresh-art',
+            contentHash: 'h1',
+            summary: 'Fresh summary',
+            now: oneDayAgo,
+        });
+        await saveSummaryToDb({
+            cacheKey: 'old-art::h2',
+            articleId: 'fresh-art',
+            contentHash: 'h2',
+            summary: 'Old summary',
+            now: fourDaysAgo,
+        });
+        await saveSummaryToDb({
+            cacheKey: 'deleted-art::h3',
+            articleId: 'deleted-art',
+            contentHash: 'h3',
+            summary: 'Orphaned summary',
+            now: oneDayAgo,
+        });
+
+        // Image cache: 1 fresh, 1 expired (>3d old) inserted directly so write-time eviction doesn't pre-delete it
+        await setImageCacheEntryInDb('https://example.com/fresh-art', 'https://cdn.example.com/fresh.jpg', { now });
+        const db = await getDatabase();
+        await db.execute(
+            'INSERT INTO image_cache (url, value, expires_at, last_accessed) VALUES (?, ?, ?, ?)',
+            ['https://example.com/old-art', 'https://cdn.example.com/old.jpg', fourDaysAgo + 24 * 60 * 60 * 1000, fourDaysAgo]
+        );
+
+        // Feed HTTP cache: 1 old (4d), 1 fresh
+        await saveFeedHttpCache('https://example.com/old-rss.xml', '"etag-old"', null);
+        await db.execute('UPDATE feed_http_cache SET updated_at = ? WHERE url = ?', [
+            fourDaysAgo,
+            'https://example.com/old-rss.xml',
+        ]);
+        await saveFeedHttpCache('https://example.com/fresh-rss.xml', '"etag-fresh"', null);
+
+        const result = await pruneExpiredCaches({ now, retentionDays: DEFAULT_RETENTION_DAYS });
+
+        expect(result.summariesDeleted).toBe(2);
+        expect(await countSummaryCacheEntries()).toBe(1);
+        expect(await getSummaryFromDb('fresh-art::h1', { now })).toBe('Fresh summary');
+
+        expect(result.imagesDeleted).toBe(1);
+        expect(await countImageCacheEntries()).toBe(1);
+
+        expect(result.feedHttpDeleted).toBe(1);
+        expect(await getFeedHttpCache('https://example.com/old-rss.xml')).toBeNull();
+        expect(await getFeedHttpCache('https://example.com/fresh-rss.xml')).not.toBeNull();
     });
 
     it('clearNewsCache deletes only feed rows and preserves user-owned data', async () => {

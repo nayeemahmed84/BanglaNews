@@ -1,3 +1,5 @@
+import { invoke } from '@tauri-apps/api/core';
+
 // Progressive-enhancement JS-rendered HTML scraper.
 // Uses a hidden off-screen Tauri WebView on desktop builds; safely returns null in browsers.
 
@@ -23,7 +25,6 @@ export async function scrapeRenderedHtml(
     }
 
     try {
-        const { invoke } = await import('@tauri-apps/api/core');
         const invokePromise = invoke<string>('scrape_rendered_html', {
             url,
             timeoutMs,

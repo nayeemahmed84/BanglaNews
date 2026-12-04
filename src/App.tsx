@@ -6,11 +6,12 @@ import TrendingBar from './components/TrendingBar';
 import LazyFeatureBoundary from './components/LazyFeatureBoundary';
 import { fetchNewsWithStatus, searchAllSources, DEFAULT_SOURCES } from './services/newsService';
 import { setCustomProxyUrl } from './services/scraperHttp';
-import { getValidTimestamp } from './utils/dateUtils';
+import { getValidTimestamp, MAX_AGE_DAYS, normalizeNewsRetentionDays } from './utils/dateUtils';
 import { partitionAndSortFeedEntries, compareFeedEntriesByLatest, getEntryArticles } from './utils/feedSections';
 import { applyDocumentTheme } from './utils/themeUtils';
 import { SkipLink } from './utils/accessibility';
 import { DIGEST_CATEGORY_IDS, normalizeCategoryId } from './utils/categories';
+import { filterAndRankArticles, matchesAnyTopic } from './utils/searchUtils';
 import {
   createEmptyHistory,
   loadReadingHistoryAsync,
@@ -46,11 +47,11 @@ import {
   mergeFetchedArticles,
   scheduleGradualArticlePruning,
 } from './services/database/repositories/articlesRepository.js';
-import { scrapeImagesForArticles } from './services/imageScraper';
+import { scrapeImagesForArticles, pruneImageMemoryCache } from './services/imageScraper';
 import { getOfflineArticles } from './services/offlineStorage';
 import { clusterArticles, findNewlyArrivedRelatedReadArticles } from './utils/storyClustering';
 import StoryCluster, { type NewsCluster } from './components/StoryCluster';
-import { getTrendingTopics } from './utils/textAnalysis';
+import { getTrendingTopics, pruneSummaryMemoryCache } from './utils/textAnalysis';
 import NewsTicker from './components/NewsTicker';
 import UpdateBanner from './components/UpdateBanner';
 import { RefreshCw, LayoutGrid, Wifi, WifiOff, Loader, ChevronUp, BookOpen, Newspaper, CheckCircle2, Clock, Sparkles } from 'lucide-react';
@@ -116,6 +117,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   itemsPerPage: 20,
   defaultCategory: 'All',
   trackReadArticles: true,
+  newsRetentionDays: MAX_AGE_DAYS,
   fontFamily: 'Inter'
 };
 
@@ -455,11 +457,11 @@ function App() {
   }, [handleImageFound]);
 
   // Stable ref for accessing latest state in callbacks without re-creating them
-  const stateRef = React.useRef({ readIds, settings, allNews, readingHistory });
+  const stateRef = React.useRef({ readIds, settings, allNews, readingHistory, bookmarks });
   useEffect(() => {
-    stateRef.current = { readIds, settings, allNews, readingHistory };
+    stateRef.current = { readIds, settings, allNews, readingHistory, bookmarks };
     setCustomProxyUrl(settings.customProxyUrl);
-  }, [readIds, settings, allNews, readingHistory]);
+  }, [readIds, settings, allNews, readingHistory, bookmarks]);
 
   // Auto-mark newly arrived articles as read if they cluster with a story the user already read
   const applyAutoReadForRelatedArrivals = useCallback(async (prevNews: NewsArticle[], mergedData: NewsArticle[]): Promise<NewsArticle[]> => {
@@ -536,9 +538,12 @@ function App() {
     let hasCachedRows = stateRef.current.allNews.length > 0;
     let baseNewsForMerge = stateRef.current.allNews;
 
+    const retentionDays = normalizeNewsRetentionDays(settings.newsRetentionDays);
+    const freshnessMs = retentionDays * 24 * 60 * 60 * 1000;
+
     if (showLoading) {
       try {
-        const freshCache = await getFreshCachedArticles();
+        const freshCache = await getFreshCachedArticles({ maxAgeMs: freshnessMs });
         if (controller.signal.aborted || refreshAbortRef.current !== controller) {
           return;
         }
@@ -579,7 +584,7 @@ function App() {
             setProgress({ current, total });
           }
         },
-        { signal: controller.signal }
+        { signal: controller.signal, maxAgeDays: retentionDays }
       );
 
       if (controller.signal.aborted || refreshAbortRef.current !== controller) {
@@ -605,7 +610,7 @@ function App() {
         const finalMergedData = await applyAutoReadForRelatedArrivals(prevNews, mergedData);
 
         try {
-          await upsertArticles(finalMergedData);
+          await upsertArticles(finalMergedData, { retentionDays });
           if (controller.signal.aborted || refreshAbortRef.current !== controller) {
             return;
           }
@@ -641,17 +646,21 @@ function App() {
         setProgress({ current: 0, total: 0 });
       }
     }
-  }, [scrapeImages, settings.sources, settings.enabledSources, applyAutoReadForRelatedArrivals]);
+  }, [scrapeImages, settings.sources, settings.enabledSources, settings.newsRetentionDays, applyAutoReadForRelatedArrivals]);
 
   // Targeted background fetch for newly added or edited sources
   const handleSourcesAdded = useCallback(async (addedSources: NewsSource[] = []) => {
     const list = Array.isArray(addedSources) ? addedSources.filter(Boolean) : [];
     if (list.length === 0) return;
 
+    const retentionDays = normalizeNewsRetentionDays(stateRef.current.settings.newsRetentionDays);
+
     try {
       setBackgroundRefreshing(true);
       const { items: freshItems, sourceStatuses: newStatuses } = await fetchNewsWithStatus(
-        list as Parameters<typeof fetchNewsWithStatus>[0]
+        list as Parameters<typeof fetchNewsWithStatus>[0],
+        null,
+        { maxAgeDays: retentionDays }
       );
 
       if (Array.isArray(newStatuses) && newStatuses.length > 0) {
@@ -671,7 +680,7 @@ function App() {
           isAutoRefresh: true,
         });
         const finalMergedData = await applyAutoReadForRelatedArrivals(latestAllNews, mergedData);
-        await upsertArticles(finalMergedData);
+        await upsertArticles(finalMergedData, { retentionDays });
         setAllNews(finalMergedData);
         setLastUpdated(new Date());
         setTimeout(() => scrapeImages(freshItems), 500);
@@ -692,11 +701,55 @@ function App() {
     };
   }, [storageReady, loadNews]);
 
-  // Gradually prune old (>15 days) unreferenced news rows after launch so SQLite stays compact
+  // Gradually prune old (> retentionDays) unreferenced news rows and stale caches after launch
+  // and periodically while the app stays open so SQLite and in-memory caches stay compact.
   useEffect(() => {
     if (!storageReady) return;
-    return scheduleGradualArticlePruning();
-  }, [storageReady]);
+
+    const retentionDays = normalizeNewsRetentionDays(settings.newsRetentionDays);
+    const maxAgeMs = retentionDays * 24 * 60 * 60 * 1000;
+
+    const pruneInMemoryState = () => {
+      const cutoffMs = Date.now() - maxAgeMs;
+      const currentBookmarks = stateRef.current.bookmarks;
+      let validIds: Set<string> | undefined;
+
+      setAllNews((prev) => {
+        const next = prev.filter((item) => {
+          if (currentBookmarks.has(item.id)) return true;
+          const ts = getValidTimestamp(item);
+          if (ts !== null) return ts >= cutoffMs;
+          const fallbackTs = item.cachedAt ?? item.fetchedAt;
+          return typeof fallbackTs === 'number' ? fallbackTs >= cutoffMs : true;
+        });
+        validIds = new Set(next.map((a) => a.id));
+        return next.length === prev.length ? prev : next;
+      });
+
+      pruneImageMemoryCache();
+      pruneSummaryMemoryCache({ maxAgeMs, validArticleIds: validIds });
+    };
+
+    let cancelCurrent = scheduleGradualArticlePruning({
+      retentionDays,
+      onCycleComplete: pruneInMemoryState,
+    });
+
+    // Re-run retention cleanup every 6 hours for long-running sessions
+    const periodicTimer = setInterval(() => {
+      cancelCurrent();
+      cancelCurrent = scheduleGradualArticlePruning({
+        retentionDays,
+        initialDelayMs: 0,
+        onCycleComplete: pruneInMemoryState,
+      });
+    }, 6 * 60 * 60 * 1000);
+
+    return () => {
+      clearInterval(periodicTimer);
+      cancelCurrent();
+    };
+  }, [storageReady, settings.newsRetentionDays]);
 
   // Auto-refresh with jitter
   useEffect(() => {
@@ -756,10 +809,7 @@ function App() {
       result = offlineNews;
     } else if (selectedCategory === 'Following') {
       if (followedTopics.length > 0) {
-        result = result.filter(item => {
-          const text = (item.title + ' ' + (item.content || '')).toLowerCase();
-          return followedTopics.some(topic => text.includes(topic.toLowerCase()));
-        });
+        result = result.filter(item => matchesAnyTopic(item, followedTopics));
       } else {
         result = []; // No topics followed
       }
@@ -767,12 +817,8 @@ function App() {
       result = result.filter((item) => item.category === selectedCategory);
     }
 
-    if (searchQuery) {
-      result = result.filter((item) =>
-        item.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        (item.content && item.content.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        item.source.toLowerCase().includes(searchQuery.toLowerCase())
-      );
+    if (searchQuery.trim()) {
+      result = filterAndRankArticles(result, searchQuery);
     }
 
     setFilteredNews(result);

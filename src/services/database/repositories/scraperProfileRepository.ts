@@ -1,4 +1,7 @@
 import { getDatabase } from '../index.js';
+import { MAX_AGE_DAYS } from '../../../utils/dateUtils.js';
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 export interface DomainScraperProfile {
     hostname: string;
@@ -194,5 +197,23 @@ export async function saveFeedHttpCache(
         );
     } catch {
         // Non-fatal
+    }
+}
+
+export async function pruneOldFeedHttpCache({
+    now = Date.now(),
+    retentionDays = MAX_AGE_DAYS,
+}: { now?: number; retentionDays?: number } = {}): Promise<number> {
+    if (retentionDays <= 0) return 0;
+    const cutoff = now - retentionDays * MS_PER_DAY;
+    try {
+        const db = await getDatabase();
+        const result = await db.execute(
+            'DELETE FROM feed_http_cache WHERE updated_at < ?',
+            [cutoff]
+        );
+        return Number(result?.rowsAffected ?? 0);
+    } catch {
+        return 0;
     }
 }

@@ -1,10 +1,14 @@
 import { getDatabase } from '../index.js';
+import { MAX_AGE_DAYS } from '../../../utils/dateUtils.js';
 
 export const SUMMARY_CACHE_MAX_ENTRIES = 300;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+export const SUMMARY_CACHE_TTL_MS = MAX_AGE_DAYS * MS_PER_DAY;
 
 interface SummaryCacheRow {
     cache_key: string;
     summary: string;
+    created_at?: number;
     [key: string]: unknown;
 }
 
@@ -24,15 +28,21 @@ export interface SaveSummaryParams {
 
 export async function getSummaryFromDb(
     cacheKey: string,
-    { now = Date.now() }: { now?: number } = {}
+    { now = Date.now(), maxAgeMs = SUMMARY_CACHE_TTL_MS }: { now?: number; maxAgeMs?: number } = {}
 ): Promise<string | null> {
     if (!cacheKey) return null;
     const db = await getDatabase();
     const rows = await db.select<SummaryCacheRow>(
-        'SELECT cache_key, summary FROM summary_cache WHERE cache_key = ?',
+        'SELECT cache_key, summary, created_at FROM summary_cache WHERE cache_key = ?',
         [cacheKey]
     );
     if (!rows.length) {
+        return null;
+    }
+
+    const createdAt = rows[0].created_at;
+    if (typeof createdAt === 'number' && maxAgeMs > 0 && createdAt <= now - maxAgeMs) {
+        await db.execute('DELETE FROM summary_cache WHERE cache_key = ?', [cacheKey]);
         return null;
     }
 
@@ -130,6 +140,25 @@ export async function saveFullSummaryToDb({
         now,
         maxEntries,
     });
+}
+
+export async function pruneOldSummaries({
+    now = Date.now(),
+    retentionDays = MAX_AGE_DAYS,
+}: { now?: number; retentionDays?: number } = {}): Promise<number> {
+    if (retentionDays <= 0) return 0;
+    const db = await getDatabase();
+    const cutoff = now - retentionDays * MS_PER_DAY;
+    const result = await db.execute(
+        `DELETE FROM summary_cache
+         WHERE created_at < ?
+            OR (
+                article_id IS NOT NULL
+                AND article_id NOT IN (SELECT id FROM articles)
+            )`,
+        [cutoff]
+    );
+    return Number(result?.rowsAffected ?? 0);
 }
 
 export async function clearSummaryCacheInDb(): Promise<void> {

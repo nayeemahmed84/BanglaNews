@@ -1,13 +1,17 @@
 import { getDatabase } from '../index.js';
 import { serializePayload, parsePayload } from '../payload.js';
-import { compareByPubDateDesc, getValidTimestamp, mergePublicationDate } from '../../../utils/dateUtils.js';
+import { compareByPubDateDesc, getValidTimestamp, MAX_AGE_DAYS, mergePublicationDate } from '../../../utils/dateUtils.js';
+import { isUnscrapableMediaArticle } from '../../../utils/mediaArticleFilter.js';
+import { pruneOldSummaries } from './summaryCacheRepository.js';
+import { pruneExpiredImageCache } from './imageCacheRepository.js';
+import { pruneOldFeedHttpCache } from './scraperProfileRepository.js';
 import type { ArticleRevision, NewsArticle } from '../../../types/index.js';
-import type { SqlParam } from '../types.js';
+import type { DatabaseTransaction, SqlParam } from '../types.js';
 
-export const DEFAULT_FEED_FRESHNESS_MS = 24 * 60 * 60 * 1000; // 24 hours
-export const DEFAULT_RETENTION_DAYS = 7;
-export const DEFAULT_PRUNE_BATCH_SIZE = 200;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+export const DEFAULT_RETENTION_DAYS = MAX_AGE_DAYS; // 3 days
+export const DEFAULT_FEED_FRESHNESS_MS = DEFAULT_RETENTION_DAYS * MS_PER_DAY; // 3 days
+export const DEFAULT_PRUNE_BATCH_SIZE = 200;
 
 export type ArticleInput = Pick<NewsArticle, 'id'> & Partial<NewsArticle>;
 
@@ -79,6 +83,7 @@ export interface GradualPruneOptions {
     initialDelayMs?: number;
     batchIntervalMs?: number;
     maxBatches?: number;
+    onCycleComplete?: () => void;
 }
 
 export interface MergeFetchedArticlesOptions {
@@ -158,9 +163,84 @@ function rowToArticle(row: ArticleRow): NewsArticle {
     };
 }
 
+interface StaleCandidateRow {
+    id: string;
+    pub_date: string | null;
+    is_date_unknown: number | boolean | null;
+    cached_at: number | null;
+    last_seen_at: number | null;
+    [key: string]: unknown;
+}
+
+/**
+ * Deletes up to `batchSize` unreferenced articles older than `cutoff` ms
+ * (checking both publication date and last_seen_at / cached_at).
+ */
+async function deleteStaleArticlesBatch(
+    executor: Pick<DatabaseTransaction, 'select' | 'execute'>,
+    cutoff: number,
+    batchSize: number
+): Promise<PruneArticlesResult> {
+    const candidates = await executor.select<StaleCandidateRow>(
+        `SELECT id, pub_date, is_date_unknown, cached_at, last_seen_at
+         FROM articles
+         WHERE id NOT IN (SELECT article_id FROM bookmarks)
+           AND id NOT IN (SELECT article_id FROM offline_articles)
+           AND id NOT IN (SELECT article_id FROM reading_history)`
+    );
+
+    const stale: { id: string; sortTs: number }[] = [];
+    for (const row of candidates) {
+        const pubTs = getValidTimestamp({
+            pubDate: row.pub_date,
+            isDateUnknown: Boolean(row.is_date_unknown),
+        });
+        const lastSeenTs = typeof row.last_seen_at === 'number' && Number.isFinite(row.last_seen_at)
+            ? row.last_seen_at
+            : null;
+        const cachedTs = typeof row.cached_at === 'number' && Number.isFinite(row.cached_at)
+            ? row.cached_at
+            : null;
+
+        const isStale =
+            (pubTs !== null && pubTs < cutoff) ||
+            (lastSeenTs !== null && lastSeenTs < cutoff) ||
+            (pubTs === null && cachedTs !== null && cachedTs < cutoff);
+
+        if (isStale) {
+            const sortTs = Math.min(
+                pubTs ?? Infinity,
+                lastSeenTs ?? Infinity,
+                cachedTs ?? Infinity
+            );
+            stale.push({ id: row.id, sortTs });
+        }
+    }
+
+    if (stale.length === 0) {
+        return { deletedCount: 0, hasMore: false };
+    }
+
+    stale.sort((a, b) => a.sortTs - b.sortTs || a.id.localeCompare(b.id));
+    const batch = stale.slice(0, batchSize);
+    const hasMore = stale.length > batch.length;
+
+    const placeholders = batch.map(() => '?').join(', ');
+    const result = await executor.execute(
+        `DELETE FROM articles WHERE id IN (${placeholders})`,
+        batch.map((item) => item.id)
+    );
+
+    const deletedCount = Number(result?.rowsAffected ?? batch.length);
+    return {
+        deletedCount,
+        hasMore: hasMore || deletedCount >= batchSize,
+    };
+}
+
 /**
  * Loads fresh cached articles for startup / offline feed hydration.
- * Keeps articles whose publication date is within `maxAgeMs` (24h by default),
+ * Keeps articles whose publication date is within `maxAgeMs` (3 days by default),
  * or for date-unknown items whose `cachedAt` is within `maxAgeMs`.
  * Marks hydrated items `isCached: true` and `isNew: false`, sorted with `compareByPubDateDesc`.
  */
@@ -181,6 +261,7 @@ export async function getFreshCachedArticles({
 
     for (const row of rows) {
         const article = rowToArticle(row);
+        if (isUnscrapableMediaArticle(article)) continue;
         const ts = getValidTimestamp(article);
         const isFresh =
             ts !== null
@@ -246,19 +327,7 @@ export async function upsertArticles(
 
         if (pruneStale && retentionDays > 0) {
             const cutoff = now - retentionDays * MS_PER_DAY;
-            await tx.execute(
-                `DELETE FROM articles
-                 WHERE id IN (
-                   SELECT id FROM articles
-                   WHERE last_seen_at < ?
-                     AND id NOT IN (SELECT article_id FROM bookmarks)
-                     AND id NOT IN (SELECT article_id FROM offline_articles)
-                     AND id NOT IN (SELECT article_id FROM reading_history)
-                   ORDER BY last_seen_at ASC
-                   LIMIT ?
-                 )`,
-                [cutoff, DEFAULT_PRUNE_BATCH_SIZE]
-            );
+            await deleteStaleArticlesBatch(tx, cutoff, DEFAULT_PRUNE_BATCH_SIZE);
         }
     });
 }
@@ -436,7 +505,8 @@ export async function countCachedArticles(): Promise<number> {
 }
 
 /**
- * Deletes one bounded batch of stale unreferenced articles older than `retentionDays` (default 15 days).
+ * Deletes one bounded batch of stale unreferenced articles older than `retentionDays` (default 3 days).
+ * Checks both publication date (`pub_date`) and cache timestamps (`last_seen_at` / `cached_at`).
  * Never deletes articles referenced by bookmarks, offline_articles, or reading_history.
  */
 export async function pruneOldArticles({
@@ -450,31 +520,34 @@ export async function pruneOldArticles({
 
     const db = await getDatabase();
     const cutoff = now - retentionDays * MS_PER_DAY;
+    return deleteStaleArticlesBatch(db, cutoff, batchSize);
+}
 
-    const result = await db.execute(
-        `DELETE FROM articles
-         WHERE id IN (
-           SELECT id FROM articles
-           WHERE last_seen_at < ?
-             AND id NOT IN (SELECT article_id FROM bookmarks)
-             AND id NOT IN (SELECT article_id FROM offline_articles)
-             AND id NOT IN (SELECT article_id FROM reading_history)
-           ORDER BY last_seen_at ASC
-           LIMIT ?
-         )`,
-        [cutoff, batchSize]
-    );
-
-    const deletedCount = Number(result?.rowsAffected ?? 0);
-    return {
-        deletedCount,
-        hasMore: deletedCount >= batchSize,
-    };
+export interface PruneCachesResult {
+    summariesDeleted: number;
+    imagesDeleted: number;
+    feedHttpDeleted: number;
 }
 
 /**
- * Gradually prunes articles older than 15 days in small deferred batches after app launch
- * so startup stays responsive and the SQLite database stays bounded.
+ * Prunes entries older than `retentionDays` (default 3 days) from secondary SQLite caches
+ * (`summary_cache`, `image_cache`, and `feed_http_cache`).
+ */
+export async function pruneExpiredCaches({
+    now = Date.now(),
+    retentionDays = DEFAULT_RETENTION_DAYS,
+}: { now?: number; retentionDays?: number } = {}): Promise<PruneCachesResult> {
+    const [summariesDeleted, imagesDeleted, feedHttpDeleted] = await Promise.all([
+        pruneOldSummaries({ now, retentionDays }).catch(() => 0),
+        pruneExpiredImageCache({ now, retentionDays }).catch(() => 0),
+        pruneOldFeedHttpCache({ now, retentionDays }).catch(() => 0),
+    ]);
+    return { summariesDeleted, imagesDeleted, feedHttpDeleted };
+}
+
+/**
+ * Gradually prunes articles and secondary caches older than 3 days in small deferred batches
+ * after app launch so startup stays responsive and the SQLite database stays bounded.
  * Returns a cancel() callback for unmount cleanup.
  */
 export function scheduleGradualArticlePruning({
@@ -483,6 +556,7 @@ export function scheduleGradualArticlePruning({
     initialDelayMs = 2500,
     batchIntervalMs = 1500,
     maxBatches = 10,
+    onCycleComplete,
 }: GradualPruneOptions = {}): () => void {
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | null = null;
@@ -495,6 +569,9 @@ export function scheduleGradualArticlePruning({
             const { hasMore } = await pruneOldArticles({ retentionDays, batchSize });
             if (!cancelled && hasMore && batchesRun < maxBatches) {
                 timerId = setTimeout(runStep, batchIntervalMs);
+            } else if (!cancelled) {
+                await pruneExpiredCaches({ retentionDays });
+                onCycleComplete?.();
             }
         } catch (err) {
             console.warn('Gradual article pruning batch failed:', err);

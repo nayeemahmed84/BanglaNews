@@ -1,6 +1,14 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getDatabase } from './database/index.js';
 import { TAURI_DB_URL } from './database/tauriSqlAdapter.js';
+import {
+    buildContextSnippet,
+    highlightSearchTerms,
+    normalizeForSearch,
+    parseSearchQuery,
+    scoreDocumentMatch,
+} from '../utils/searchUtils.js';
+import { isUnscrapableMediaArticle } from '../utils/mediaArticleFilter.js';
 import type { NewsArticle } from '../types';
 
 export interface SearchParams {
@@ -49,39 +57,6 @@ function isTauriRuntime(): boolean {
     return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
 }
 
-function escapeHtml(text: string): string {
-    return text
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
-function escapeRegExp(term: string): string {
-    return term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function highlightTerms(text: string, terms: string[]): string {
-    const escaped = escapeHtml(text);
-    if (!terms.length) return escaped;
-    const pattern = terms
-        .map((t) => escapeRegExp(escapeHtml(t)))
-        .filter(Boolean)
-        .join('|');
-    if (!pattern) return escaped;
-    return escaped.replace(new RegExp(`(${pattern})`, 'gi'), '<mark>$1</mark>');
-}
-
-function tokenizeQuery(query: string): string[] {
-    return query
-        .trim()
-        .replace(/["*?():]/g, ' ')
-        .split(/\s+/)
-        .map((t) => t.trim())
-        .filter(Boolean);
-}
-
 interface ArticleDbRow extends Record<string, unknown> {
     id: string;
     title: string;
@@ -90,6 +65,7 @@ interface ArticleDbRow extends Record<string, unknown> {
     source: string | null;
     source_id: string | null;
     category: string | null;
+    author?: string | null;
     image_url: string | null;
     content: string | null;
     short_content: string | null;
@@ -98,23 +74,14 @@ interface ArticleDbRow extends Record<string, unknown> {
 
 async function searchArticlesFallback(params: SearchParams): Promise<SearchResponse> {
     const start = performance.now();
-    const terms = tokenizeQuery(params.query);
-    if (terms.length === 0) {
+    const parsed = parseSearchQuery(params.query);
+    if (parsed.positiveTerms.length === 0) {
         return { results: [], totalCount: 0, tookMs: 0, query: params.query };
     }
 
     const db = await getDatabase();
     const whereClauses: string[] = [];
     const bindValues: (string | number)[] = [];
-
-    const termConditions = terms.map(() => {
-        return '(title LIKE ? OR content LIKE ? OR short_content LIKE ? OR source LIKE ? OR category LIKE ?)';
-    });
-    whereClauses.push(`(${termConditions.join(' OR ')})`);
-    for (const term of terms) {
-        const pattern = `%${term}%`;
-        bindValues.push(pattern, pattern, pattern, pattern, pattern);
-    }
 
     if (params.sourceIds && params.sourceIds.length > 0) {
         const validSources = params.sourceIds.filter((s) => s.trim().length > 0);
@@ -129,50 +96,67 @@ async function searchArticlesFallback(params: SearchParams): Promise<SearchRespo
         bindValues.push(params.category);
     }
 
-    if (typeof params.dateFrom === 'number') {
+    if (typeof params.dateFrom === 'number' && Number.isFinite(params.dateFrom)) {
         whereClauses.push('fetched_at >= ?');
         bindValues.push(params.dateFrom);
     }
 
-    if (typeof params.dateTo === 'number') {
+    if (typeof params.dateTo === 'number' && Number.isFinite(params.dateTo)) {
         whereClauses.push('fetched_at <= ?');
         bindValues.push(params.dateTo);
     }
 
-    const whereSql = whereClauses.join(' AND ');
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
     const rows = await db.select<ArticleDbRow>(
-        `SELECT id, title, link, pub_date, source, source_id, category, image_url, content, short_content, fetched_at
+        `SELECT id, title, link, pub_date, source, source_id, category, author, image_url, content, short_content, fetched_at
          FROM articles
-         WHERE ${whereSql}`,
+         ${whereSql}`,
         bindValues
     );
 
     const highlight = params.highlight ?? true;
-    const lowerTerms = terms.map((t) => t.toLowerCase());
+    const strictMatches: { row: ArticleDbRow; rank: number; matchedTerms: number }[] = [];
+    const partialMatches: { row: ArticleDbRow; rank: number; matchedTerms: number }[] = [];
 
-    const scored: SearchResult[] = rows.map((row) => {
+    for (const row of rows) {
+        if (
+            isUnscrapableMediaArticle({
+                link: row.link,
+                content: row.content,
+                shortContent: row.short_content,
+            })
+        ) {
+            continue;
+        }
+        const score = scoreDocumentMatch(
+            {
+                title: row.title,
+                shortContent: row.short_content,
+                content: row.content,
+                source: row.source,
+                sourceId: row.source_id,
+                category: row.category,
+                author: row.author,
+            },
+            parsed
+        );
+
+        if (score.strictMatch) {
+            strictMatches.push({ row, rank: score.rank, matchedTerms: score.matchedTerms });
+        } else if (score.partialMatch) {
+            partialMatches.push({ row, rank: score.rank, matchedTerms: score.matchedTerms });
+        }
+    }
+
+    const matched = strictMatches.length > 0 ? strictMatches : partialMatches;
+
+    const scored: SearchResult[] = matched.map(({ row, rank }) => {
         const title = row.title || '';
         const content = row.content || '';
         const shortContent = row.short_content || '';
         const source = row.source || '';
-        const category = row.category || '';
 
-        const titleLower = title.toLowerCase();
-        const shortLower = shortContent.toLowerCase();
-        const contentLower = content.toLowerCase();
-        const sourceLower = source.toLowerCase();
-
-        // Negative BM25-like score so lower (more negative) = better relevance
-        let score = 0;
-        for (const t of lowerTerms) {
-            if (titleLower.includes(t)) score -= 10;
-            if (shortLower.includes(t)) score -= 3;
-            if (contentLower.includes(t)) score -= 2;
-            if (sourceLower.includes(t)) score -= 1.5;
-            if (category.toLowerCase().includes(t)) score -= 1.5;
-        }
-
-        const rawSnippet = shortContent || (content.length > 200 ? `${content.slice(0, 200)}…` : content);
+        const rawSnippet = buildContextSnippet(content, shortContent, parsed.positiveTerms, 200);
         return {
             id: row.id,
             title,
@@ -183,9 +167,10 @@ async function searchArticlesFallback(params: SearchParams): Promise<SearchRespo
             category: row.category || undefined,
             image: row.image_url || undefined,
             snippet: rawSnippet,
-            rank: score,
-            highlightedTitle: highlight ? highlightTerms(title, terms) : undefined,
-            highlightedContent: highlight && rawSnippet ? highlightTerms(rawSnippet, terms) : undefined,
+            rank,
+            highlightedTitle: highlight ? highlightSearchTerms(title, parsed.positiveTerms) : undefined,
+            highlightedContent:
+                highlight && rawSnippet ? highlightSearchTerms(rawSnippet, parsed.positiveTerms) : undefined,
         };
     });
 
@@ -200,7 +185,8 @@ async function searchArticlesFallback(params: SearchParams): Promise<SearchRespo
         if (sortBy === 'source') {
             return a.source.localeCompare(b.source);
         }
-        return a.rank - b.rank;
+        if (a.rank !== b.rank) return a.rank - b.rank;
+        return (b.pubDate || '').localeCompare(a.pubDate || '');
     });
 
     const offset = Math.max(0, params.offset ?? 0);
@@ -216,10 +202,14 @@ async function searchArticlesFallback(params: SearchParams): Promise<SearchRespo
 
 export async function searchArticles(params: SearchParams): Promise<SearchResponse> {
     if (isTauriRuntime()) {
-        return invoke<SearchResponse>('search_articles', {
-            dbName: TAURI_DB_URL,
-            params,
-        });
+        try {
+            return await invoke<SearchResponse>('search_articles', {
+                dbName: TAURI_DB_URL,
+                params,
+            });
+        } catch (err) {
+            console.warn('Tauri FTS search failed, falling back to Unicode search:', err);
+        }
     }
     return searchArticlesFallback(params);
 }
@@ -228,20 +218,48 @@ export async function getSearchSuggestions(prefix: string, limit = 10): Promise<
     const trimmed = prefix.trim();
     if (!trimmed) return [];
 
+    const clampedLimit = Math.max(1, Math.min(50, limit));
+
     if (isTauriRuntime()) {
-        return invoke<string[]>('get_search_suggestions', {
-            dbName: TAURI_DB_URL,
-            prefix: trimmed,
-            limit,
-        });
+        try {
+            return await invoke<string[]>('get_search_suggestions', {
+                dbName: TAURI_DB_URL,
+                prefix: trimmed,
+                limit: clampedLimit,
+            });
+        } catch (err) {
+            console.warn('Tauri search suggestions failed, falling back:', err);
+        }
     }
 
+    const normPrefix = normalizeForSearch(trimmed);
+    if (!normPrefix) return [];
+
     const db = await getDatabase();
-    const rows = await db.select<{ title: string }>(
-        'SELECT DISTINCT title FROM articles WHERE title LIKE ? ORDER BY fetched_at DESC LIMIT ?',
-        [`%${trimmed}%`, limit]
+    const rows = await db.select<{ title: string; fetched_at: number }>(
+        'SELECT title, fetched_at FROM articles ORDER BY fetched_at DESC LIMIT 500'
     );
-    return rows.map((r) => r.title).filter(Boolean);
+
+    const seen = new Set<string>();
+    const prefixMatches: string[] = [];
+    const containsMatches: string[] = [];
+
+    for (const row of rows) {
+        const title = (row.title || '').trim();
+        if (!title || seen.has(title)) continue;
+        const normTitle = normalizeForSearch(title);
+        if (!normTitle.includes(normPrefix)) continue;
+
+        seen.add(title);
+        if (normTitle.startsWith(normPrefix)) {
+            prefixMatches.push(title);
+        } else {
+            containsMatches.push(title);
+        }
+        if (prefixMatches.length >= clampedLimit) break;
+    }
+
+    return [...prefixMatches, ...containsMatches].slice(0, clampedLimit);
 }
 
 export async function saveSearchHistory(
@@ -253,16 +271,22 @@ export async function saveSearchHistory(
     if (!trimmed) return;
 
     if (isTauriRuntime()) {
-        await invoke('save_search_history', {
-            dbName: TAURI_DB_URL,
-            query: trimmed,
-            resultCount,
-            selectedResultId: selectedResultId ?? null,
-        });
-        return;
+        try {
+            await invoke('save_search_history', {
+                dbName: TAURI_DB_URL,
+                query: trimmed,
+                resultCount,
+                selectedResultId: selectedResultId ?? null,
+            });
+            return;
+        } catch (err) {
+            console.warn('Tauri save_search_history failed, falling back:', err);
+        }
     }
 
     const db = await getDatabase();
+    // Deduplicate identical queries so recent history stays clean
+    await db.execute('DELETE FROM search_history WHERE query = ?', [trimmed]);
     await db.execute(
         'INSERT INTO search_history (query, result_count, selected_result_id, created_at) VALUES (?, ?, ?, ?)',
         [trimmed, resultCount, selectedResultId ?? null, Date.now()]
@@ -270,11 +294,17 @@ export async function saveSearchHistory(
 }
 
 export async function getSearchHistory(limit = 20): Promise<SearchHistoryEntry[]> {
+    const clampedLimit = Math.max(1, Math.min(100, limit));
+
     if (isTauriRuntime()) {
-        return invoke<SearchHistoryEntry[]>('get_search_history', {
-            dbName: TAURI_DB_URL,
-            limit,
-        });
+        try {
+            return await invoke<SearchHistoryEntry[]>('get_search_history', {
+                dbName: TAURI_DB_URL,
+                limit: clampedLimit,
+            });
+        } catch (err) {
+            console.warn('Tauri get_search_history failed, falling back:', err);
+        }
     }
 
     const db = await getDatabase();
@@ -285,7 +315,7 @@ export async function getSearchHistory(limit = 20): Promise<SearchHistoryEntry[]
         created_at: number;
     }>(
         'SELECT query, result_count, selected_result_id, created_at FROM search_history ORDER BY created_at DESC LIMIT ?',
-        [limit]
+        [clampedLimit]
     );
 
     return rows.map((row) => ({

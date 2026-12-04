@@ -12,7 +12,7 @@ import {
     AlertCircle,
     Loader2
 } from 'lucide-react';
-import { parsePublicationDate, UNKNOWN_DATE_LABEL } from '../utils/dateUtils';
+import { parsePublicationDate } from '../utils/dateUtils';
 import { useModalFocusTrap } from '../utils/useModalFocusTrap';
 import {
     getPreference,
@@ -158,15 +158,6 @@ function PhotoCardSurface({
                             <span>{source || 'বাংলার খবর'}</span>
                         </div>
                     )}
-                    {source && (
-                        <div className="pc-editorial-source-tag">
-                            <span
-                                className="pc-source-dot"
-                                style={{ backgroundColor: safeAccent }}
-                            />
-                            <span>সূত্র: {source}</span>
-                        </div>
-                    )}
                 </div>
 
                 <div className="pc-editorial-body">
@@ -181,9 +172,9 @@ function PhotoCardSurface({
 
                 <div className="pc-editorial-footer">
                     <span className="pc-editorial-cta">
-                        {showCta ? ctaText : (source ? `সংবাদ সূত্র: ${source}` : 'বাংলা সংবাদ সংগ্রাহক')}
+                        {source ? `সংবাদ সূত্র: ${source}` : 'বাংলা সংবাদ সংগ্রাহক'}
                     </span>
-                    <span className="pc-editorial-pill">ফটো কার্ড</span>
+                    {showCta && <span className="pc-editorial-cta">{ctaText}</span>}
                 </div>
             </div>
         );
@@ -476,15 +467,17 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const hasUsableImage = Boolean(image && !imageBroken);
 
     const formattedDate = useMemo(() => {
-        if (news?.isDateUnknown) return UNKNOWN_DATE_LABEL;
-        const parsed = parsePublicationDate(pubDate);
-        if (!parsed) return UNKNOWN_DATE_LABEL;
-        return parsed.toLocaleDateString('bn-BD', {
+        const primary = !news?.isDateUnknown ? parsePublicationDate(pubDate) : null;
+        const resolved =
+            primary ||
+            parsePublicationDate(news?.cachedAt ?? news?.fetchedAt) ||
+            new Date();
+        return resolved.toLocaleDateString('bn-BD', {
             year: 'numeric',
             month: 'long',
             day: 'numeric'
         });
-    }, [news?.isDateUnknown, pubDate]);
+    }, [news?.isDateUnknown, news?.cachedAt, news?.fetchedAt, pubDate]);
 
     // Preload image to detect broken URLs cleanly and resolve into a CORS-safe data: URL for html2canvas
     useEffect(() => {

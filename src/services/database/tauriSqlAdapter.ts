@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { DatabaseError } from './errors.js';
 import type {
     DatabaseAdapter,
@@ -132,7 +133,6 @@ function formatErrorDetail(err: unknown): string {
 }
 
 async function defaultLoadTauriDatabase(dbUrl: string): Promise<TauriRawDatabase> {
-    const { invoke } = await import('@tauri-apps/api/core');
     const openedDb = await invoke<string>('sqlite_open', { db: dbUrl });
     return {
         execute(query: string, bindValues: SqlValue[] = []) {

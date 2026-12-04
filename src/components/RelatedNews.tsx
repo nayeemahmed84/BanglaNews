@@ -48,7 +48,7 @@ const RelatedNews = ({ currentNews, allNews, onArticleClick }: RelatedNewsProps)
                             </span>
                             <h4 className="related-headline">{item.title}</h4>
                             <span className="related-time">
-                                {formatPublicationTime(item.pubDate, item.isDateUnknown)}
+                                {formatPublicationTime(item.pubDate, item.isDateUnknown, 'bn-BD', item.cachedAt ?? item.fetchedAt ?? Date.now())}
                             </span>
                         </div>
                     </button>

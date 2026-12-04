@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "banglanews",
-  "version": "0.0.12",
-  "identifier": "com.banglanews.app",
+  "version": "0.0.18",
+  "identifier": "com.banglanews.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build",

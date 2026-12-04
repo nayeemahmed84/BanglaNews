@@ -65,6 +65,22 @@ export const resetImageMemoryCache = (): void => {
     pendingBatchEntries.clear();
 };
 
+export const pruneImageMemoryCache = (now = Date.now()): number => {
+    let removed = 0;
+    for (const [url, entry] of imageMemoryCache.entries()) {
+        if (entry.expiresAt <= now) {
+            imageMemoryCache.delete(url);
+            removed++;
+        }
+    }
+    for (const [url, entry] of pendingBatchEntries.entries()) {
+        if (entry.expiresAt <= now) {
+            pendingBatchEntries.delete(url);
+        }
+    }
+    return removed;
+};
+
 export const setImageCacheEntry = async (
     url: string | null | undefined,
     value: string | null | undefined,

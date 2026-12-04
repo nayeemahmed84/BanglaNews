@@ -18,7 +18,8 @@ import {
     ChevronUp,
     CheckCircle2,
     FileCode2,
-    Newspaper
+    Newspaper,
+    RefreshCw
 } from 'lucide-react';
 import {
     discoverSource,
@@ -43,6 +44,13 @@ import {
     LARGE_BACKUP_THRESHOLD_BYTES
 } from '../services/backupService';
 import { DEFAULT_CATEGORY_OPTIONS, normalizeCategoryId } from '../utils/categories';
+import {
+    MAX_AGE_DAYS,
+    MIN_NEWS_RETENTION_DAYS,
+    MAX_NEWS_RETENTION_DAYS,
+    normalizeNewsRetentionDays,
+} from '../utils/dateUtils';
+import { useAutoUpdater } from '../hooks/useAutoUpdater';
 import {
     getPreference,
     setPreference,
@@ -123,6 +131,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     trackReadArticles: true,
     cacheEnabled: true,
     imagePreloading: true,
+    newsRetentionDays: MAX_AGE_DAYS,
     fontFamily: 'Inter'
 };
 
@@ -147,6 +156,7 @@ const getFetchModeMeta = (source: { url?: string | null; fetchMode?: string | nu
 };
 
 const VALID_SETTINGS_TABS = new Set(['sources', 'appearance', 'behavior', 'data']);
+const RETENTION_DAY_PRESETS = [1, 3, 7, 14, 30] as const;
 
 const Settings = ({
     isOpen,
@@ -159,6 +169,7 @@ const Settings = ({
 }: SettingsProps) => {
     const [activeTab, setActiveTab] = useState('sources');
     const tabChangedByUserRef = useRef(false);
+    const { currentVersion, updateStatus, checkForUpdates, applyUpdateNow } = useAutoUpdater();
 
     useEffect(() => {
         let cancelled = false;
@@ -1665,6 +1676,46 @@ const Settings = ({
                     {activeTab === 'data' && (
                         <div className="settings-section">
                             <div className="setting-item">
+                                <label htmlFor="news-retention-days-slider">
+                                    সংবাদ সংগ্রহ ও ডেটাবেস সংরক্ষণ: {normalizeNewsRetentionDays(settings.newsRetentionDays)} দিন
+                                </label>
+                                <input
+                                    id="news-retention-days-slider"
+                                    type="range"
+                                    min={MIN_NEWS_RETENTION_DAYS}
+                                    max={MAX_NEWS_RETENTION_DAYS}
+                                    step={1}
+                                    value={normalizeNewsRetentionDays(settings.newsRetentionDays)}
+                                    onChange={(e) =>
+                                        updateSetting(
+                                            'newsRetentionDays',
+                                            normalizeNewsRetentionDays(parseInt(e.target.value, 10))
+                                        )
+                                    }
+                                    className="slider"
+                                    aria-label="সংবাদ সংগ্রহ ও সংরক্ষণের দিন"
+                                />
+                                <div className="retention-presets" role="group" aria-label="সংরক্ষণের দিন নির্বাচন">
+                                    {RETENTION_DAY_PRESETS.map((days) => {
+                                        const isSelected = normalizeNewsRetentionDays(settings.newsRetentionDays) === days;
+                                        return (
+                                            <button
+                                                key={days}
+                                                type="button"
+                                                className={`retention-preset-btn ${isSelected ? 'active' : ''}`}
+                                                onClick={() => updateSetting('newsRetentionDays', days)}
+                                            >
+                                                {days} দিন
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                                <p className="help-text">
+                                    সর্বোচ্চ {normalizeNewsRetentionDays(settings.newsRetentionDays)} দিনের পুরনো সংবাদ সংগ্রহ ও ডেটাবেসে সংরক্ষণ করা হবে। এর চেয়ে পুরনো সংবাদ ডেটাবেস ও ক্যাশ থেকে স্বয়ংক্রিয়ভাবে মুছে যাবে।
+                                </p>
+                            </div>
+
+                            <div className="setting-item">
                                 <h4>ক্যাশ ম্যানেজমেন্ট</h4>
                                 <div className="button-group">
                                     <button className="action-btn danger" onClick={handleClearCache}>
@@ -1742,6 +1793,66 @@ const Settings = ({
                             </div>
                         </div>
                     )}
+                </div>
+
+                <div className="settings-footer">
+                    <div className="settings-version-info">
+                        <span className="settings-version-badge">সংস্করণ v{currentVersion}</span>
+                        {updateStatus?.status === 'checking' && (
+                            <span className="settings-update-status" role="status">
+                                আপডেট পরীক্ষা করা হচ্ছে...
+                            </span>
+                        )}
+                        {updateStatus?.status === 'downloading' && (
+                            <span className="settings-update-status" role="status">
+                                আপডেট ডাউনলোড হচ্ছে{typeof updateStatus.progressPercent === 'number' ? ` (${updateStatus.progressPercent}%)` : '...'}
+                            </span>
+                        )}
+                        {updateStatus?.status === 'ready' && (
+                            <span className="settings-update-status ready" role="status">
+                                নতুন সংস্করণ প্রস্তুত{updateStatus.availableVersion ? ` (v${updateStatus.availableVersion})` : ''}
+                            </span>
+                        )}
+                        {updateStatus?.status === 'up_to_date' && (
+                            <span className="settings-update-status up-to-date" role="status">
+                                আপনি সর্বশেষ সংস্করণ ব্যবহার করছেন
+                            </span>
+                        )}
+                        {updateStatus?.status === 'error' && (
+                            <span className="settings-update-status error" role="status">
+                                আপডেট পরীক্ষা করা যায়নি
+                            </span>
+                        )}
+                    </div>
+                    <div className="settings-footer-actions">
+                        {updateStatus?.status === 'ready' ? (
+                            <button
+                                type="button"
+                                className="settings-update-btn primary"
+                                onClick={applyUpdateNow}
+                            >
+                                <Download size={15} />
+                                <span>এখনই আপডেট করুন</span>
+                            </button>
+                        ) : (
+                            <button
+                                type="button"
+                                className="settings-update-btn"
+                                onClick={checkForUpdates}
+                                disabled={updateStatus?.status === 'checking' || updateStatus?.status === 'downloading'}
+                            >
+                                <RefreshCw
+                                    size={15}
+                                    className={
+                                        updateStatus?.status === 'checking' || updateStatus?.status === 'downloading'
+                                            ? 'spinning'
+                                            : ''
+                                    }
+                                />
+                                <span>আপডেট পরীক্ষা করুন</span>
+                            </button>
+                        )}
+                    </div>
                 </div>
             </div>
         </div>

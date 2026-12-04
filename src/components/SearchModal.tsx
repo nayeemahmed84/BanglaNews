@@ -42,22 +42,32 @@ export const SearchModal: React.FC<SearchModalProps> = ({
     const [suggestions, setSuggestions] = useState<string[]>([]);
     const [history, setHistory] = useState<SearchHistoryEntry[]>([]);
     const [loading, setLoading] = useState(false);
+    const [searchError, setSearchError] = useState<string | null>(null);
     const [totalCount, setTotalCount] = useState(0);
     const [tookMs, setTookMs] = useState(0);
     const [showHistory, setShowHistory] = useState(false);
+    const [activeIndex, setActiveIndex] = useState(-1);
     const inputRef = useRef<HTMLInputElement>(null);
     const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const searchSeqRef = useRef(0);
+    const suggestionSeqRef = useRef(0);
 
     const performSearch = useCallback(
         async (q: string, sort: NonNullable<SearchParams['sortBy']>) => {
+            const seq = ++searchSeqRef.current;
+
             if (!q.trim()) {
                 setResults([]);
                 setTotalCount(0);
                 setTookMs(0);
+                setSearchError(null);
+                setLoading(false);
+                setActiveIndex(-1);
                 return;
             }
 
             setLoading(true);
+            setSearchError(null);
             try {
                 const response = await searchArticles({
                     query: q,
@@ -68,15 +78,25 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                     highlight: true,
                 });
 
+                // Ignore stale responses if a newer search has already been issued
+                if (seq !== searchSeqRef.current) return;
+
                 setResults(response.results);
                 setTotalCount(response.totalCount);
                 setTookMs(response.tookMs);
+                setActiveIndex(-1);
 
-                await saveSearchHistory(q, response.totalCount);
+                void saveSearchHistory(q, response.totalCount).catch(console.error);
             } catch (error) {
+                if (seq !== searchSeqRef.current) return;
                 console.error('Search failed:', error);
+                setSearchError('অনুসন্ধান করতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।');
+                setResults([]);
+                setTotalCount(0);
             } finally {
-                setLoading(false);
+                if (seq === searchSeqRef.current) {
+                    setLoading(false);
+                }
             }
         },
         [enabledSources, selectedCategory]
@@ -87,12 +107,21 @@ export const SearchModal: React.FC<SearchModalProps> = ({
         if (debounceRef.current) clearTimeout(debounceRef.current);
         debounceRef.current = setTimeout(() => {
             void performSearch(query, sortBy);
-            if (query.trim().length >= 2) {
-                getSearchSuggestions(query).then(setSuggestions).catch(console.error);
+            const trimmed = query.trim();
+            if (Array.from(trimmed).length >= 2) {
+                const sSeq = ++suggestionSeqRef.current;
+                getSearchSuggestions(trimmed)
+                    .then((items) => {
+                        if (sSeq === suggestionSeqRef.current) {
+                            setSuggestions(items);
+                        }
+                    })
+                    .catch(console.error);
             } else {
+                suggestionSeqRef.current++;
                 setSuggestions([]);
             }
-        }, 300);
+        }, 250);
 
         return () => {
             if (debounceRef.current) clearTimeout(debounceRef.current);
@@ -107,16 +136,39 @@ export const SearchModal: React.FC<SearchModalProps> = ({
         }
     }, [isOpen, query]);
 
-    const handleResultClick = (result: SearchResult) => {
-        const article = searchResultToArticle(result);
-        onSelectArticle?.(article);
-        void saveSearchHistory(query, totalCount, result.id).catch(console.error);
-        onClose();
-    };
+    const handleResultClick = useCallback(
+        (result: SearchResult) => {
+            const article = searchResultToArticle(result);
+            onSelectArticle?.(article);
+            void saveSearchHistory(query, totalCount, result.id).catch(console.error);
+            onClose();
+        },
+        [onSelectArticle, onClose, query, totalCount]
+    );
 
     const handleHistoryClick = (entry: SearchHistoryEntry) => {
         setQuery(entry.query);
         setShowHistory(false);
+    };
+
+    const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            onClose();
+            return;
+        }
+        if (results.length === 0) return;
+
+        if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setActiveIndex((prev) => (prev + 1) % results.length);
+        } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            setActiveIndex((prev) => (prev <= 0 ? results.length - 1 : prev - 1));
+        } else if (e.key === 'Enter' && activeIndex >= 0 && results[activeIndex]) {
+            e.preventDefault();
+            handleResultClick(results[activeIndex]);
+        }
     };
 
     if (!isOpen) return null;
@@ -138,7 +190,8 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                             type="text"
                             value={query}
                             onChange={(e) => setQuery(e.target.value)}
-                            placeholder="তালাশ করুন... (টাইটেল, কনটেন্ট, উৎস, ক্যাটাগরি)"
+                            onKeyDown={handleInputKeyDown}
+                            placeholder='তালাশ করুন... ("বাক্যাংশ", -বাদ, OR, যেকোনো ভাষা)'
                             className="search-input"
                             autoComplete="off"
                         />
@@ -221,12 +274,21 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                                 <div className="search-loading">
                                     <Loader2 size={24} className="spin" /> তালাশ করা হচ্ছে...
                                 </div>
+                            ) : searchError ? (
+                                <div className="search-error" role="alert">
+                                    {searchError}
+                                </div>
                             ) : results.length === 0 ? (
                                 <div className="search-empty">কোনো ফলাফল পাওয়া যায়নি</div>
                             ) : (
                                 <ul className="search-results-list">
-                                    {results.map((result) => (
-                                        <li key={result.id} onClick={() => handleResultClick(result)}>
+                                    {results.map((result, idx) => (
+                                        <li
+                                            key={result.id}
+                                            className={idx === activeIndex ? 'active' : undefined}
+                                            onClick={() => handleResultClick(result)}
+                                            onMouseEnter={() => setActiveIndex(idx)}
+                                        >
                                             <div className="search-result-item">
                                                 {result.image && (
                                                     <img

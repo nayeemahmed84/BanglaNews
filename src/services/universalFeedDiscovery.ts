@@ -4,12 +4,24 @@ import {
     resolveUrl,
 } from './scraperHttp';
 import { getSmartCategory } from '../utils/textAnalysis';
+import {
+    isBareUrlOnlyContent,
+    isNonArticleMediaUrl,
+    stripStandaloneMediaUrls,
+} from '../utils/mediaArticleFilter';
+import {
+    parsePublicationDate,
+    extractDateFromUrl,
+    isWithinDateRange,
+} from '../utils/dateUtils';
 import type { NewsArticle, NewsSource } from '../types';
 
 export interface UniversalFeedOptions {
     signal?: AbortSignal;
     timeoutMs?: number;
     fetchImpl?: typeof fetch;
+    allowOld?: boolean;
+    maxAgeDays?: number;
 }
 
 const stripHtmlTags = (html: string | null | undefined): string => {
@@ -42,7 +54,8 @@ const makeStableId = (sourceId: string, link: string): string => {
  */
 export function parseJsonFeed(
     jsonText: string,
-    source: Pick<NewsSource, 'id' | 'name' | 'color' | 'homepage' | 'url'>
+    source: Pick<NewsSource, 'id' | 'name' | 'color' | 'homepage' | 'url'>,
+    options: { allowOld?: boolean; maxAgeDays?: number } = {}
 ): NewsArticle[] {
     if (!jsonText) return [];
     let data: {
@@ -73,12 +86,17 @@ export function parseJsonFeed(
     for (const item of data.items.slice(0, 30)) {
         const link = resolveUrl(item.url || item.external_url, source.homepage || source.url);
         const title = stripHtmlTags(item.title);
-        if (!link || !title || title.length < 6) continue;
+        if (!link || !title || title.length < 6 || isNonArticleMediaUrl(link)) continue;
 
         const contentHtml = item.content_html || '';
-        const content = stripHtmlTags(item.content_text || item.summary || contentHtml) || title;
-        const pubDate = item.date_published || item.date_modified || new Date().toISOString();
-        const isDateUnknown = !item.date_published && !item.date_modified;
+        const rawContent = stripHtmlTags(item.content_text || item.summary || contentHtml);
+        if (isBareUrlOnlyContent(rawContent)) continue;
+        const content = stripStandaloneMediaUrls(rawContent) || title;
+        const rawDate = item.date_published || item.date_modified || '';
+        const parsedDate = parsePublicationDate(rawDate) || extractDateFromUrl(link);
+        if (!options.allowOld && parsedDate && !isWithinDateRange(parsedDate, undefined, options.maxAgeDays)) continue;
+        const pubDate = rawDate || (parsedDate ? parsedDate.toISOString() : new Date().toISOString());
+        const isDateUnknown = !parsedDate;
         const image = resolveUrl(item.image || item.banner_image, link) || '';
         const category = getSmartCategory(`${title} ${content}`);
 
@@ -105,7 +123,8 @@ export function parseJsonFeed(
  */
 export function parseWordPressPostsJson(
     jsonText: string,
-    source: Pick<NewsSource, 'id' | 'name' | 'color' | 'homepage' | 'url'>
+    source: Pick<NewsSource, 'id' | 'name' | 'color' | 'homepage' | 'url'>,
+    options: { allowOld?: boolean; maxAgeDays?: number } = {}
 ): NewsArticle[] {
     if (!jsonText) return [];
     let posts: Array<{
@@ -132,13 +151,17 @@ export function parseWordPressPostsJson(
     for (const post of posts.slice(0, 30)) {
         const link = resolveUrl(post.link, source.homepage || source.url);
         const title = stripHtmlTags(post.title?.rendered);
-        if (!link || !title || title.length < 6) continue;
+        if (!link || !title || title.length < 6 || isNonArticleMediaUrl(link)) continue;
 
         const contentHtml = post.content?.rendered || '';
-        const content = stripHtmlTags(post.content?.rendered || post.excerpt?.rendered) || title;
+        const rawContent = stripHtmlTags(post.content?.rendered || post.excerpt?.rendered);
+        if (isBareUrlOnlyContent(rawContent)) continue;
+        const content = stripStandaloneMediaUrls(rawContent) || title;
         const rawDate = post.date_gmt ? `${post.date_gmt.replace(/Z?$/, 'Z')}` : (post.date || '');
-        const pubDate = rawDate || new Date().toISOString();
-        const isDateUnknown = !rawDate;
+        const parsedDate = parsePublicationDate(rawDate) || extractDateFromUrl(link);
+        if (!options.allowOld && parsedDate && !isWithinDateRange(parsedDate, undefined, options.maxAgeDays)) continue;
+        const pubDate = rawDate || (parsedDate ? parsedDate.toISOString() : new Date().toISOString());
+        const isDateUnknown = !parsedDate;
         const image = resolveUrl(post._embedded?.['wp:featuredmedia']?.[0]?.source_url, link) || '';
         const category = getSmartCategory(`${title} ${content}`);
 
@@ -165,7 +188,8 @@ export function parseWordPressPostsJson(
  */
 export function parseNewsSitemapXml(
     xmlText: string,
-    source: Pick<NewsSource, 'id' | 'name' | 'color' | 'homepage' | 'url'>
+    source: Pick<NewsSource, 'id' | 'name' | 'color' | 'homepage' | 'url'>,
+    options: { allowOld?: boolean; maxAgeDays?: number } = {}
 ): NewsArticle[] {
     if (!xmlText || !/<urlset\b/i.test(xmlText)) return [];
 
@@ -187,7 +211,7 @@ export function parseNewsSitemapXml(
     const results: NewsArticle[] = [];
     for (const node of urlNodes.slice(0, 40)) {
         const link = resolveUrl(getTagText(node, ['loc']), source.homepage || source.url);
-        if (!link) continue;
+        if (!link || isNonArticleMediaUrl(link)) continue;
 
         let title = stripHtmlTags(getTagText(node, ['news:title', 'title']));
         if (!title) {
@@ -205,8 +229,10 @@ export function parseNewsSitemapXml(
         if (!title || title.length < 6) continue;
 
         const rawDate = getTagText(node, ['news:publication_date', 'publication_date', 'lastmod']);
-        const pubDate = rawDate || new Date().toISOString();
-        const isDateUnknown = !rawDate;
+        const parsedDate = parsePublicationDate(rawDate) || extractDateFromUrl(link);
+        if (!options.allowOld && parsedDate && !isWithinDateRange(parsedDate, undefined, options.maxAgeDays)) continue;
+        const pubDate = rawDate || (parsedDate ? parsedDate.toISOString() : new Date().toISOString());
+        const isDateUnknown = !parsedDate;
         const image = resolveUrl(getTagText(node, ['image:loc']), link) || '';
         const category = getSmartCategory(title);
 
@@ -246,7 +272,7 @@ export async function fetchWordPressFeed(
         fetchImpl: options.fetchImpl,
     });
     if (!text) return null;
-    const items = parseWordPressPostsJson(text, source);
+    const items = parseWordPressPostsJson(text, source, { allowOld: options.allowOld, maxAgeDays: options.maxAgeDays });
     return items.length > 0 ? { apiUrl, items } : null;
 }
 
@@ -304,7 +330,7 @@ export async function fetchNewsSitemapFeed(
             fetchImpl: options.fetchImpl,
         });
         if (!xml) continue;
-        const items = parseNewsSitemapXml(xml, source);
+        const items = parseNewsSitemapXml(xml, source, { allowOld: options.allowOld, maxAgeDays: options.maxAgeDays });
         if (items.length > 0) {
             return { sitemapUrl, items };
         }

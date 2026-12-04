@@ -11,7 +11,7 @@ use tracing::{error, info, warn};
 
 const GITHUB_OWNER: &str = "nayeemahmed84";
 const GITHUB_REPO: &str = "BanglaNews";
-const APP_IDENTIFIER: &str = "com.banglanews.app";
+const APP_IDENTIFIER: &str = "com.banglanews.desktop";
 const USER_AGENT: &str = "BanglaNews-AutoUpdater/1.0";
 const CHECK_INTERVAL_SECS: u64 = 4 * 60 * 60; // 4 hours
 const INITIAL_CHECK_DELAY_SECS: u64 = 8;
@@ -109,12 +109,16 @@ struct GitHubAsset {
 }
 
 /// Returns the directory where downloaded updates and updater state are stored.
-/// Matches Tauri's app_local_data_dir on Windows (`%LOCALAPPDATA%\com.banglanews.app\updates`).
+/// Matches Tauri's app_local_data_dir on Windows (`%LOCALAPPDATA%\com.banglanews.desktop\updates`).
 pub fn updates_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            return Some(PathBuf::from(local_app_data).join(APP_IDENTIFIER).join("updates"));
+            return Some(
+                PathBuf::from(local_app_data)
+                    .join(APP_IDENTIFIER)
+                    .join("updates"),
+            );
         }
     }
     #[cfg(target_os = "macos")]
@@ -254,7 +258,11 @@ pub fn effective_current_version_string() -> String {
 }
 
 fn is_dev_updater_disabled() -> bool {
-    cfg!(debug_assertions) && std::env::var("BANGLANEWS_ENABLE_DEV_UPDATER").ok().as_deref() != Some("1")
+    cfg!(debug_assertions)
+        && std::env::var("BANGLANEWS_ENABLE_DEV_UPDATER")
+            .ok()
+            .as_deref()
+            != Some("1")
 }
 
 /// Detects whether the current executable is an installed copy or a portable standalone `.exe`.
@@ -324,7 +332,8 @@ fn select_windows_asset<'a>(
         };
 
         let is_arm_asset = lower.contains("arm64") || lower.contains("aarch64");
-        let is_x64_asset = lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64");
+        let is_x64_asset =
+            lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64");
 
         if arch == "aarch64" {
             if is_arm_asset {
@@ -420,7 +429,10 @@ fn apply_pending_update_windows() -> bool {
 
     // If the downloaded binary is missing, clean up stale metadata and boot normally.
     if !pending_path.exists() {
-        warn!("Pending update file missing at {:?}; clearing metadata", pending_path);
+        warn!(
+            "Pending update file missing at {:?}; clearing metadata",
+            pending_path
+        );
         let _ = fs::remove_file(pending_file_path(&dir));
         return false;
     }
@@ -456,7 +468,10 @@ fn apply_pending_update_windows() -> bool {
         if state.applied_tag.as_deref() == Some(pending.tag_name.as_str())
             && state.applied_asset_id == Some(pending.asset_id)
         {
-            info!("Pending update {} was already applied; cleaning up", pending.tag_name);
+            info!(
+                "Pending update {} was already applied; cleaning up",
+                pending.tag_name
+            );
             let _ = fs::remove_file(&pending_path);
             let _ = fs::remove_file(pending_file_path(&dir));
             return false;
@@ -791,7 +806,10 @@ pub async fn check_and_download_update(app: AppHandle, manager: UpdaterManager) 
                 .map(|h| h.eq_ignore_ascii_case(&existing.sha256))
                 .unwrap_or(false)
         {
-            info!("Update {} already downloaded and ready for next launch", release.tag_name);
+            info!(
+                "Update {} already downloaded and ready for next launch",
+                release.tag_name
+            );
             let st = UpdateStatus {
                 status: "ready".to_string(),
                 current_version,
@@ -866,7 +884,11 @@ pub async fn check_and_download_update(app: AppHandle, manager: UpdaterManager) 
         }
     };
 
-    let mut download_resp = match download_client.get(&asset.browser_download_url).send().await {
+    let mut download_resp = match download_client
+        .get(&asset.browser_download_url)
+        .send()
+        .await
+    {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             let st = UpdateStatus {
@@ -1126,7 +1148,8 @@ mod tests {
             },
         ];
 
-        let (selected, kind) = select_windows_asset(&assets, InstallMode::Installed, "x86_64").unwrap();
+        let (selected, kind) =
+            select_windows_asset(&assets, InstallMode::Installed, "x86_64").unwrap();
         assert_eq!(selected.id, 2);
         assert_eq!(kind, InstallKind::NsisInstaller);
     }
@@ -1150,7 +1173,8 @@ mod tests {
             },
         ];
 
-        let (selected, kind) = select_windows_asset(&assets, InstallMode::Portable, "x86_64").unwrap();
+        let (selected, kind) =
+            select_windows_asset(&assets, InstallMode::Portable, "x86_64").unwrap();
         assert_eq!(selected.id, 1);
         assert_eq!(kind, InstallKind::PortableExe);
     }
@@ -1172,7 +1196,12 @@ mod tests {
             applied_at: Some("2026-01-01T00:00:00Z".into()),
         };
 
-        assert!(!is_release_newer((0, 0, 4), "Version_0.0.4", &asset, &state));
+        assert!(!is_release_newer(
+            (0, 0, 4),
+            "Version_0.0.4",
+            &asset,
+            &state
+        ));
         assert!(is_release_newer((0, 0, 5), "Version_0.0.5", &asset, &state));
     }
 
@@ -1183,7 +1212,9 @@ mod tests {
             InstallMode::Installed
         );
         assert_eq!(
-            detect_install_mode(Path::new(r"C:\Users\alice\Downloads\BanglaNews-x64-portable.exe")),
+            detect_install_mode(Path::new(
+                r"C:\Users\alice\Downloads\BanglaNews-x64-portable.exe"
+            )),
             InstallMode::Portable
         );
     }

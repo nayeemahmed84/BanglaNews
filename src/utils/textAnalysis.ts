@@ -1,6 +1,7 @@
 
 import {
     SUMMARY_CACHE_MAX_ENTRIES,
+    SUMMARY_CACHE_TTL_MS,
     getSummaryFromDb,
     saveSummaryToDb,
     getFullSummaryFromDb,
@@ -233,7 +234,9 @@ export const HARD_MAX_CARD_SUMMARY_CHARS = 240;
 export const BACKGROUND_SCRAPE_CONCURRENCY = 2;
 
 const summaryCache = new Map<string, string>();
+const summaryCacheTimestamps = new Map<string, number>();
 const fullSummaryCache = new Map<string, string>();
+const fullSummaryCacheTimestamps = new Map<string, number>();
 const inFlightSummaries = new Map<string, Promise<string>>();
 const inFlightFullSummaries = new Map<string, Promise<string>>();
 const failedFullSummaryIds = new Set<string>();
@@ -272,12 +275,53 @@ export const getSummaryCacheKey = (articleId: unknown, content: unknown, title: 
 
 export const resetSummaryMemoryCache = (): void => {
     summaryCache.clear();
+    summaryCacheTimestamps.clear();
     fullSummaryCache.clear();
+    fullSummaryCacheTimestamps.clear();
     inFlightSummaries.clear();
     inFlightFullSummaries.clear();
     failedFullSummaryIds.clear();
     summaryListeners.clear();
     cachedNativeCapability = null;
+};
+
+export const pruneSummaryMemoryCache = ({
+    now = Date.now(),
+    maxAgeMs = SUMMARY_CACHE_TTL_MS,
+    validArticleIds,
+}: {
+    now?: number;
+    maxAgeMs?: number;
+    validArticleIds?: ReadonlySet<string>;
+} = {}): number => {
+    let removed = 0;
+    const cutoff = maxAgeMs > 0 ? now - maxAgeMs : 0;
+
+    for (const key of Array.from(summaryCache.keys())) {
+        const cachedAt = summaryCacheTimestamps.get(key) ?? 0;
+        const sepIdx = key.lastIndexOf('::');
+        const articleId = sepIdx > 0 ? key.slice(0, sepIdx) : key;
+        const expired = cutoff > 0 && cachedAt <= cutoff;
+        const orphaned = validArticleIds ? !validArticleIds.has(articleId) : false;
+        if (expired || orphaned) {
+            summaryCache.delete(key);
+            summaryCacheTimestamps.delete(key);
+            removed++;
+        }
+    }
+
+    for (const articleId of Array.from(fullSummaryCache.keys())) {
+        const cachedAt = fullSummaryCacheTimestamps.get(articleId) ?? 0;
+        const expired = cutoff > 0 && cachedAt <= cutoff;
+        const orphaned = validArticleIds ? !validArticleIds.has(articleId) : false;
+        if (expired || orphaned) {
+            fullSummaryCache.delete(articleId);
+            fullSummaryCacheTimestamps.delete(articleId);
+            removed++;
+        }
+    }
+
+    return removed;
 };
 
 export const clearSummaryCache = async (): Promise<void> => {
@@ -288,17 +332,25 @@ export const clearSummaryCache = async (): Promise<void> => {
 const setCachedSummary = (key: string, value: string): void => {
     if (summaryCache.size >= SUMMARY_CACHE_MAX_ENTRIES) {
         const oldestKey = summaryCache.keys().next().value;
-        if (oldestKey !== undefined) summaryCache.delete(oldestKey);
+        if (oldestKey !== undefined) {
+            summaryCache.delete(oldestKey);
+            summaryCacheTimestamps.delete(oldestKey);
+        }
     }
     summaryCache.set(key, value);
+    summaryCacheTimestamps.set(key, Date.now());
 };
 
 const setFullCachedSummary = (articleId: string, value: string): void => {
     if (fullSummaryCache.size >= SUMMARY_CACHE_MAX_ENTRIES) {
         const oldestKey = fullSummaryCache.keys().next().value;
-        if (oldestKey !== undefined) fullSummaryCache.delete(oldestKey);
+        if (oldestKey !== undefined) {
+            fullSummaryCache.delete(oldestKey);
+            fullSummaryCacheTimestamps.delete(oldestKey);
+        }
     }
     fullSummaryCache.set(articleId, value);
+    fullSummaryCacheTimestamps.set(articleId, Date.now());
 };
 
 export const subscribeArticleSummary = (

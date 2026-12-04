@@ -416,4 +416,112 @@ describe('parseHomepageHtml cleanup & filtering', () => {
         expect(result.items).toHaveLength(1);
         expect(result.items[0].isDateUnknown).toBe(false);
     });
+
+    it('drops homepage articles older than 3 days while retaining recent articles', () => {
+        const recentIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        const oldIso = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
+        const html = `
+            <html><head>
+                <script type="application/ld+json">${JSON.stringify({
+                    '@type': 'ItemList',
+                    itemListElement: [
+                        {
+                            headline: 'সাম্প্রতিক গুরুত্বপূর্ণ সংবাদ শিরোনাম যা তিন দিনের মধ্যে প্রকাশিত',
+                            url: 'https://www.kalerkantho.com/online/national/recent-1',
+                            datePublished: recentIso,
+                        },
+                        {
+                            headline: 'পাঁচ দিন আগের পুরনো সংবাদ শিরোনাম যা বাদ পড়া উচিত',
+                            url: 'https://www.kalerkantho.com/online/national/old-1',
+                            datePublished: oldIso,
+                        },
+                    ],
+                })}</script>
+            </head><body>
+                <article>
+                    <a href="/online/national/dom-old-2">
+                        <h2>চার দিন আগের আরেকটি পুরনো সংবাদ যা বাদ দিতে হবে</h2>
+                    </a>
+                    <time datetime="${oldIso}">৫ দিন আগে</time>
+                </article>
+            </body></html>
+        `;
+
+        const items = parseHomepageHtml(html, {
+            id: 'kaler-kantho',
+            name: 'কালের কণ্ঠ',
+            homepage: 'https://www.kalerkantho.com',
+            color: '#0f766e',
+        });
+
+        expect(items).toHaveLength(1);
+        expect(items[0].link).toContain('recent-1');
+    });
+
+    it('filters out articles older than 3 days in fetchNewsWithStatus', async () => {
+        const recentDate = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+        const oldDate = new Date(Date.now() - 4 * 24 * 60 * 60 * 1000);
+        const sources = makeSources(1);
+
+        const result = await fetchNewsWithStatus(sources, null, {
+            sourceFetcher: async (source) => ([
+                {
+                    id: 'recent-1',
+                    link: 'https://example.com/recent-1',
+                    title: 'Recent News Within 3 Days',
+                    pubDate: recentDate,
+                    isDateUnknown: false,
+                    sourceId: source.id,
+                    source: source.name,
+                    content: '',
+                },
+                {
+                    id: 'old-1',
+                    link: 'https://example.com/old-1',
+                    title: 'Old News Older Than 3 Days',
+                    pubDate: oldDate,
+                    isDateUnknown: false,
+                    sourceId: source.id,
+                    source: source.name,
+                    content: '',
+                },
+            ]),
+        });
+
+        expect(result.items.map((a) => a.id)).toEqual(['recent-1']);
+    });
+
+    it('respects custom maxAgeDays option in fetchNewsWithStatus', async () => {
+        const fiveDaysAgo = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000);
+        const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+        const sources = makeSources(1);
+
+        const result = await fetchNewsWithStatus(sources, null, {
+            maxAgeDays: 7,
+            sourceFetcher: async (source) => ([
+                {
+                    id: 'five-days',
+                    link: 'https://example.com/five-days',
+                    title: 'Five Days Old News',
+                    pubDate: fiveDaysAgo,
+                    isDateUnknown: false,
+                    sourceId: source.id,
+                    source: source.name,
+                    content: '',
+                },
+                {
+                    id: 'ten-days',
+                    link: 'https://example.com/ten-days',
+                    title: 'Ten Days Old News',
+                    pubDate: tenDaysAgo,
+                    isDateUnknown: false,
+                    sourceId: source.id,
+                    source: source.name,
+                    content: '',
+                },
+            ]),
+        });
+
+        expect(result.items.map((a) => a.id)).toEqual(['five-days']);
+    });
 });

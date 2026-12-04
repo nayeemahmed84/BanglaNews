@@ -15,6 +15,18 @@ export interface MergedPublicationDate {
 
 export const UNKNOWN_DATE_LABEL = 'তারিখ অজানা';
 export const MAX_AGE_DAYS = 3;
+export const MIN_NEWS_RETENTION_DAYS = 1;
+export const MAX_NEWS_RETENTION_DAYS = 30;
+
+/**
+ * Clamps a user-configured news retention/pull window (in days) into [1, 30],
+ * falling back to `MAX_AGE_DAYS` (3) when invalid or unset.
+ */
+export const normalizeNewsRetentionDays = (value: unknown): number => {
+    const parsed = typeof value === 'number' ? value : Number(value);
+    if (!Number.isFinite(parsed)) return MAX_AGE_DAYS;
+    return Math.min(MAX_NEWS_RETENTION_DAYS, Math.max(MIN_NEWS_RETENTION_DAYS, Math.round(parsed)));
+};
 
 const BANGLA_DIGITS: Record<string, string> = {
     '০': '0', '১': '1', '২': '2', '৩': '3', '৪': '4',
@@ -37,11 +49,35 @@ const BANGLA_MONTHS: Record<string, string> = {
     'জানু': 'Jan', 'ফেব্রু': 'Feb', 'সেপ্টে': 'Sep', 'অক্টো': 'Oct', 'নভে': 'Nov', 'ডিসে': 'Dec'
 };
 
+const RELATIVE_TIME_REGEX =
+    /(\d+)\s*(সেকেন্ড|মিনিট|ঘণ্টা|ঘন্টা|দিন|সপ্তাহ|মাস|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|week|weeks|month|months)\s*(?:আগে|পূর্বে|ago)(?=$|\s|[,.;:|।])/i;
+
+const JUST_NOW_REGEX = /^(?:এইমাত্র|এখনই|just\s*now|moments?\s*ago)$/i;
+const YESTERDAY_REGEX = /^(?:গতকাল|yesterday)$/i;
+
 /**
- * Parses standard ISO/RFC dates as well as Bangla-digit and Bangla-month date strings.
- * Returns a valid Date instance or null if absent/unparseable (never falls back to current time).
+ * Extracts a publication Date from a URL containing `/YYYY/MM/DD/` or `/YYYY-MM-DD/`.
  */
-export const parsePublicationDate = (dateInput: DateInput): Date | null => {
+export const extractDateFromUrl = (rawUrl: string | null | undefined): Date | null => {
+    if (!rawUrl || typeof rawUrl !== 'string') return null;
+    const match = rawUrl.match(/(?:\/|[^\d])(20[1-3]\d)[/-](0[1-9]|1[0-2])[/-](0[1-9]|[12]\d|3[01])(?:\/|[^\d]|$)/);
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const d = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+    if (Number.isNaN(d.getTime())) return null;
+    // Reject dates in the distant future (> 2 days ahead)
+    if (d.getTime() > Date.now() + 2 * 24 * 60 * 60 * 1000) return null;
+    return d;
+};
+
+/**
+ * Parses standard ISO/RFC dates, Bangla-digit and Bangla-month date strings,
+ * and Bangla/English relative time strings (e.g. "৫ মিনিট আগে", "2 hours ago").
+ * Returns a valid Date instance or null if absent/unparseable.
+ */
+export const parsePublicationDate = (dateInput: DateInput, referenceNow: Date = new Date()): Date | null => {
     if (dateInput === null || dateInput === undefined || dateInput === '') {
         return null;
     }
@@ -63,13 +99,53 @@ export const parsePublicationDate = (dateInput: DateInput): Date | null => {
         // Replace Bangla numerals
         s = s.replace(/[০-৯]/g, (m) => BANGLA_DIGITS[m]);
 
+        // Remove common extraneous prefixes
+        s = s
+            .replace(/^Time:\s*/i, '')
+            .replace(/^প্রকাশিত\s*:?\s*/i, '')
+            .replace(/^প্রকাশ\s*:?\s*/i, '')
+            .replace(/^আপডেট\s*:?\s*/i, '')
+            .replace(/^হালনাগাদ\s*:?\s*/i, '')
+            .trim();
+
+        // Check relative Bangla / English time phrases (e.g., "৫ মিনিট আগে", "3 hours ago", "এইমাত্র")
+        if (JUST_NOW_REGEX.test(s)) {
+            return new Date(referenceNow.getTime());
+        }
+        if (YESTERDAY_REGEX.test(s)) {
+            return new Date(referenceNow.getTime() - 24 * 60 * 60 * 1000);
+        }
+        const relMatch = s.match(RELATIVE_TIME_REGEX);
+        if (relMatch) {
+            const amount = Number(relMatch[1]);
+            const unit = relMatch[2].toLowerCase();
+            if (Number.isFinite(amount) && amount >= 0) {
+                let multiplierMs = 0;
+                if (unit.startsWith('sec') || unit === 'সেকেন্ড') multiplierMs = 1000;
+                else if (unit.startsWith('min') || unit === 'মিনিট') multiplierMs = 60 * 1000;
+                else if (unit.startsWith('h') || unit === 'ঘণ্টা' || unit === 'ঘন্টা') multiplierMs = 60 * 60 * 1000;
+                else if (unit.startsWith('day') || unit === 'দিন') multiplierMs = 24 * 60 * 60 * 1000;
+                else if (unit.startsWith('week') || unit === 'সপ্তাহ') multiplierMs = 7 * 24 * 60 * 60 * 1000;
+                else if (unit.startsWith('month') || unit === 'মাস') multiplierMs = 30 * 24 * 60 * 60 * 1000;
+
+                if (multiplierMs > 0) {
+                    return new Date(referenceNow.getTime() - amount * multiplierMs);
+                }
+            }
+        }
+
         // Replace Bangla months
         for (const [bnMonth, enMonth] of Object.entries(BANGLA_MONTHS)) {
             s = s.replace(new RegExp(bnMonth, 'gi'), enMonth);
         }
 
-        // Remove common extraneous prefixes
-        s = s.replace(/^Time:\s*/i, '').replace(/প্রকাশিত:?\s*/i, '').replace(/আপডেট:?\s*/i, '').trim();
+        // Normalize Bangla AM/PM markers and separators
+        s = s
+            .replace(/পূর্বাহ্ণ|সকাল/g, 'AM')
+            .replace(/অপরাহ্ণ|বিকাল|রাত|সন্ধ্যা/g, 'PM')
+            .replace(/\|/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
 
         const d = new Date(s);
         if (!Number.isNaN(d.getTime())) {
@@ -105,7 +181,7 @@ export const isWithinDateRange = (
     now: Date = new Date(),
     maxAgeDays: number = MAX_AGE_DAYS
 ): boolean => {
-    const parsed = parsePublicationDate(dateInput);
+    const parsed = parsePublicationDate(dateInput, now);
     if (!parsed) return false;
     const cutoff = now.getTime() - maxAgeDays * 24 * 60 * 60 * 1000;
     return parsed.getTime() >= cutoff;
@@ -149,32 +225,41 @@ export const mergePublicationDate = (
 };
 
 /**
- * Formats a publication date as a relative Bangla string, or a neutral "date unavailable" label.
+ * Formats a publication date as a relative Bangla string.
+ * If the publication date is unknown/invalid and a `fallbackDate` (such as the article's
+ * scrape/fetch timestamp) is provided, formats that timestamp instead of showing "তারিখ অজানা".
  */
-export const formatPublicationDate = (pubDate: DateInput, isDateUnknown: boolean = false): string => {
-    if (isDateUnknown) return UNKNOWN_DATE_LABEL;
-    const parsed = parsePublicationDate(pubDate);
-    if (!parsed) return UNKNOWN_DATE_LABEL;
+export const formatPublicationDate = (
+    pubDate: DateInput,
+    isDateUnknown: boolean = false,
+    fallbackDate?: DateInput
+): string => {
+    const parsed = !isDateUnknown ? parsePublicationDate(pubDate) : null;
+    const resolved = parsed || (fallbackDate !== undefined ? parsePublicationDate(fallbackDate) : null);
+    if (!resolved) return UNKNOWN_DATE_LABEL;
     try {
-        return formatDistanceToNow(parsed, { addSuffix: true, locale: bn });
+        return formatDistanceToNow(resolved, { addSuffix: true, locale: bn });
     } catch {
         return UNKNOWN_DATE_LABEL;
     }
 };
 
 /**
- * Formats a publication time for compact displays, or returns a neutral "date unavailable" label.
+ * Formats a publication time for compact displays.
+ * If the publication date is unknown/invalid and a `fallbackDate` (such as the article's
+ * scrape/fetch timestamp) is provided, formats that timestamp instead of showing "তারিখ অজানা".
  */
 export const formatPublicationTime = (
     pubDate: DateInput,
     isDateUnknown: boolean = false,
-    locale: string = 'bn-BD'
+    locale: string = 'bn-BD',
+    fallbackDate?: DateInput
 ): string => {
-    if (isDateUnknown) return UNKNOWN_DATE_LABEL;
-    const parsed = parsePublicationDate(pubDate);
-    if (!parsed) return UNKNOWN_DATE_LABEL;
+    const parsed = !isDateUnknown ? parsePublicationDate(pubDate) : null;
+    const resolved = parsed || (fallbackDate !== undefined ? parsePublicationDate(fallbackDate) : null);
+    if (!resolved) return UNKNOWN_DATE_LABEL;
     try {
-        return parsed.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
+        return resolved.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
     } catch {
         return UNKNOWN_DATE_LABEL;
     }

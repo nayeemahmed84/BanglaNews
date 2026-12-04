@@ -74,6 +74,7 @@ export interface AppSettings {
   fontFamily?: string;
   cacheEnabled?: boolean;
   imagePreloading?: boolean;
+  newsRetentionDays?: number;
   customProxyUrl?: string;
   [key: string]: unknown;
 }

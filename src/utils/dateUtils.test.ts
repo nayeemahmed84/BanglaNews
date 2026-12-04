@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
     parsePublicationDate,
+    extractDateFromUrl,
     isWithinDateRange,
     compareByPubDateDesc,
     mergePublicationDate,
@@ -81,5 +82,26 @@ describe('dateUtils publication date handling', () => {
         expect(formatPublicationDate('invalid')).toBe(UNKNOWN_DATE_LABEL);
         expect(formatPublicationTime(null, true)).toBe(UNKNOWN_DATE_LABEL);
         expect(formatPublicationDate(new Date('2026-11-29T12:00:00Z'), false)).not.toBe(UNKNOWN_DATE_LABEL);
+    });
+
+    it('parses Bangla/English relative times, extracts URL dates, and uses fallbackDate when unknown', () => {
+        const refNow = new Date('2026-12-04T12:00:00Z');
+        const bnMins = parsePublicationDate('১৫ মিনিট আগে', refNow);
+        expect(bnMins?.getTime()).toBe(refNow.getTime() - 15 * 60 * 1000);
+
+        const bnHours = parsePublicationDate('৩ ঘণ্টা আগে', refNow);
+        expect(bnHours?.getTime()).toBe(refNow.getTime() - 3 * 60 * 60 * 1000);
+
+        const enHours = parsePublicationDate('2 hours ago', refNow);
+        expect(enHours?.getTime()).toBe(refNow.getTime() - 2 * 60 * 60 * 1000);
+
+        const urlDate = extractDateFromUrl('https://example.com/news/2026/12/04/headline');
+        expect(urlDate?.getUTCFullYear()).toBe(2026);
+        expect(urlDate?.getUTCMonth()).toBe(11);
+        expect(urlDate?.getUTCDate()).toBe(4);
+
+        const fallbackTs = new Date('2026-12-04T11:30:00Z').getTime();
+        expect(formatPublicationDate(null, true, fallbackTs)).not.toBe(UNKNOWN_DATE_LABEL);
+        expect(formatPublicationTime(null, true, 'bn-BD', fallbackTs)).not.toBe(UNKNOWN_DATE_LABEL);
     });
 });

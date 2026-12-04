@@ -1,6 +1,13 @@
 import { analyzeSentiment, getSmartCategory } from '../utils/textAnalysis';
+import { filterAndRankArticles } from '../utils/searchUtils';
+import {
+  isBareUrlOnlyContent,
+  isNonArticleMediaUrl,
+  stripStandaloneMediaUrls,
+} from '../utils/mediaArticleFilter';
 import {
   parsePublicationDate,
+  extractDateFromUrl,
   isWithinDateRange,
   compareByPubDateDesc,
   mergePublicationDate
@@ -36,6 +43,7 @@ export interface FeedFetchOptions {
   probeTimeoutMs?: number;
   fetchImpl?: typeof fetch;
   allowOld?: boolean;
+  maxAgeDays?: number;
 }
 
 export interface DiscoverSourceOptions extends FeedFetchOptions {
@@ -75,10 +83,11 @@ export interface FetchNewsOptions {
   concurrency?: number;
   sourceFetcher?: (
     source: NewsSource,
-    options?: { signal?: AbortSignal; timeoutMs?: number }
+    options?: { signal?: AbortSignal; timeoutMs?: number; maxAgeDays?: number }
   ) => Promise<NewsArticle[]>;
   timeoutMs?: number;
   includeStatus?: boolean;
+  maxAgeDays?: number;
 }
 
 interface ProbedFeedResult extends FeedOption {
@@ -1052,7 +1061,7 @@ const extractImageFromFeedItem = (item: Element, baseUrl?: string | null): strin
 };
 
 // Enhanced content extraction from an RSS/Atom item
-const extractContentFromFeedItem = (item: Element): string => {
+const extractRawContentFromFeedItem = (item: Element): string => {
   const candidates = [
     findChildByLocalNames(item, ['content:encoded', 'encoded']),
     findChildByLocalNames(item, ['content']),
@@ -1068,7 +1077,7 @@ const extractContentFromFeedItem = (item: Element): string => {
     }
   }
 
-  content = decodeBasicEntities(
+  return decodeBasicEntities(
     content
       .replace(/<\/p>/gi, '\n\n')
       .replace(/<br\s*\/?>/gi, '\n')
@@ -1076,8 +1085,11 @@ const extractContentFromFeedItem = (item: Element): string => {
   )
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+};
 
-  return content || 'বিস্তারিত পড়তে মূল সাইটে যান।';
+const extractContentFromFeedItem = (item: Element): string => {
+  const cleaned = stripStandaloneMediaUrls(extractRawContentFromFeedItem(item));
+  return cleaned || 'বিস্তারিত পড়তে মূল সাইটে যান।';
 };
 
 // Extract link cleanly from RSS 2.0, Atom, or HTML-fallback item
@@ -1118,7 +1130,7 @@ const extractLinkFromFeedItem = (item: Element, baseUrl?: string | null): string
 export const parseFeedXml = (
   rawText: string | null | undefined,
   source: SourceLike,
-  options: { allowOld?: boolean } = {}
+  options: { allowOld?: boolean; maxAgeDays?: number } = {}
 ): NewsArticle[] => {
   if (!rawText || (!rawText.includes('<item') && !rawText.includes('<entry'))) {
     return [];
@@ -1153,14 +1165,20 @@ export const parseFeedXml = (
     if (!title) continue;
 
     const link = extractLinkFromFeedItem(item, baseUrl);
+    if (isNonArticleMediaUrl(link)) continue;
 
     const dateEl = findChildByLocalNames(item, ['pubDate', 'published', 'updated', 'dc:date', 'date']);
     const pubDateStr = dateEl?.textContent?.trim() || '';
-    const pubDate = parsePublicationDate(pubDateStr);
+    const pubDate = parsePublicationDate(pubDateStr) || extractDateFromUrl(link);
     const isDateUnknown = !pubDate;
+    const scrapedAt = Date.now();
 
-    // Skip dated items older than MAX_AGE_DAYS unless allowOld is set (used for search).
-    if (!options.allowOld && pubDate && !isWithinDateRange(pubDate)) continue;
+    // Skip dated items older than maxAgeDays (default MAX_AGE_DAYS) unless allowOld is set (used for search).
+    if (!options.allowOld && pubDate && !isWithinDateRange(pubDate, undefined, options.maxAgeDays)) continue;
+
+    // Skip video/bytes items whose entire RSS body is just a bare URL (e.g., chorki.net/v1/bytes/...)
+    const rawContent = extractRawContentFromFeedItem(item);
+    if (isBareUrlOnlyContent(rawContent)) continue;
 
     const image = extractImageFromFeedItem(item, baseUrl);
     const content = extractContentFromFeedItem(item);
@@ -1171,6 +1189,8 @@ export const parseFeedXml = (
       link,
       pubDate,
       isDateUnknown,
+      fetchedAt: scrapedAt,
+      cachedAt: scrapedAt,
       content,
       shortContent: content.substring(0, 150) + '...',
       image,
@@ -1187,7 +1207,11 @@ export const parseFeedXml = (
 };
 
 // Extract headlines from JSON-LD (ItemList / NewsArticle) and Next.js __NEXT_DATA__
-const extractStructuredHomepageItems = (doc: Document, source: SourceLike): NewsArticle[] => {
+const extractStructuredHomepageItems = (
+  doc: Document,
+  source: SourceLike,
+  options: { allowOld?: boolean; maxAgeDays?: number } = {}
+): NewsArticle[] => {
   const items: NewsArticle[] = [];
   const baseUrl = source.homepage;
 
@@ -1200,11 +1224,13 @@ const extractStructuredHomepageItems = (doc: Document, source: SourceLike): News
   ): void => {
     const title = decodeBasicEntities(String(rawTitle || '').replace(/<[^>]*>/g, '')).replace(/\s+/g, ' ').trim();
     const link = typeof rawLink === 'string' ? resolveUrl(rawLink, baseUrl) : null;
-    if (!title || title.length < 15 || !link) return;
+    if (!title || title.length < 15 || !link || isNonArticleMediaUrl(link)) return;
 
     const image = typeof rawImage === 'string' ? resolveUrl(rawImage, baseUrl) : null;
     const cleanImage = image && !isLikelyJunkImageUrl(image) ? image : null;
-    const pubDate = rawDate ? parsePublicationDate(rawDate as string | number | Date) : null;
+    const pubDate = (rawDate ? parsePublicationDate(rawDate as string | number | Date) : null) || extractDateFromUrl(link);
+    if (!options.allowOld && pubDate && !isWithinDateRange(pubDate, undefined, options.maxAgeDays)) return;
+    const scrapedAt = Date.now();
     const snippet = rawDesc ? String(rawDesc).trim().slice(0, 250) : title;
 
     items.push({
@@ -1213,6 +1239,8 @@ const extractStructuredHomepageItems = (doc: Document, source: SourceLike): News
       link,
       pubDate: pubDate || null,
       isDateUnknown: !pubDate,
+      fetchedAt: scrapedAt,
+      cachedAt: scrapedAt,
       content: 'বিস্তারিত দেখতে ক্লিক করুন...',
       shortContent: 'বিস্তারিত দেখতে ক্লিক করুন...',
       image: cleanImage,
@@ -1398,7 +1426,11 @@ const stripAnchorNoiseNodes = (root: Element): void => {
 };
 
 // Parse homepage HTML into normalized news items (exported for unit testing)
-export const parseHomepageHtml = (html: string | null | undefined, source: SourceLike | null | undefined): NewsArticle[] => {
+export const parseHomepageHtml = (
+  html: string | null | undefined,
+  source: SourceLike | null | undefined,
+  options: { allowOld?: boolean; maxAgeDays?: number } = {}
+): NewsArticle[] => {
   if (!html || !source?.homepage) return [];
 
   const parser = new DOMParser();
@@ -1422,7 +1454,7 @@ export const parseHomepageHtml = (html: string | null | undefined, source: Sourc
   };
 
   // 1. Structured homepage data (JSON-LD & __NEXT_DATA__)
-  for (const item of extractStructuredHomepageItems(doc, source)) {
+  for (const item of extractStructuredHomepageItems(doc, source, options)) {
     addItem(item);
   }
 
@@ -1478,7 +1510,7 @@ export const parseHomepageHtml = (html: string | null | undefined, source: Sourc
     try {
       const linkUrl = new URL(link);
       if (linkUrl.pathname === '/' || linkUrl.pathname.length < 3) continue;
-      if (NON_ARTICLE_PATH_REGEX.test(linkUrl.pathname)) continue;
+      if (NON_ARTICLE_PATH_REGEX.test(linkUrl.pathname) || isNonArticleMediaUrl(link)) continue;
     } catch {
       continue;
     }
@@ -1516,9 +1548,17 @@ export const parseHomepageHtml = (html: string | null | undefined, source: Sourc
           extractedDate = parsePublicationDate(dateEl.getAttribute('datetime') || dateEl.textContent);
         }
       }
+      if (!extractedDate) {
+        const relMatch = snippet.match(/[০-৯0-9]+\s*(?:সেকেন্ড|মিনিট|ঘণ্টা|ঘন্টা|দিন|সপ্তাহ|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days)\s*(?:আগে|পূর্বে|ago)/i);
+        if (relMatch) {
+          extractedDate = parsePublicationDate(relMatch[0]);
+        }
+      }
     }
 
-    const pubDate = extractedDate || null;
+    const pubDate = extractedDate || extractDateFromUrl(link) || null;
+    if (!options.allowOld && pubDate && !isWithinDateRange(pubDate, undefined, options.maxAgeDays)) continue;
+    const scrapedAt = Date.now();
 
     addItem({
       id: link,
@@ -1526,6 +1566,8 @@ export const parseHomepageHtml = (html: string | null | undefined, source: Sourc
       link,
       pubDate,
       isDateUnknown: !pubDate,
+      fetchedAt: scrapedAt,
+      cachedAt: scrapedAt,
       content: 'বিস্তারিত দেখতে ক্লিক করুন...',
       shortContent: 'বিস্তারিত দেখতে ক্লিক করুন...',
       image,
@@ -1554,7 +1596,7 @@ const scrapeHomepage = async (source: SourceLike, options: FeedFetchOptions = {}
     const html = await fetchPageHtml(source.homepage, options);
     if (!html) return [];
 
-    const newsItems = parseHomepageHtml(html, source);
+    const newsItems = parseHomepageHtml(html, source, options);
     console.log(`✓ Scraped homepage for ${source.name}: ${newsItems.length} items`);
     return newsItems;
   } catch (err) {
@@ -1619,11 +1661,11 @@ const fetchFromRSS = async (source: SourceLike, options: FeedFetchOptions = {}):
 
     let newsItems: NewsArticle[] = [];
     if (trimmed.startsWith('[')) {
-      newsItems = parseWordPressPostsJson(trimmed, safeSource);
+      newsItems = parseWordPressPostsJson(trimmed, safeSource, options);
     } else if (trimmed.startsWith('{')) {
-      newsItems = parseJsonFeed(trimmed, safeSource);
+      newsItems = parseJsonFeed(trimmed, safeSource, options);
     } else if (/<urlset\b/i.test(trimmed)) {
-      newsItems = parseNewsSitemapXml(trimmed, safeSource);
+      newsItems = parseNewsSitemapXml(trimmed, safeSource, options);
     } else if (trimmed.includes('<item') || trimmed.includes('<entry')) {
       newsItems = parseFeedXml(trimmed, source, options);
     }
@@ -1764,8 +1806,12 @@ const fetchSource = async (source: NewsSource, options: FeedFetchOptions = {}): 
     }
   }
 
-  console.log(`✓ ${source.name}: Total ${uniqueItems.length} unique items (Merged)`);
-  return uniqueItems;
+  const recentItems = options.allowOld
+    ? uniqueItems
+    : uniqueItems.filter((item) => item.isDateUnknown || !item.pubDate || isWithinDateRange(item.pubDate, undefined, options.maxAgeDays));
+
+  console.log(`✓ ${source.name}: Total ${recentItems.length} unique items (Merged)`);
+  return recentItems;
 };
 
 export const fetchNewsWithStatus = async (
@@ -1777,7 +1823,8 @@ export const fetchNewsWithStatus = async (
     signal,
     concurrency = SOURCE_CONCURRENCY_LIMIT,
     sourceFetcher = fetchSource,
-    timeoutMs = REQUEST_TIMEOUT_MS
+    timeoutMs = REQUEST_TIMEOUT_MS,
+    maxAgeDays,
   } = options;
 
   if (signal?.aborted) {
@@ -1816,7 +1863,7 @@ export const fetchNewsWithStatus = async (
       const source = sourcesToFetch[currentIndex];
 
       try {
-        const items = await sourceFetcher(source, { signal, timeoutMs });
+        const items = await sourceFetcher(source, { signal, timeoutMs, maxAgeDays });
         if (signal?.aborted) {
           throw createAbortError();
         }
@@ -1873,6 +1920,9 @@ export const fetchNewsWithStatus = async (
   for (let i = 0; i < total; i++) {
     if (!Array.isArray(itemsByIndex[i])) continue;
     for (const item of itemsByIndex[i]) {
+      if (item && !item.isDateUnknown && item.pubDate && !isWithinDateRange(item.pubDate, undefined, maxAgeDays)) {
+        continue;
+      }
       const canonicalLink = item?.link ? normalizeComparableUrl(item.link.split('?')[0]) : '';
       if (canonicalLink) {
         const existingIdx = seenCanonicalLinks.get(canonicalLink);
@@ -1928,7 +1978,7 @@ export const searchAllSources = async (
   customSources: NewsSource[] | null = null
 ): Promise<NewsArticle[]> => {
   if (!query || String(query).trim().length === 0) return [];
-  const q = String(query).toLowerCase().trim();
+  const trimmedQuery = String(query).trim();
   const sourcesToFetch = customSources || DEFAULT_SOURCES;
 
   const allNews: NewsArticle[] = [];
@@ -1949,18 +1999,9 @@ export const searchAllSources = async (
     await delay(RATE_LIMIT_DELAY);
   }
 
-  const filtered = allNews.filter(item => {
-    try {
-      const text = ((item.title || '') + ' ' + (item.content || '') + ' ' + (item.shortContent || '')).toLowerCase();
-      return text.includes(q);
-    } catch {
-      return false;
-    }
-  });
-
   const seen = new Set<string>();
   const unique: NewsArticle[] = [];
-  for (const it of filtered) {
+  for (const it of allNews) {
     const key = it.link || it.id;
     if (!seen.has(key)) {
       seen.add(key);
@@ -1968,6 +2009,5 @@ export const searchAllSources = async (
     }
   }
 
-  unique.sort(compareByPubDateDesc);
-  return unique;
+  return filterAndRankArticles(unique, trimmedQuery);
 };

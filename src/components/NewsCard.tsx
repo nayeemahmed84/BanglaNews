@@ -205,7 +205,11 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
                     <span className="dot">•</span>
                     <span className="pub-date">
                         <Clock size={12} />
-                        {formatPublicationDate(backfilledDate || pubDate, backfilledDate ? false : isDateUnknown)}
+                        {formatPublicationDate(
+                            backfilledDate || pubDate,
+                            backfilledDate ? false : isDateUnknown,
+                            news.cachedAt ?? news.fetchedAt ?? Date.now()
+                        )}
                     </span>
                     {readTime.label && (
                         <>

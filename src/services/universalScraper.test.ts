@@ -39,6 +39,7 @@ afterEach(() => {
 
 describe('Universal Feed Discovery', () => {
     it('parses JSON Feed 1.1 documents into NewsArticle items', () => {
+        const recentIso = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
         const jsonFeed = JSON.stringify({
             version: 'https://jsonfeed.org/version/1.1',
             title: 'Bangla JSON Feed',
@@ -49,7 +50,7 @@ describe('Universal Feed Discovery', () => {
                     title: 'ঢাকায় মেট্রোরেল চলাচল স্বাভাবিক হয়েছে আজ সকালে',
                     content_html: '<p>রাজধানীর মেট্রোরেল চলাচল পুনরায় শুরু হয়েছে।</p>',
                     image: 'https://testportal.example.com/img/metro.jpg',
-                    date_published: '2026-12-01T10:00:00Z',
+                    date_published: recentIso,
                 },
             ],
         });
@@ -62,11 +63,12 @@ describe('Universal Feed Discovery', () => {
     });
 
     it('parses WordPress REST API posts with embedded featured media', () => {
+        const recentGmt = new Date(Date.now() - 2 * 3600 * 1000).toISOString().replace('Z', '');
         const wpJson = JSON.stringify([
             {
                 id: 101,
                 link: 'https://testportal.example.com/2026/12/cricket-win/',
-                date_gmt: '2026-12-01T08:30:00',
+                date_gmt: recentGmt,
                 title: { rendered: 'বাংলাদেশ ক্রিকেট দলের ঐতিহাসিক জয়' },
                 content: { rendered: '<p>মিরপুরে দুর্দান্ত জয়ে সিরিজ নিশ্চিত করেছে বাংলাদেশ।</p>' },
                 _embedded: {
@@ -83,6 +85,7 @@ describe('Universal Feed Discovery', () => {
     });
 
     it('parses Google News Sitemap XML documents', () => {
+        const recentIso = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
         const sitemapXml = `<?xml version="1.0" encoding="UTF-8"?>
         <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
                 xmlns:news="http://www.google.com/schemas/sitemap-news/0.9"
@@ -90,7 +93,7 @@ describe('Universal Feed Discovery', () => {
             <url>
                 <loc>https://testportal.example.com/national/rain-alert</loc>
                 <news:news>
-                    <news:publication_date>2026-12-01T09:00:00+06:00</news:publication_date>
+                    <news:publication_date>${recentIso}</news:publication_date>
                     <news:title>সারা দেশে ভারী বৃষ্টির পূর্বাভাস আবহাওয়া অফিসের</news:title>
                 </news:news>
                 <image:image>
@@ -227,5 +230,50 @@ describe('Browser Safety, Custom Proxy, ETag 304 & Adaptive Domain Memory', () =
         } finally {
             await teardownTestDatabase();
         }
+    });
+
+    it('drops articles older than 3 days in JSON Feed, WordPress JSON, and News Sitemap parsers', () => {
+        const recentIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        const oldIso = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
+        const source = {
+            id: 'test-src',
+            name: 'Test Portal',
+            color: '#000000',
+            homepage: 'https://portal.example.com',
+            url: 'https://portal.example.com/feed.json',
+        };
+
+        const jsonItems = parseJsonFeed(
+            JSON.stringify({
+                items: [
+                    { url: '/recent', title: 'Recent JSON News Item', date_published: recentIso },
+                    { url: '/old', title: 'Old JSON News Item', date_published: oldIso },
+                ],
+            }),
+            source
+        );
+        expect(jsonItems).toHaveLength(1);
+        expect(jsonItems[0].link).toBe('https://portal.example.com/recent');
+
+        const wpItems = parseWordPressPostsJson(
+            JSON.stringify([
+                { link: 'https://portal.example.com/wp-recent', title: { rendered: 'Recent WP News' }, date_gmt: recentIso.replace('Z', '') },
+                { link: 'https://portal.example.com/wp-old', title: { rendered: 'Old WP News' }, date_gmt: oldIso.replace('Z', '') },
+            ]),
+            source
+        );
+        expect(wpItems).toHaveLength(1);
+        expect(wpItems[0].link).toBe('https://portal.example.com/wp-recent');
+
+        const sitemapItems = parseNewsSitemapXml(
+            `<?xml version="1.0" encoding="UTF-8"?>
+            <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">
+                <url><loc>https://portal.example.com/sm-recent</loc><news:news><news:publication_date>${recentIso}</news:publication_date><news:title>Recent Sitemap News</news:title></news:news></url>
+                <url><loc>https://portal.example.com/sm-old</loc><news:news><news:publication_date>${oldIso}</news:publication_date><news:title>Old Sitemap News</news:title></news:news></url>
+            </urlset>`,
+            source
+        );
+        expect(sitemapItems).toHaveLength(1);
+        expect(sitemapItems[0].link).toBe('https://portal.example.com/sm-recent');
     });
 });

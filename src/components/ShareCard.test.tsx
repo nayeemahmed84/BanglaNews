@@ -103,6 +103,19 @@ describe('ShareCard Studio', () => {
         expect(noImgContainer.querySelector('.pc-tpl-quote')).not.toBeNull();
     });
 
+    it('falls back to scrape/cached timestamp instead of showing unknown date on photo cards', () => {
+        const undatedNews = {
+            ...sampleNews,
+            pubDate: null,
+            isDateUnknown: true,
+            cachedAt: new Date('2026-12-04T12:00:00Z').getTime(),
+        };
+        const { container } = render(<ShareCard news={undatedNews} onClose={() => {}} />);
+        const dateText = container.querySelector('.pc-tv-date')?.textContent || '';
+        expect(dateText).not.toContain('তারিখ অজানা');
+        expect(dateText.length).toBeGreaterThan(4);
+    });
+
     it('switches templates, aspect ratios, and toggles live', () => {
         const { container, getByRole, getByText } = render(
             <ShareCard news={sampleNews} onClose={() => {}} />
@@ -111,6 +124,12 @@ describe('ShareCard Studio', () => {
         // Switch to Editorial Light
         fireEvent.click(getByRole('radio', { name: /সম্পাদকীয়/ }));
         expect(container.querySelector('.pc-tpl-editorial')).not.toBeNull();
+        // No "ফটো কার্ড" pill and source appears only once in the bottom footer (not overlaid on photo)
+        expect(container.querySelector('.pc-editorial-pill')).toBeNull();
+        expect(container.querySelector('.pc-editorial-source-tag')).toBeNull();
+        const editorialFooter = container.querySelector('.pc-editorial-footer');
+        expect(editorialFooter?.textContent).toContain('সংবাদ সূত্র: প্রথম আলো');
+        expect(editorialFooter?.textContent).not.toContain('ফটো কার্ড');
 
         // Switch to Breaking Band
         fireEvent.click(getByRole('radio', { name: /ব্রেকিং/ }));
