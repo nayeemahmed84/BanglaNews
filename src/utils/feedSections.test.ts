@@ -94,4 +94,19 @@ describe('feedSections partitioning and sorting', () => {
     expect(allRead.unread).toEqual([]);
     expect(allRead.read.map(e => e.id)).toEqual(['c1']);
   });
+
+  it('treats cached articles with isRead=true as read even if readIds does not yet contain them', () => {
+    const cachedRead = {
+      id: 'cached-read',
+      primary: { id: 'cached-read', title: 'Cached Read', pubDate: '2026-11-30T12:00:00Z', isRead: true },
+      related: [],
+      count: 1,
+      isCluster: false,
+    };
+    const cachedUnread = makeEntry('cached-unread', '2026-11-30T11:00:00Z');
+
+    const { unread, read } = partitionAndSortFeedEntries([cachedRead, cachedUnread], new Set());
+    expect(unread.map(e => e.id)).toEqual(['cached-unread']);
+    expect(read.map(e => e.id)).toEqual(['cached-read']);
+  });
 });

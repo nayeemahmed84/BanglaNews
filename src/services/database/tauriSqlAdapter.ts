@@ -133,24 +133,31 @@ function formatErrorDetail(err: unknown): string {
 }
 
 async function defaultLoadTauriDatabase(dbUrl: string): Promise<TauriRawDatabase> {
-    const openedDb = await invoke<string>('sqlite_open', { db: dbUrl });
+    await invoke<string>('db_init', {
+        dbName: dbUrl,
+        config: {
+            maxConnections: 1,
+            minConnections: 1,
+            enableWal: true,
+            foreignKeys: true,
+            busyTimeoutMs: 5000,
+        },
+    });
     return {
         execute(query: string, bindValues: SqlValue[] = []) {
-            return invoke<{ rowsAffected?: number; lastInsertId?: number }>('sqlite_execute', {
-                db: openedDb,
-                query,
-                values: bindValues ?? [],
+            return invoke<{ rowsAffected?: number; lastInsertId?: number }>('db_execute', {
+                sql: query,
+                params: bindValues ?? [],
             });
         },
         select(query: string, bindValues: SqlValue[] = []) {
-            return invoke<SqlRow[]>('sqlite_select', {
-                db: openedDb,
-                query,
-                values: bindValues ?? [],
+            return invoke<SqlRow[]>('db_select', {
+                sql: query,
+                params: bindValues ?? [],
             });
         },
         close() {
-            return invoke('sqlite_close', { db: openedDb });
+            return invoke('db_close');
         },
     };
 }

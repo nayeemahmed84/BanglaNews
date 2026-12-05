@@ -1,4 +1,3 @@
-use crate::db::SqliteState;
 use crate::db_commands::PooledDbState;
 use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Row, Sqlite};
@@ -1239,13 +1238,9 @@ async fn search_articles_unicode_fallback(
 }
 
 async fn resolve_pool(
-    sqlite_state: &SqliteState,
     pooled_state: &PooledDbState,
     db_name: &str,
 ) -> Result<Pool<Sqlite>, String> {
-    if let Some(pool) = sqlite_state.get_pool(db_name).await {
-        return Ok(pool);
-    }
     if let Some(pool) = pooled_state.get_pool().await {
         return Ok(pool);
     }
@@ -1456,48 +1451,44 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 #[tauri::command]
 pub async fn search_articles(
-    sqlite_state: State<'_, SqliteState>,
     pooled_state: State<'_, PooledDbState>,
     db_name: String,
     params: SearchParams,
 ) -> Result<SearchResponse, String> {
-    let pool = resolve_pool(&sqlite_state, &pooled_state, &db_name).await?;
+    let pool = resolve_pool(&pooled_state, &db_name).await?;
     search_articles_in_pool(&pool, params).await
 }
 
 #[tauri::command]
 pub async fn get_search_suggestions(
-    sqlite_state: State<'_, SqliteState>,
     pooled_state: State<'_, PooledDbState>,
     db_name: String,
     prefix: String,
     limit: Option<i64>,
 ) -> Result<Vec<String>, String> {
-    let pool = resolve_pool(&sqlite_state, &pooled_state, &db_name).await?;
+    let pool = resolve_pool(&pooled_state, &db_name).await?;
     get_search_suggestions_in_pool(&pool, &prefix, limit).await
 }
 
 #[tauri::command]
 pub async fn save_search_history(
-    sqlite_state: State<'_, SqliteState>,
     pooled_state: State<'_, PooledDbState>,
     db_name: String,
     query: String,
     result_count: i64,
     selected_result_id: Option<String>,
 ) -> Result<(), String> {
-    let pool = resolve_pool(&sqlite_state, &pooled_state, &db_name).await?;
+    let pool = resolve_pool(&pooled_state, &db_name).await?;
     save_search_history_in_pool(&pool, &query, result_count, selected_result_id).await
 }
 
 #[tauri::command]
 pub async fn get_search_history(
-    sqlite_state: State<'_, SqliteState>,
     pooled_state: State<'_, PooledDbState>,
     db_name: String,
     limit: Option<i64>,
 ) -> Result<Vec<SearchHistoryEntry>, String> {
-    let pool = resolve_pool(&sqlite_state, &pooled_state, &db_name).await?;
+    let pool = resolve_pool(&pooled_state, &db_name).await?;
     get_search_history_in_pool(&pool, limit).await
 }
 

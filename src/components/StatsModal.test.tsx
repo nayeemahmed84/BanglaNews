@@ -1,16 +1,7 @@
-import type { ReactNode } from 'react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, fireEvent, cleanup } from '@testing-library/react';
 import StatsModal from './StatsModal';
 import { createEmptyHistory } from '../services/readingHistory';
-
-vi.mock('recharts', () => ({
-    ResponsiveContainer: ({ children }: { children?: ReactNode }) => <div data-testid="chart">{children}</div>,
-    PieChart: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-    Pie: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-    Cell: () => null,
-    Tooltip: () => null
-}));
 
 afterEach(() => {
     cleanup();

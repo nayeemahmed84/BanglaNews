@@ -1,6 +1,6 @@
 {
   "*.{js,jsx,ts,tsx}": [
-    "eslint --fix"
+    "biome lint --write --no-errors-on-unmatched"
   ],
   "*.rs": [
     "rustfmt --edition 2021 --check"

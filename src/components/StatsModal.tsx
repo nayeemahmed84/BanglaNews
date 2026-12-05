@@ -1,5 +1,4 @@
-import { useMemo, useRef } from 'react';
-import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
+import { useMemo, useRef, useState } from 'react';
 import { X, BookOpen, Award, Zap, PieChart as PieIcon, AlertTriangle, RotateCcw } from 'lucide-react';
 import { computeReadingStats, createEmptyHistory } from '../services/readingHistory';
 import { useModalFocusTrap } from '../utils/useModalFocusTrap';
@@ -89,27 +88,7 @@ const StatsModal = ({ isOpen, onClose, readingHistory, historyCorrupted = false,
                     <h3>পছন্দের বিষয়সমূহ</h3>
                     {stats.categoryData.length > 0 ? (
                         <div className="chart-container">
-                            <ResponsiveContainer width="100%" height={250}>
-                                <PieChart>
-                                    <Pie
-                                        data={stats.categoryData}
-                                        cx="50%"
-                                        cy="50%"
-                                        innerRadius={60}
-                                        outerRadius={80}
-                                        paddingAngle={5}
-                                        dataKey="value"
-                                    >
-                                        {stats.categoryData.map((_entry: { name: string; value: number }, index: number) => (
-                                            <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                                        ))}
-                                    </Pie>
-                                    <Tooltip
-                                        formatter={(value, name) => [`${value} টি`, name]}
-                                        contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}
-                                    />
-                                </PieChart>
-                            </ResponsiveContainer>
+                            <CategoryDonutChart data={stats.categoryData} colors={COLORS} />
                             <div className="legend">
                                 {stats.categoryData.map((entry: { name: string; value: number }, index: number) => (
                                     <div key={index} className="legend-item">
@@ -126,6 +105,85 @@ const StatsModal = ({ isOpen, onClose, readingHistory, historyCorrupted = false,
                     )}
                 </div>
             </div>
+        </div>
+    );
+};
+
+interface CategoryDonutChartProps {
+    data: Array<{ name: string; value: number }>;
+    colors: string[];
+}
+
+const CategoryDonutChart = ({ data, colors }: CategoryDonutChartProps) => {
+    const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+    const total = useMemo(() => data.reduce((sum, item) => sum + item.value, 0), [data]);
+
+    const radius = 70;
+    const strokeWidth = 20;
+    const circumference = 2 * Math.PI * radius;
+    const gap = data.length > 1 ? 4 : 0;
+
+    let accumulatedOffset = 0;
+    const slices = data.map((item, idx) => {
+        const fraction = total > 0 ? item.value / total : 0;
+        const segmentLength = Math.max(0, fraction * circumference - gap);
+        const offset = -accumulatedOffset;
+        accumulatedOffset += fraction * circumference;
+        return {
+            ...item,
+            color: colors[idx % colors.length],
+            strokeDasharray: `${segmentLength} ${circumference - segmentLength}`,
+            strokeDashoffset: offset
+        };
+    });
+
+    const activeSlice = hoveredIdx !== null ? slices[hoveredIdx] : null;
+
+    return (
+        <div
+            data-testid="chart"
+            style={{ width: '100%', height: 220, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+        >
+            <svg viewBox="0 0 200 200" width="200" height="200" role="img" aria-label="পছন্দের বিষয়সমূহের চার্ট">
+                <g transform="rotate(-90 100 100)">
+                    {slices.map((slice, idx) => (
+                        <circle
+                            key={slice.name}
+                            cx="100"
+                            cy="100"
+                            r={radius}
+                            fill="transparent"
+                            stroke={slice.color}
+                            strokeWidth={hoveredIdx === idx ? strokeWidth + 4 : strokeWidth}
+                            strokeDasharray={slice.strokeDasharray}
+                            strokeDashoffset={slice.strokeDashoffset}
+                            style={{ cursor: 'pointer', transition: 'stroke-width 0.15s ease' }}
+                            onMouseEnter={() => setHoveredIdx(idx)}
+                            onMouseLeave={() => setHoveredIdx(null)}
+                        >
+                            <title>{`${slice.name}: ${slice.value} টি`}</title>
+                        </circle>
+                    ))}
+                </g>
+                <text
+                    x="100"
+                    y="95"
+                    textAnchor="middle"
+                    fill="currentColor"
+                    style={{ fontSize: '20px', fontWeight: 700 }}
+                >
+                    {activeSlice ? `${activeSlice.value} টি` : `${total}`}
+                </text>
+                <text
+                    x="100"
+                    y="116"
+                    textAnchor="middle"
+                    fill="currentColor"
+                    style={{ fontSize: '12px', opacity: 0.72 }}
+                >
+                    {activeSlice ? activeSlice.name : 'মোট'}
+                </text>
+            </svg>
         </div>
     );
 };

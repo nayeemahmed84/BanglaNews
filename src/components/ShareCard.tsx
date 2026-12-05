@@ -1,6 +1,6 @@
 import React, { useRef, useState, useEffect, useCallback, useMemo } from 'react';
-import html2canvas from 'html2canvas';
-import { saveAs } from 'file-saver';
+import { renderPhotoCardToCanvas } from '../utils/photoCardRenderer';
+import { downloadBlob } from '../utils/downloadBlob';
 import {
     Download,
     Share2,
@@ -329,7 +329,6 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
 
     const modalRef = useRef<HTMLDivElement>(null);
     const previewStageRef = useRef<HTMLDivElement>(null);
-    const exportRef = useRef<HTMLDivElement>(null);
     const statusTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const [template, setTemplate] = useState(image ? 'tv-dark' : 'quote-card');
@@ -569,15 +568,11 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     }, []);
 
     const captureCardBlob = useCallback(async (mimeType: 'image/jpeg' | 'image/png' = 'image/jpeg'): Promise<Blob> => {
-        if (!exportRef.current) {
-            throw new Error('কার্ড এলিমেন্ট পাওয়া যায়নি');
-        }
-
-        if (document.fonts && document.fonts.ready) {
+        if (document.fonts?.ready) {
             await document.fonts.ready;
         }
 
-        // Wait for CORS-safe local data: URL so html2canvas never drops cross-origin photos
+        // Wait for CORS-safe local data: URL so Canvas 2D never taints on cross-origin photos
         let safePhotoUrl = exportImageUrl;
         if (!safePhotoUrl && hasUsableImage && imageDataUrlPromiseRef.current) {
             safePhotoUrl = await Promise.race([
@@ -586,79 +581,29 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
             ]);
         }
 
-        // Pre-decode the resolved data: URL so html2canvas paints it reliably
-        if (safePhotoUrl && safePhotoUrl.startsWith('data:')) {
-            await new Promise<void>((resolve) => {
-                const preload = new window.Image();
-                preload.onload = () => resolve();
-                preload.onerror = () => resolve();
-                preload.src = safePhotoUrl;
-                setTimeout(() => resolve(), 600);
-            });
-        }
-
-        // Ensure brand icon and any inline <img> inside exportRef are decoded
-        const imgs = Array.from(exportRef.current.querySelectorAll('img'));
-        await Promise.all(
-            imgs.map((img) => {
-                if (img.complete && img.naturalWidth > 0) {
-                    return typeof img.decode === 'function' ? img.decode().catch(() => {}) : Promise.resolve();
-                }
-                return new Promise<void>((resolve) => {
-                    img.addEventListener('load', () => resolve(), { once: true });
-                    img.addEventListener('error', () => resolve(), { once: true });
-                    setTimeout(() => resolve(), 400);
-                });
-            })
-        );
-
         const timeoutPromise = new Promise<never>((_, reject) =>
             setTimeout(() => reject(new Error('কার্ড তৈরি করতে সময় বেশি লেগেছে')), 12000)
         );
 
-        const bgColor = template === 'editorial-light' ? '#faf9f6' : '#0b1120';
-        const exportScale = activeRatio.exportScale || 3;
-
-        const canvasPromise = html2canvas(exportRef.current, {
-            scale: exportScale,
-            width: activeRatio.width,
-            height: activeRatio.height,
-            windowWidth: activeRatio.width,
-            windowHeight: activeRatio.height,
-            useCORS: true,
-            allowTaint: false,
-            backgroundColor: bgColor,
-            logging: false,
-            onclone: (clonedDoc) => {
-                if (safePhotoUrl) {
-                    const photoEls = clonedDoc.querySelectorAll('[data-pc-photo="true"]');
-                    photoEls.forEach((el) => {
-                        (el as HTMLElement).style.backgroundImage = `url("${escapeCssUrl(safePhotoUrl)}")`;
-                    });
-                }
-            }
-        });
-
-        const canvas = await Promise.race([canvasPromise, timeoutPromise]);
-
-        // Guarantee exact high-resolution social media pixel dimensions
-        const targetWidth = activeRatio.width * exportScale;
-        const targetHeight = activeRatio.height * exportScale;
-        let outputCanvas: HTMLCanvasElement = canvas;
-        if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
-            const resized = document.createElement('canvas');
-            resized.width = targetWidth;
-            resized.height = targetHeight;
-            const ctx = resized.getContext('2d');
-            if (ctx) {
-                ctx.fillStyle = bgColor;
-                ctx.fillRect(0, 0, targetWidth, targetHeight);
-                ctx.imageSmoothingEnabled = true;
-                ctx.imageSmoothingQuality = 'high';
-                ctx.drawImage(canvas, 0, 0, targetWidth, targetHeight);
-                outputCanvas = resized;
-            }
-        }
+        const outputCanvas = await Promise.race([
+            renderPhotoCardToCanvas({
+                template,
+                ratio: activeRatio,
+                title,
+                imageUrl: safePhotoUrl || image,
+                hasUsableImage,
+                focalId,
+                source,
+                sourceColor,
+                category,
+                formattedDate,
+                highlightEnabled,
+                showCategory,
+                showCta,
+                ctaText: DEFAULT_CTA_TEXT
+            }),
+            timeoutPromise
+        ]);
 
         const quality = mimeType === 'image/jpeg' ? 0.96 : 1.0;
 
@@ -672,7 +617,22 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                 reject(err);
             }
         });
-    }, [activeRatio.exportScale, activeRatio.height, activeRatio.width, exportImageUrl, hasUsableImage, template]);
+    }, [
+        activeRatio,
+        category,
+        exportImageUrl,
+        focalId,
+        formattedDate,
+        hasUsableImage,
+        highlightEnabled,
+        image,
+        showCategory,
+        showCta,
+        source,
+        sourceColor,
+        template,
+        title
+    ]);
 
     const saveBlobToDisk = useCallback(async (blob: Blob) => {
         const filename = `bangla-news-${template}-${ratioId}-${Date.now()}.jpg`;
@@ -693,7 +653,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
             return false;
         }
 
-        saveAs(blob, filename);
+        downloadBlob(blob, filename);
         return true;
     }, [ratioId, template]);
 
@@ -1008,13 +968,6 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                             </button>
                         </div>
                     </div>
-                </div>
-            </div>
-
-            {/* Off-screen unscaled export stage for guaranteed crisp 1080p JPG capture */}
-            <div className="share-card-export-stage" aria-hidden="true">
-                <div ref={exportRef}>
-                    <PhotoCardSurface {...cardProps} />
                 </div>
             </div>
         </div>

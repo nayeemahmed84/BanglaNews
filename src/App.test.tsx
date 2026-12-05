@@ -196,6 +196,7 @@ vi.mock('./components/NewsModal', () => ({
 import App from './App';
 import { getSettings } from './services/database/repositories/preferencesRepository.js';
 import { getFreshCachedArticles } from './services/database/repositories/articlesRepository.js';
+import { fetchNewsWithStatus } from './services/newsService';
 import { recordArticlesReadAsync } from './services/readingHistory';
 
 describe('App Unread and Read sections', () => {
@@ -417,5 +418,57 @@ describe('App Unread and Read sections', () => {
       expect(within(readSection).getByText('ঢাকায় মেট্রোরেল চলাচল সাময়িক বন্ধ ঘোষণা')).toBeTruthy();
       expect(within(readSection).getByText('বাংলাদেশ ক্রিকেট দলের নতুন কোচ নিয়োগ সম্পন্ন')).toBeTruthy();
     });
+  });
+
+  it('never shows cached read articles or disabled-source articles in Unread while initial online sync is still pending', async () => {
+    // Keep online sync pending so we inspect the exact initial startup cache render
+    vi.mocked(fetchNewsWithStatus).mockImplementationOnce(
+      () => new Promise(() => {})
+    );
+
+    vi.mocked(getFreshCachedArticles).mockImplementationOnce(async () => [
+      ...sampleArticles,
+      {
+        id: 'cached-flag-read',
+        title: 'ক্যাশে পঠিত হিসেবে চিহ্নিত খবর',
+        pubDate: '2026-11-30T13:00:00Z',
+        isDateUnknown: false,
+        image: '',
+        source: 'প্রথম আলো',
+        sourceId: 'prothom-alo',
+        sourceColor: '#ed1c24',
+        category: 'Bangladesh',
+        content: 'বিবরণ ৫',
+        link: 'https://example.com/5',
+        isRead: true,
+      },
+      {
+        id: 'disabled-source-item',
+        title: 'নিষ্ক্রিয় উৎসের খবর',
+        pubDate: '2026-11-30T13:30:00Z',
+        isDateUnknown: false,
+        image: '',
+        source: 'অজানা উৎস',
+        sourceId: 'disabled-source',
+        sourceColor: '#666',
+        category: 'Bangladesh',
+        content: 'বিবরণ ৬',
+        link: 'https://example.com/6',
+      },
+    ]);
+
+    render(<App />);
+
+    const unreadSection = await screen.findByRole('region', { name: 'অপঠিত সংবাদ' });
+    const readSection = await screen.findByRole('region', { name: 'পঠিত সংবাদ' });
+
+    expect(within(unreadSection).queryByText('নতুন পঠিত খবর')).toBeNull();
+    expect(within(unreadSection).queryByText('পুরনো পঠিত খবর')).toBeNull();
+    expect(within(unreadSection).queryByText('ক্যাশে পঠিত হিসেবে চিহ্নিত খবর')).toBeNull();
+    expect(within(unreadSection).queryByText('নিষ্ক্রিয় উৎসের খবর')).toBeNull();
+
+    expect(within(readSection).getByText('নতুন পঠিত খবর')).toBeTruthy();
+    expect(within(readSection).getByText('পুরনো পঠিত খবর')).toBeTruthy();
+    expect(within(readSection).getByText('ক্যাশে পঠিত হিসেবে চিহ্নিত খবর')).toBeTruthy();
   });
 });

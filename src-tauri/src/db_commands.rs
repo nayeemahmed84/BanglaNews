@@ -145,3 +145,17 @@ pub async fn db_migration_status(
     let manager = MigrationManager::new(db.pool().clone()).await?;
     manager.status().await
 }
+
+#[tauri::command]
+pub async fn db_close(state: State<'_, PooledDbState>) -> Result<bool, String> {
+    let previous = {
+        let mut guard = state.db.write().await;
+        guard.take()
+    };
+    if let Some(prev) = previous {
+        prev.close().await;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}

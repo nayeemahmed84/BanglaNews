@@ -49,7 +49,9 @@ import {
 } from './services/database/repositories/articlesRepository.js';
 import { scrapeImagesForArticles, pruneImageMemoryCache } from './services/imageScraper';
 import { getOfflineArticles } from './services/offlineStorage';
-import { clusterArticles, findNewlyArrivedRelatedReadArticles } from './utils/storyClustering';
+import { findNewlyArrivedRelatedReadArticles } from './utils/storyClustering';
+import { useClusteredNews, type FeedEntry } from './hooks/useClusteredNews';
+import VirtualizedFeedGrid from './components/VirtualizedFeedGrid';
 import StoryCluster, { type NewsCluster } from './components/StoryCluster';
 import { getTrendingTopics, pruneSummaryMemoryCache } from './utils/textAnalysis';
 import NewsTicker from './components/NewsTicker';
@@ -71,11 +73,6 @@ import {
 import type { AppSettings, NewsArticle, NewsSource, ReadingHistory } from './types';
 import './App.css';
 
-interface FeedEntry extends NewsCluster {
-  id: string;
-  isCluster?: boolean;
-}
-
 interface FailedSourceEntry {
   sourceId?: string;
   sourceName?: string;
@@ -95,7 +92,7 @@ interface SourceStatusEntry {
   fetchMode?: string | null;
 }
 
-// Lazy-loaded user-triggered features (keeps Recharts, html2canvas, Readability, etc. out of the initial bundle)
+// Lazy-loaded user-triggered features (keeps Readability, ShareCard, StatsModal, etc. out of the initial bundle)
 const NewsModal = lazy(() => import('./components/NewsModal'));
 const Settings = lazy(() => import('./components/Settings'));
 const StatsModal = lazy(() => import('./components/StatsModal'));
@@ -388,7 +385,17 @@ function App() {
 
         if (cancelled) return;
 
+        const hydratedBookmarkSet = new Set(hydratedBookmarks);
+        const hydratedReadIds = getReadIdsSet(hydratedHistory.history);
+
         latestSettingsRef.current = hydratedSettings;
+        stateRef.current = {
+          ...stateRef.current,
+          settings: hydratedSettings,
+          bookmarks: hydratedBookmarkSet,
+          readingHistory: hydratedHistory.history,
+          readIds: hydratedReadIds,
+        };
         setSettings(hydratedSettings);
         setSelectedCategory(normalizeCategoryId(hydratedSettings.defaultCategory));
         setAutoRefresh(Boolean(hydratedSettings.autoRefresh));
@@ -397,7 +404,7 @@ function App() {
           document.body.style.fontFamily = hydratedSettings.fontFamily;
         }
         setFollowedTopics(hydratedTopics);
-        setBookmarks(new Set(hydratedBookmarks));
+        setBookmarks(hydratedBookmarkSet);
         setViewMode(hydratedViewMode === 'list' ? 'list' : 'grid');
         interestProfileRef.current = hydratedInterestProfile;
         setInterestProfile(hydratedInterestProfile);
@@ -540,13 +547,25 @@ function App() {
 
     const retentionDays = normalizeNewsRetentionDays(settings.newsRetentionDays);
     const freshnessMs = retentionDays * 24 * 60 * 60 * 1000;
+    const enabledIds = settings.enabledSources || [];
+    const enabledSourcesList = (settings.sources || []).filter(source =>
+      enabledIds.includes(source.id)
+    );
 
     if (showLoading) {
       try {
-        const freshCache = await getFreshCachedArticles({ maxAgeMs: freshnessMs });
+        const rawFreshCache = await getFreshCachedArticles({ maxAgeMs: freshnessMs });
         if (controller.signal.aborted || refreshAbortRef.current !== controller) {
           return;
         }
+
+        const { readIds: hydratedReadIds } = stateRef.current;
+        const freshCache = rawFreshCache
+          .filter((item) => !item.sourceId || enabledIds.includes(item.sourceId))
+          .map((item) => ({
+            ...item,
+            isRead: hydratedReadIds.has(item.id) || Boolean(item.isRead),
+          }));
 
         if (freshCache.length > 0) {
           hasCachedRows = true;
@@ -567,11 +586,6 @@ function App() {
         }
       }
     }
-
-    const enabledIds = settings.enabledSources || [];
-    const enabledSourcesList = (settings.sources || []).filter(source =>
-      enabledIds.includes(source.id)
-    );
 
     try {
       setProgress({ current: 0, total: enabledSourcesList.length });
@@ -834,32 +848,14 @@ function App() {
     }
   }, [searchQuery, selectedCategory, followedTopics.length]);
 
-  // Cluster news if enabled
-  const clusteredNews = useMemo<FeedEntry[]>(() => {
-    let result: FeedEntry[];
-    if (!settings.enableClustering || selectedCategory === 'Offline' || searchQuery) {
-      result = filteredNews.map(n => ({ id: n.id, primary: n, related: [], count: 1, isCluster: false }));
-    } else {
-      result = clusterArticles(filteredNews);
-    }
-
-    // Inject truthful multi-source coverage metadata (no hard-coded publisher verification)
-    return result.map(cluster => {
-      const distinctSources = Array.from(
-        new Set([cluster.primary?.source, ...(cluster.related || []).map(r => r.source)].filter(Boolean))
-      );
-      return {
-        ...cluster,
-        sources: distinctSources,
-        primary: {
-          ...cluster.primary,
-          coverageCount: distinctSources.length,
-          coverageSources: distinctSources,
-          showCoverageBadge: Boolean(settings.showSourceReliability && distinctSources.length > 1)
-        }
-      };
-    });
-  }, [filteredNews, settings.enableClustering, selectedCategory, searchQuery, settings.showSourceReliability]);
+  // Cluster news off the main thread via Web Worker for large feeds
+  const clusteredNews = useClusteredNews(
+    filteredNews,
+    Boolean(settings.enableClustering),
+    selectedCategory,
+    searchQuery,
+    Boolean(settings.showSourceReliability)
+  );
 
   const handleUnreadSortChange = useCallback((mode: UnreadSortMode) => {
     setUnreadSortMode(mode);
@@ -1484,8 +1480,12 @@ function App() {
 
               {displayedUnread.length > 0 ? (
                 <>
-                  <div className={`news-grid view-density-${settings.viewDensity} ${viewMode}-view`}>
-                    {displayedUnread.map((item, index) => {
+                  <VirtualizedFeedGrid
+                    items={displayedUnread}
+                    viewMode={viewMode}
+                    viewDensity={settings.viewDensity || 'comfortable'}
+                    getItemKey={(item) => `unread-${item.id}`}
+                    renderItem={(item, index) => {
                       const itemTs = getValidTimestamp(item.primary);
                       const prevTs = index > 0 ? getValidTimestamp(displayedUnread[index - 1].primary) : null;
                       const isItemOlderThanVisit = itemTs !== null && itemTs < lastVisitTime;
@@ -1493,7 +1493,7 @@ function App() {
                       const showSeparator = unreadSortMode === 'latest' && index > 0 && isItemOlderThanVisit && !prevItemOlder;
 
                       return (
-                        <React.Fragment key={`unread-${item.id}`}>
+                        <>
                           {showSeparator && (
                             <div className="new-separator">
                               <span>আগের খবর</span>
@@ -1532,10 +1532,10 @@ function App() {
                               />
                             </div>
                           )}
-                        </React.Fragment>
+                        </>
                       );
-                    })}
-                  </div>
+                    }}
+                  />
 
                   {hasMoreUnread && (
                     <div className="section-load-more">
@@ -1571,48 +1571,48 @@ function App() {
 
               {displayedRead.length > 0 ? (
                 <>
-                  <div className={`news-grid view-density-${settings.viewDensity} ${viewMode}-view`}>
-                    {displayedRead.map((item, index) => {
+                  <VirtualizedFeedGrid
+                    items={displayedRead}
+                    viewMode={viewMode}
+                    viewDensity={settings.viewDensity || 'comfortable'}
+                    getItemKey={(item) => `read-${item.id}`}
+                    renderItem={(item, index) => {
                       const globalIndex = displayedUnread.length + index;
 
-                      return (
-                        <React.Fragment key={`read-${item.id}`}>
-                          {item.isCluster ? (
-                            <StoryCluster
-                              cluster={item}
-                              isRead={true}
-                              readIds={readIds}
-                              isBookmarked={bookmarks.has(item.primary.id)}
-                              onToggleBookmark={(e) => {
-                                e.stopPropagation();
-                                toggleBookmark(item.primary.id);
-                              }}
-                              onArticleClick={handleCardClick}
-                              onMarkAllRead={handleMarkClusterRead}
-                            />
-                          ) : (
-                            <div
-                              onClick={() => { setFocusedIndex(globalIndex); handleCardClick(item.primary); }}
-                              style={{ cursor: 'pointer' }}
-                              className={focusedIndex === globalIndex ? 'keyboard-focus-wrapper' : ''}
-                            >
-                              <NewsCard
-                                news={item.primary}
-                                isRead={true}
-                                isBookmarked={bookmarks.has(item.primary.id)}
-                                isFocused={focusedIndex === globalIndex}
-                                onToggleBookmark={(e) => {
-                                  e.stopPropagation();
-                                  toggleBookmark(item.primary.id);
-                                }}
-                                onMarkAsRead={() => handleMarkArticleRead(item.primary)}
-                              />
-                            </div>
-                          )}
-                        </React.Fragment>
+                      return item.isCluster ? (
+                        <StoryCluster
+                          cluster={item}
+                          isRead={true}
+                          readIds={readIds}
+                          isBookmarked={bookmarks.has(item.primary.id)}
+                          onToggleBookmark={(e) => {
+                            e.stopPropagation();
+                            toggleBookmark(item.primary.id);
+                          }}
+                          onArticleClick={handleCardClick}
+                          onMarkAllRead={handleMarkClusterRead}
+                        />
+                      ) : (
+                        <div
+                          onClick={() => { setFocusedIndex(globalIndex); handleCardClick(item.primary); }}
+                          style={{ cursor: 'pointer' }}
+                          className={focusedIndex === globalIndex ? 'keyboard-focus-wrapper' : ''}
+                        >
+                          <NewsCard
+                            news={item.primary}
+                            isRead={true}
+                            isBookmarked={bookmarks.has(item.primary.id)}
+                            isFocused={focusedIndex === globalIndex}
+                            onToggleBookmark={(e) => {
+                              e.stopPropagation();
+                              toggleBookmark(item.primary.id);
+                            }}
+                            onMarkAsRead={() => handleMarkArticleRead(item.primary)}
+                          />
+                        </div>
                       );
-                    })}
-                  </div>
+                    }}
+                  />
 
                   {hasMoreRead && (
                     <div className="section-load-more">

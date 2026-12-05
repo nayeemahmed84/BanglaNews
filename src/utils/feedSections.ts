@@ -80,16 +80,27 @@ export function partitionAndSortFeedEntries<T extends FeedEntry>(
   const unread: T[] = [];
   const read: T[] = [];
 
+  const isArticleRead = (article: FeedArticleLike | null | undefined): boolean =>
+    Boolean(
+      article &&
+        ((article.id !== undefined && article.id !== null && readSet.has(article.id)) ||
+          article.isRead === true)
+    );
+
   for (const entry of list) {
     const articles = getEntryArticles(entry);
-    const ids = articles
-      .map((article) => article?.id)
-      .filter((id): id is string => id !== undefined && id !== null);
+    const validArticles = articles.filter(
+      (article): article is FeedArticleLike =>
+        Boolean(article && article.id !== undefined && article.id !== null)
+    );
 
     const isEntryRead =
-      ids.length > 0
-        ? ids.every((id) => readSet.has(id))
-        : entry?.id !== undefined && entry?.id !== null && readSet.has(entry.id);
+      validArticles.length > 0
+        ? validArticles.every((article) => isArticleRead(article))
+        : Boolean(
+            (entry?.id !== undefined && entry?.id !== null && readSet.has(entry.id)) ||
+              ('isRead' in (entry || {}) && (entry as FeedArticleLike).isRead === true)
+          );
 
     if (isEntryRead) {
       read.push(entry);

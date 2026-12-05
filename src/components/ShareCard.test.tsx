@@ -12,7 +12,7 @@ const mockCanvasToBlob = vi.fn((cb: (blob: Blob | null) => void, type = 'image/j
     cb(new Blob(['jpg-bytes'], { type }));
 });
 
-const mockHtml2Canvas = vi.fn((..._args: unknown[]) =>
+const mockRenderPhotoCardToCanvas = vi.fn((..._args: unknown[]) =>
     Promise.resolve({
         width: 2160,
         height: 2160,
@@ -20,13 +20,13 @@ const mockHtml2Canvas = vi.fn((..._args: unknown[]) =>
     })
 );
 
-vi.mock('html2canvas', () => ({
-    default: (...args: unknown[]) => mockHtml2Canvas(...args)
+vi.mock('../utils/photoCardRenderer', () => ({
+    renderPhotoCardToCanvas: (...args: unknown[]) => mockRenderPhotoCardToCanvas(...args)
 }));
 
-const mockSaveAs = vi.fn();
-vi.mock('file-saver', () => ({
-    saveAs: (...args: unknown[]) => mockSaveAs(...args)
+const mockDownloadBlob = vi.fn();
+vi.mock('../utils/downloadBlob', () => ({
+    downloadBlob: (...args: unknown[]) => mockDownloadBlob(...args)
 }));
 
 const sampleNews = {
@@ -42,8 +42,8 @@ const sampleNews = {
 };
 
 beforeEach(() => {
-    mockHtml2Canvas.mockClear();
-    mockSaveAs.mockClear();
+    mockRenderPhotoCardToCanvas.mockClear();
+    mockDownloadBlob.mockClear();
     mockCanvasToBlob.mockClear();
 });
 
@@ -144,7 +144,7 @@ describe('ShareCard Studio', () => {
         expect(container.querySelector('.pc-headline-highlight')).toBeNull();
     });
 
-    it('exports crisp fixed-size 1080p JPG via html2canvas on download', async () => {
+    it('exports crisp fixed-size 1080p JPG via native Canvas 2D renderer on download', async () => {
         const { getByRole, findByText } = render(
             <ShareCard news={sampleNews} onClose={() => {}} />
         );
@@ -153,18 +153,18 @@ describe('ShareCard Studio', () => {
 
         await waitFor(
             () => {
-                expect(mockHtml2Canvas).toHaveBeenCalledTimes(1);
-                expect(mockSaveAs).toHaveBeenCalledTimes(1);
+                expect(mockRenderPhotoCardToCanvas).toHaveBeenCalledTimes(1);
+                expect(mockDownloadBlob).toHaveBeenCalledTimes(1);
             },
             { timeout: 2500 }
         );
 
-        const [, options] = mockHtml2Canvas.mock.calls[0] as [unknown, { scale?: number; width?: number; height?: number }];
-        expect(options.scale).toBe(4);
-        expect(options.width).toBe(540);
-        expect(options.height).toBe(540);
+        const [options] = mockRenderPhotoCardToCanvas.mock.calls[0] as [{ ratio?: { exportScale?: number; width?: number; height?: number } }];
+        expect(options.ratio?.exportScale).toBe(4);
+        expect(options.ratio?.width).toBe(540);
+        expect(options.ratio?.height).toBe(540);
         expect(mockCanvasToBlob).toHaveBeenCalledWith(expect.any(Function), 'image/jpeg', 0.96);
-        const [, savedFilename] = mockSaveAs.mock.calls[0] as [Blob, string];
+        const [, savedFilename] = mockDownloadBlob.mock.calls[0] as [Blob, string];
         expect(savedFilename).toMatch(/\.jpg$/);
 
         expect(await findByText(/সফলভাবে সংরক্ষণ করা হয়েছে/)).not.toBeNull();

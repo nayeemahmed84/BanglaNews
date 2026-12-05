@@ -3,7 +3,6 @@ import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import { visualizer } from 'rollup-plugin-visualizer';
 import path from 'node:path';
-import { copyFileSync, mkdirSync, existsSync } from 'node:fs';
 
 // https://vite.dev/config/
 export default defineConfig({
@@ -85,19 +84,6 @@ export default defineConfig({
         enabled: false,
       },
     }),
-    {
-      name: 'copy-locales',
-      writeBundle() {
-        const locales = ['bn', 'en'];
-        for (const lng of locales) {
-          const srcFile = path.resolve(import.meta.dirname, `src/i18n/locales/${lng}.json`);
-          if (!existsSync(srcFile)) continue;
-          const destDir = path.resolve(import.meta.dirname, `dist/locales/${lng}`);
-          mkdirSync(destDir, { recursive: true });
-          copyFileSync(srcFile, path.join(destDir, 'common.json'));
-        }
-      },
-    },
   ],
   build: {
     target: 'es2022',
@@ -110,11 +96,8 @@ export default defineConfig({
           if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('\\react\\') || id.includes('\\react-dom\\')) {
             return 'vendor-react';
           }
-          if (id.includes('lucide-react') || id.includes('framer-motion')) {
+          if (id.includes('lucide-react') || id.includes('@tanstack/react-virtual')) {
             return 'vendor-ui';
-          }
-          if (id.includes('recharts')) {
-            return 'vendor-charts';
           }
           if (id.includes('i18next')) {
             return 'vendor-i18n';

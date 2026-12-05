@@ -34,24 +34,18 @@ pub fn run() {
     let updater_manager = updater::UpdaterManager::default();
 
     tauri::Builder::default()
-        .manage(db::SqliteState::default())
         .manage(db_commands::PooledDbState::default())
         .manage(updater_manager)
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_http::init())
-        .plugin(tauri_plugin_sql::Builder::default().build())
         .setup(|app| {
             let manager = app.state::<updater::UpdaterManager>().inner().clone();
             updater::spawn_background_updater(app.handle().clone(), manager);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            db::sqlite_open,
-            db::sqlite_execute,
-            db::sqlite_select,
-            db::sqlite_close,
             db_commands::db_init,
             db_commands::db_execute,
             db_commands::db_select,
@@ -61,6 +55,7 @@ pub fn run() {
             db_commands::db_migrate,
             db_commands::db_rollback,
             db_commands::db_migration_status,
+            db_commands::db_close,
             search::search_articles,
             search::get_search_suggestions,
             search::save_search_history,
