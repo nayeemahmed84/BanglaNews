@@ -7,18 +7,40 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+# Dependencies & build outputs
 node_modules
 dist
 dist-ssr
+coverage
+stats.html
 *.local
-src-tauri/target
+*.tsbuildinfo
+.vitest
 build_output.txt
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+
+# Tauri & Rust
+src-tauri/target
+src-tauri/WixTools
+
+# Local SQLite databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
 .idea
 .DS_Store
+Thumbs.db
+Desktop.ini
 *.suo
 *.ntvs*
 *.njsproj

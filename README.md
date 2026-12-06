@@ -45,14 +45,15 @@ Here is what powers BanglaNews and what each tool does:
 
 | Layer | Technology | What It Does (In Simple Terms) |
 | --- | --- | --- |
-| **UI Framework** | **React 19** + **TypeScript** | Builds the user interface out of reusable components with type safety. |
-| **Build Tool** | **Vite 7** + **vite-plugin-pwa** | Starts the dev server in milliseconds, bundles the app, and adds offline PWA support. |
-| **Desktop Wrapper** | **Tauri v2** (Rust) | Turns the web app into a lightweight native Windows/macOS/Linux app with native HTTP, filesystem, dialog, and SQLite access. |
-| **Database** | **SQLite** (`sqlx` in Rust / `sql.js` WASM in browser) | Stores articles, bookmarks, reading history, offline saves, and settings locally on your device. |
+| **UI Framework** | **React 19** + **TypeScript 7** | Builds the user interface out of reusable components with strict type safety. |
+| **Build Tool** | **Vite 8** + **vite-plugin-pwa** | Starts the dev server in milliseconds, bundles the app, and adds offline PWA support. |
+| **Desktop Wrapper** | **Tauri v2** (Rust) | Turns the web app into a lightweight native Windows/macOS/Linux app with native HTTP, filesystem, dialog, shell, WebView scraping, and SQLite access. |
+| **Database** | **SQLite** (unified `sqlx` 0.9 pool in Rust / `sql.js` WASM in browser) | Stores articles, bookmarks, reading history, offline saves, and settings locally on your device. |
 | **State & i18n** | **Zustand**, **i18next**, **react-i18next** | Manages app state and Bangla/English UI translations. |
-| **Scraping & Parsing** | **@mozilla/readability**, **rss-parser**, **DOMPurify** | Parses RSS feeds, extracts clean article text, and strips unsafe HTML/scripts. |
-| **Visuals & Export** | **Lucide React**, **Recharts**, **Framer Motion**, **html2canvas**, **file-saver** | Renders icons, charts, smooth animations, and exports Photo Cards as 1080p JPG images. |
-| **Testing & Quality** | **Vitest**, **Testing Library**, **ESLint**, **Husky** | Runs automated unit/component tests and checks code quality before commits. |
+| **Scraping & Parsing** | **@mozilla/readability**, native DOM/XML parser, **DOMPurify** | Parses RSS/Atom feeds, extracts clean article text with a self-learning cleaner, and strips unsafe HTML/scripts. |
+| **UI, Performance & Export** | **Lucide React**, **@tanstack/react-virtual**, Web Worker clustering, native Canvas 2D | Renders icons, virtualizes large feeds, offloads clustering to a Web Worker, draws lightweight SVG charts, and exports Photo Cards as 1080p JPG images with crisp Bangla ligatures. |
+| **Testing & Quality** | **Vitest 5**, **Testing Library**, **Biome**, **Husky** | Runs automated unit/component tests, lints and formats TypeScript/TSX rapidly, and checks code quality before commits. |
+| **Observability** | **@sentry/react**, **web-vitals** | Optional error tracking and runtime performance telemetry. |
 
 ---
 
@@ -113,10 +114,13 @@ npm run tauri build
 | `npm run build` | Compiles TypeScript and builds the production web bundle into `dist/`. |
 | `npm run preview` | Serves the built `dist/` folder locally so you can test the production build. |
 | `npm run typecheck` | Runs TypeScript (`tsc --noEmit`) to check for type errors without building. |
-| `npm run lint` | Runs ESLint to find syntax, style, or React hook issues. |
+| `npm run lint` | Runs **Biome** (`biome lint .`) to check the TypeScript/TSX codebase for lint issues. |
+| `npm run lint:fix` | Runs Biome with `--write` to auto-fix lint issues. |
+| `npm run format` | Formats the codebase with Biome (`biome format --write .`). |
 | `npm test` | Runs all unit and component tests using Vitest. |
 | `npm run test:coverage` | Runs tests and generates a code coverage report. |
 | `npm run check-bundle` | Checks that the production JS/CSS bundle sizes stay within budget. |
+| `npm run release` | Runs the release helper script (`scripts/release.mjs`). |
 | `npm run tauri dev` | Launches the Tauri desktop app with hot-reloading. |
 | `npm run tauri build` | Builds the production desktop app and OS installers. |
 
@@ -132,7 +136,9 @@ BanglaNews/
 ├── package.json                    # Project dependencies and npm scripts
 ├── vite.config.ts                  # Vite & PWA build configuration
 ├── tsconfig.json                   # TypeScript compiler settings
-├── dev.bat / build-tauri.bat       # Windows helper scripts for dev & desktop builds
+├── biome.json                      # Biome linter & formatter configuration
+├── dev.bat / build-tauri.bat / build-x64-portable.bat  # Windows helper scripts
+├── scripts/                        # Build-version bumping, bundle budget & release scripts
 │
 ├── public/                         # Static files served as-is
 │   ├── icon.png                    # App logo used in UI and Photo Cards
@@ -152,14 +158,16 @@ BanglaNews/
 │   │   ├── NewsTicker.tsx          # Scrolling breaking-news ticker
 │   │   ├── NewsCard.tsx            # Single article card
 │   │   ├── StoryCluster.tsx        # Grouped multi-source card with "Mark all read" button
+│   │   ├── VirtualizedFeedGrid.tsx # Row-virtualized feed grid (@tanstack/react-virtual)
 │   │   ├── NewsModal.tsx           # Full-article reader modal (clean HTML, offline save, revisions)
-│   │   ├── ShareCard.tsx           # Photo Card Studio (4 templates, 1920x1080 JPG export)
+│   │   ├── ShareCard.tsx           # Photo Card Studio (4 templates, native Canvas 2D JPG export)
 │   │   ├── DailyDigest.tsx         # Daily summary modal (print & share)
 │   │   ├── SearchModal.tsx         # Full-text search modal (press `/`)
 │   │   ├── Settings.tsx            # Settings modal (sources, appearance, backup/restore, OPML)
-│   │   ├── StatsModal.tsx          # Reading statistics & activity heatmap
+│   │   ├── StatsModal.tsx          # Reading statistics, SVG donut chart & activity heatmap
 │   │   ├── TopicManager.tsx        # Follow/unfollow custom topics ("আপনার জন্য")
 │   │   ├── WeatherWidget.tsx       # Weather badge (defaults to Dhaka, opt-in geolocation)
+│   │   ├── UpdateBanner.tsx        # In-app update notification banner
 │   │   ├── KeyboardShortcuts.tsx   # Keyboard shortcuts help modal (press `?`)
 │   │   └── ...                     # ErrorBoundary, ErrorNotifications, OfflineIndicator, etc.
 │   │
@@ -176,36 +184,43 @@ BanglaNews/
 │   │       ├── index.ts            # Picks Tauri SQLite or browser sql.js automatically
 │   │       ├── tauriSqlAdapter.ts  # Connects frontend to Rust SQLite commands
 │   │       ├── sqlJsAdapter.ts     # Runs SQLite in browser via WebAssembly + IndexedDB
-│   │       ├── migrations/         # Numbered SQL schema migration files (001..007)
+│   │       ├── migrations/         # Numbered SQL schema migration files (001..009)
 │   │       └── repositories/       # Clean functions for each table (articles, bookmarks, etc.)
 │   │
 │   ├── utils/                      # Pure helper functions (easy to read & test)
 │   │   ├── storyClustering.ts      # Groups similar Bangla stories from different sources
 │   │   ├── feedSections.ts         # Splits feed into Unread (top) and Read (bottom)
 │   │   ├── photoCardUtils.ts       # Photo Card templates, aspect ratios, headline sizing, image inlining
-│   │   ├── articleCleaner.ts       # Removes ad blocks, related-link spam, and broken nodes
+│   │   ├── photoCardRenderer.ts    # Deterministic HTML5 Canvas 2D Photo Card renderer
+│   │   ├── downloadBlob.ts         # Browser/desktop Blob file download helper
+│   │   ├── articleCleaner.ts       # Multi-signal self-learning article cleaner
 │   │   ├── sanitizeHtml.ts         # DOMPurify wrapper to keep rendered HTML safe
 │   │   ├── categories.ts           # Category definitions and keyword classification
 │   │   ├── dateUtils.ts            # Bangla relative timestamps ("১৬ মিনিট আগে") & date parsing
 │   │   └── opmlUtils.ts            # Import/export RSS source lists in OPML format
 │   │
+│   ├── workers/                    # Web Workers
+│   │   └── clusteringWorker.ts     # Offloads large-feed story clustering off the main thread
+│   │
 │   ├── i18n/                       # Localization setup and translation files (bn.json / en.json)
-│   ├── hooks/                      # Custom React hooks (service worker, translations)
-│   ├── store/                      # Zustand store helpers
+│   ├── hooks/                      # Custom React hooks (useClusteredNews, useAutoUpdater, etc.)
+│   ├── store/                      # Zustand store & synchronous startup hydration
 │   └── types/                      # Shared TypeScript interfaces (NewsArticle, AppSettings, etc.)
 │
 └── src-tauri/                      # Rust desktop backend (Tauri v2)
     ├── Cargo.toml                  # Rust dependencies (tauri, sqlx, tokio, plugins)
     ├── tauri.conf.json             # Window title/size, CSP security policy, bundler config
-    ├── capabilities/default.json   # Allowed desktop permissions (HTTP, SQL, FS, Dialog, Shell)
+    ├── capabilities/default.json   # Allowed desktop permissions (HTTP, FS, Dialog, Shell)
     ├── SECURITY.md                 # Desktop security & permission notes
     └── src/
         ├── main.rs                 # Desktop binary entry point
         ├── lib.rs                  # Registers Tauri plugins & custom Rust commands
-        ├── db.rs / db_pool.rs      # Native SQLite connection & pool management
+        ├── db.rs / db_pool.rs      # Unified native SQLite sqlx pool management
         ├── db_commands.rs          # Rust commands callable from JS (`db_init`, `db_execute`, etc.)
         ├── migrations.rs           # Rust-side SQLite migrations
-        └── search.rs               # Native SQLite FTS5 full-text search commands
+        ├── search.rs               # Native SQLite FTS5 full-text search commands
+        ├── webview_scraper.rs      # Native WebView article scraper for JS-rendered sites
+        └── updater.rs              # Desktop app update checker
 ```
 
 ---
@@ -233,20 +248,20 @@ flowchart LR
    - Every article, bookmark, reading-history record, offline save, and user setting is stored in SQLite using the exact same tables and migrations on both platforms:
      - **Desktop:** Stored in `banglanews.db` inside your OS app-data folder via Rust SQLite.
      - **Browser:** Stored in WebAssembly SQLite (`sql.js`) and saved to browser IndexedDB (`BanglaNews_SQLite`).
-   - Old, unreferenced feed cache rows older than 15 days are pruned automatically in the background while keeping your bookmarks, offline saves, and reading history safe.
+   - Old, unreferenced feed cache rows outside your configured retention window are pruned automatically in the background while keeping your bookmarks, offline saves, and reading history safe.
 
-3. **Clustering & Unread/Read Sections (`storyClustering.ts` + `feedSections.ts`):**
-   - Articles from different newspapers covering the same event are grouped into a single `StoryCluster` card.
-   - `partitionAndSortFeedEntries` puts unread cards in the **অপঠিত সংবাদ (Unread)** section and fully-read cards in **পঠিত সংবাদ (Read)**.
+3. **Clustering & Unread/Read Sections (`storyClustering.ts` + `clusteringWorker.ts` + `feedSections.ts`):**
+   - Articles from different newspapers covering the same event are grouped into a single `StoryCluster` card, with large feeds processed in a dedicated Web Worker (`clusteringWorker.ts`) so the UI stays responsive.
+   - `partitionAndSortFeedEntries` puts unread cards in the **অপঠিত সংবাদ (Unread)** section and fully-read cards in **পঠিত সংবাদ (Read)**, rendered through `VirtualizedFeedGrid.tsx` (`@tanstack/react-virtual`).
    - Clicking **"সব পঠিত করুন"** optimistically updates the UI immediately and persists all articles in the group to SQLite in one transaction.
 
 4. **Reading Full Articles (`articleScraper.ts` + `NewsModal.tsx`):**
-   - When you click a card, `articleScraper.ts` fetches the full web page and runs multiple extraction strategies (Mozilla Readability, 25+ site-specific selectors, JSON-LD, Next.js data, AMP fallback).
+   - When you click a card, `articleScraper.ts` fetches the full web page and runs multiple extraction strategies (Mozilla Readability, 25+ site-specific selectors, JSON-LD, Next.js data, AMP fallback, and desktop WebView scraping).
    - `articleCleaner.ts` removes boilerplate/ads and `sanitizeHtml.ts` (DOMPurify) strips any dangerous scripts before displaying the article.
 
-5. **Photo Card Studio (`ShareCard.tsx` + `photoCardUtils.ts`):**
-   - Remote article images are first converted to CORS-safe local `data:` URLs so `html2canvas` never blanks them.
-   - Cards render off-screen at exact pixel dimensions and export via `html2canvas` at `scale: 2` as high-quality **JPG** (`1920 × 1080` default 16:9, plus `1080 × 1080`, `1080 × 1350`, and `1080 × 1920`).
+5. **Photo Card Studio (`ShareCard.tsx` + `photoCardRenderer.ts` + `photoCardUtils.ts`):**
+   - Remote article images are first converted to CORS-safe local `data:` URLs so the canvas is never tainted.
+   - Cards are rendered deterministically with a native HTML5 Canvas 2D renderer (`photoCardRenderer.ts`) so Bangla conjuncts and ligatures render cleanly at exact pixel dimensions, and exported via `downloadBlob.ts` as high-quality **JPG** (`1920 × 1080` default 16:9, plus `1080 × 1080`, `1080 × 1350`, and `1080 × 1920`).
 
 ---
 
@@ -276,8 +291,8 @@ You don't need to understand every file to make useful changes. Here are the mos
 
 ### 3. Customize Photo Card Templates or Sizes
 - **Aspect ratios & resolutions:** Edit `ASPECT_RATIOS` in `src/utils/photoCardUtils.ts` (export size is `width * 2` × `height * 2`, e.g., `960 × 540` exports as `1920 × 1080 px`).
-- **Card HTML layout & JPG quality:** Edit `src/components/ShareCard.tsx`.
-- **Card visual styling:** Edit `src/components/ShareCard.css`.
+- **Canvas drawing & templates:** Edit `src/utils/photoCardRenderer.ts`.
+- **Studio UI & JPG export controls:** Edit `src/components/ShareCard.tsx` and `src/components/ShareCard.css`.
 
 ### 4. Edit Bangla or English UI Text
 - Open `src/i18n/locales/bn.json` (Bangla) or `src/i18n/locales/en.json` (English).
@@ -291,6 +306,7 @@ You don't need to understand every file to make useful changes. Here are the mos
 After editing code, always run these quick checks:
 ```bash
 npm run typecheck   # Checks for TypeScript mistakes
+npm run lint        # Checks code quality with Biome
 npm test            # Runs all unit & component tests
 npm run build       # Verifies the production build succeeds
 ```
@@ -325,6 +341,15 @@ npm run build       # Verifies the production build succeeds
 
 - **Feeds don't load in web browser mode:**
   Public CORS proxies sometimes rate-limit browser requests. Run `npm run tauri dev` to use Tauri's direct native HTTP client instead.
+- **Tauri error: `Found version mismatched Tauri packages`:**
+  The Rust crate versions in `src-tauri/Cargo.lock` and the `@tauri-apps/*` npm packages in `package.json` must share the same major/minor version. Update both to match and verify with `npx tauri info`:
+  ```bash
+  cargo update --manifest-path src-tauri/Cargo.toml
+  npm install
+  npx tauri info
+  ```
+- **Windows ARM64 build fails with `failed to find tool "clang"` (e.g. while compiling `ring`):**
+  Make sure the Visual Studio Build Tools LLVM ARM64 `bin` folder is on your `PATH`, or run `build-tauri.bat` which configures it automatically.
 - **Tauri error: `Command plugin:dialog|message not allowed by ACL`:**
   Make sure `"dialog:allow-message"` is listed in `src-tauri/capabilities/default.json`, then restart `npm run tauri dev` or rebuild.
 - **Tauri build fails with `couldn't find file .../libsqlite3-sys-.../out/bindgen.rs`:**
