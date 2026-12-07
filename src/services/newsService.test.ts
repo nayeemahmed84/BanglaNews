@@ -281,26 +281,70 @@ describe('discoverSource & testSource enhancements', () => {
         expect(result.articleCount).toBe(2);
     });
 
-    it('falls back to Google News RSS when direct site access is blocked (Cloudflare/403)', async () => {
+    it('falls back to Google News RSS only when article URLs decode to readable publisher pages', async () => {
+        const modernRaw = `\x08\x13\x22\x10AU_yqLReadablePortalToken`;
+        const token = btoa(modernRaw).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
         const googleRss = `<?xml version="1.0" encoding="UTF-8"?>
         <rss version="2.0"><channel><title>Google News</title>
-          <item><title>ব্লকড সাইটের গুরুত্বপূর্ণ খবর - Blocked Portal</title><link>https://news.google.com/articles/1</link><pubDate>${new Date().toUTCString()}</pubDate></item>
+          <item><title>ব্লকড সাইটের গুরুত্বপূর্ণ খবর - Readable Portal</title><link>https://news.google.com/rss/articles/${token}?oc=5</link><pubDate>${new Date().toUTCString()}</pubDate></item>
         </channel></rss>`;
 
-        const fetchImpl = vi.fn(async (reqUrl: string | URL | Request) => {
+        const articleHtml = `<!DOCTYPE html><html><head><title>ব্লকড সাইটের গুরুত্বপূর্ণ খবর</title></head><body><article><p>এটি একটি পূর্ণাঙ্গ সংবাদ প্রতিবেদন যা সফলভাবে লোড হয়েছে। বিস্তারিত খবরে আরও অনেক গুরুত্বপূর্ণ তথ্য রয়েছে যা পাঠকদের জন্য অত্যন্ত উপযোগী।</p></article></body></html>`;
+
+        const fetchImpl = vi.fn(async (reqUrl: string | URL | Request, init?: RequestInit) => {
             const u = decodeURIComponent(String(reqUrl));
             if (u.includes('news.google.com/rss/search')) {
                 return makeResponse(googleRss, 'application/rss+xml');
             }
+            if (u.includes('news.google.com/articles/')) {
+                return makeResponse('<html><c-wiz data-n-a-sg="sig1" data-n-a-ts="1796664464"></c-wiz></html>', 'text/html');
+            }
+            if (u.includes('DotsSplashUi/data/batchexecute') && init?.method === 'POST') {
+                return makeResponse(
+                    `)]}'\n\n[["wrb.fr","Fbv4je","[\\"garturlres\\",\\"https://readableportal.com.bd/news/story-1\\",1]",null,null,null,"generic"]]`,
+                    'application/json'
+                );
+            }
+            if (u.includes('readableportal.com.bd/news/story-1')) {
+                return makeResponse(articleHtml, 'text/html');
+            }
             return makeResponse('<html><title>Just a moment...</title>cf-browser-verification</html>', 'text/html', 403);
         }) as unknown as typeof fetch;
 
-        const result = await discoverSource('blockedportal.com.bd', { fetchImpl });
+        const result = await discoverSource('readableportal.com.bd', { fetchImpl });
 
         expect(result.fetchMode).toBe('google-news');
         expect(result.url).toBeNull();
         expect(result.articleCount).toBe(1);
         expect(result.sampleHeadlines![0]).toBe('ব্লকড সাইটের গুরুত্বপূর্ণ খবর');
+    });
+
+    it('rejects Google News fallback when decoded publisher pages are Cloudflare-blocked', async () => {
+        const modernRaw = `\x08\x13\x22\x10AU_yqLBlockedPortalToken`;
+        const token = btoa(modernRaw).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        const googleRss = `<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>Google News</title>
+          <item><title>ব্লকড সাইটের খবর - Blocked Portal</title><link>https://news.google.com/rss/articles/${token}?oc=5</link><pubDate>${new Date().toUTCString()}</pubDate></item>
+        </channel></rss>`;
+
+        const fetchImpl = vi.fn(async (reqUrl: string | URL | Request, init?: RequestInit) => {
+            const u = decodeURIComponent(String(reqUrl));
+            if (u.includes('news.google.com/rss/search')) {
+                return makeResponse(googleRss, 'application/rss+xml');
+            }
+            if (u.includes('news.google.com/articles/')) {
+                return makeResponse('<html><c-wiz data-n-a-sg="sig1" data-n-a-ts="1796664464"></c-wiz></html>', 'text/html');
+            }
+            if (u.includes('DotsSplashUi/data/batchexecute') && init?.method === 'POST') {
+                return makeResponse(
+                    `)]}'\n\n[["wrb.fr","Fbv4je","[\\"garturlres\\",\\"https://blockedportal.com.bd/news/story-1\\",1]",null,null,null,"generic"]]`,
+                    'application/json'
+                );
+            }
+            return makeResponse('<html><title>Just a moment...</title>cf-browser-verification</html>', 'text/html', 403);
+        }) as unknown as typeof fetch;
+
+        await expect(discoverSource('blockedportal.com.bd', { fetchImpl })).rejects.toThrow();
     });
 
     it('rejects invalid input with a clear Bengali error message', async () => {

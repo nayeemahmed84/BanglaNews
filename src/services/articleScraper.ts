@@ -47,6 +47,7 @@ import {
 import { scrapeRenderedHtml, isTauriDesktop } from './webviewScraper';
 import { logger } from './logger';
 import { isNonArticleMediaUrl } from '../utils/mediaArticleFilter';
+import { isGoogleNewsArticleUrl, resolveGoogleNewsUrl } from './googleNewsResolver';
 
 export { isFooterOrBoilerplate, formatArticleHtmlForReadability };
 
@@ -1775,12 +1776,22 @@ const fetchRenderedReaderHtml = async (url: string, signal?: AbortSignal): Promi
 };
 
 export const scrapeArticle = async (
-    url: string | null | undefined,
+    rawUrl: string | null | undefined,
     sourceId?: string | null,
     options: ScrapeArticleOptions = {}
 ): Promise<ScrapedArticleResult | null> => {
-    if (!url || isNonArticleMediaUrl(url)) return null;
+    if (!rawUrl || isNonArticleMediaUrl(rawUrl)) return null;
     const { signal, fetcher, renderedFetcher } = options;
+
+    let url = rawUrl;
+    if (isGoogleNewsArticleUrl(url)) {
+        const resolved = await resolveGoogleNewsUrl(url, { signal });
+        if (!resolved || isNonArticleMediaUrl(resolved)) {
+            return null;
+        }
+        url = resolved;
+    }
+
     const cacheKey = `${sourceId || ''}::${url}`;
 
     if (!fetcher && inFlightScrapes.has(cacheKey)) {

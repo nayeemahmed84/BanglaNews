@@ -227,6 +227,28 @@
   column-gap: clamp(1.5rem, 2.5vw, 2.5rem);
 }
 
+/* Virtualized rows use CSS Grid so every row spans edge-to-edge matching the virtualizer column count */
+.news-grid.virtualized-row:not(.list-view) {
+  display: grid;
+  column-width: auto;
+  column-count: auto;
+  align-items: start;
+  gap: clamp(1rem, 1.8vw, 1.75rem);
+}
+
+.news-grid.virtualized-row.view-density-compact:not(.list-view) {
+  gap: 1rem;
+}
+
+.news-grid.virtualized-row.view-density-spacious:not(.list-view) {
+  gap: clamp(1.5rem, 2.5vw, 2.5rem);
+}
+
+.news-grid.virtualized-row:not(.list-view) .news-card {
+  display: flex;
+  margin-bottom: 0;
+}
+
 .news-count {
   font-size: 0.82rem;
   font-weight: 600;

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
     isBareUrlOnlyContent,
     isNonArticleMediaUrl,
+    isUnresolvedGoogleNewsUrl,
     isUnscrapableMediaArticle,
     stripStandaloneMediaUrls,
 } from './mediaArticleFilter';
@@ -55,6 +56,27 @@ describe('mediaArticleFilter — filtering unscrapable video/bytes/media-only it
             isUnscrapableMediaArticle({
                 link: 'https://www.prothomalo.com/world/some-story',
                 content: 'ইরানের হরমুজ দ্বীপের সমুদ্রের পানি লাল হওয়ার বৈজ্ঞানিক ব্যাখ্যা।',
+            })
+        ).toBe(false);
+    });
+
+    it('filters unresolved Google News redirect stubs unless full scraped HTML exists', () => {
+        expect(isUnresolvedGoogleNewsUrl('https://news.google.com/rss/articles/CBMiAbc123?oc=5')).toBe(true);
+        expect(isUnresolvedGoogleNewsUrl('https://news.google.com/articles/CBMiAbc123')).toBe(true);
+        expect(isUnresolvedGoogleNewsUrl('https://www.somoynews.tv/news/2026-12-07/story')).toBe(false);
+
+        expect(
+            isUnscrapableMediaArticle({
+                link: 'https://news.google.com/rss/articles/CBMiAbc123?oc=5',
+                content: 'রাতের সময় | রাত ৯টা | ০৭ ডিসেম্বর ২০২৬',
+            })
+        ).toBe(true);
+
+        expect(
+            isUnscrapableMediaArticle({
+                link: 'https://news.google.com/rss/articles/CBMiAbc123?oc=5',
+                content: 'বিস্তারিত',
+                contentHtml: '<p>পূর্ণাঙ্গ সংবাদ প্রতিবেদন এখানে রয়েছে।</p>',
             })
         ).toBe(false);
     });

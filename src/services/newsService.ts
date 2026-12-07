@@ -34,6 +34,10 @@ import {
   fetchWordPressFeed,
   fetchNewsSitemapFeed,
 } from './universalFeedDiscovery';
+import {
+  isGoogleNewsArticleUrl,
+  resolveGoogleNewsUrl,
+} from './googleNewsResolver';
 import type { NewsArticle, NewsSource, FeedOption } from '../types';
 import { logger } from './logger';
 
@@ -1684,7 +1688,13 @@ const fetchFromRSS = async (source: SourceLike, options: FeedFetchOptions = {}):
   }
 };
 
-// Fallback via Google News RSS when a source blocks both direct RSS and homepage scraping (e.g., Cloudflare 403)
+const MAX_GOOGLE_NEWS_ITEMS = 20;
+const GOOGLE_NEWS_RESOLVE_CONCURRENCY = 4;
+
+// Fallback via Google News RSS when a source has no discoverable direct RSS/homepage.
+// Resolves each Google News redirect URL to the real publisher article URL and verifies
+// the publisher actually serves readable HTML; if links cannot be decoded or the publisher
+// blocks scraping (e.g. Cloudflare 403), returns [] rather than showing useless stubs.
 const fetchFromGoogleNewsFallback = async (
   source: SourceLike,
   options: FeedFetchOptions = {}
@@ -1709,19 +1719,100 @@ const fetchFromGoogleNewsFallback = async (
       return [];
     }
 
-    const items = parseFeedXml(text, source, options).map((item) => {
-      // Strip Google News trailing " - Publisher Name" suffix from titles
-      const cleanTitle = item.title.replace(/\s+[-–—|]\s+[^-–—|]{2,40}$/, '').trim() || item.title;
-      return {
-        ...item,
-        title: cleanTitle,
-      };
-    });
+    const rawItems = parseFeedXml(text, source, options).slice(0, MAX_GOOGLE_NEWS_ITEMS);
+    if (rawItems.length === 0) return [];
 
-    if (items.length > 0) {
-      console.log(`✓ ${source.name}: ${items.length} news (Google News RSS fallback)`);
+    // 1. Probe-decode up to the first 3 items to find a real, non-media publisher URL
+    let probeUrl: string | null = null;
+    const preResolved = new Map<number, string | null>();
+    const probeLimit = Math.min(3, rawItems.length);
+    for (let i = 0; i < probeLimit; i++) {
+      if (options.signal?.aborted) throw createAbortError();
+      const rawLink = rawItems[i].link;
+      const resolved = isGoogleNewsArticleUrl(rawLink)
+        ? await resolveGoogleNewsUrl(rawLink, {
+            signal: options.signal,
+            fetchImpl: options.fetchImpl,
+          })
+        : rawLink;
+      preResolved.set(i, resolved);
+      if (resolved && !isGoogleNewsArticleUrl(resolved) && !isNonArticleMediaUrl(resolved)) {
+        probeUrl = resolved;
+        break;
+      }
     }
-    return items;
+
+    if (!probeUrl) {
+      console.warn(`✗ ${source.name}: Google News links could not be decoded to publisher URLs — skipping`);
+      return [];
+    }
+
+    // 2. Verify the destination publisher actually serves readable HTML (not Cloudflare 403 / CAPTCHA)
+    const probeHtml = await fetchResilientText(probeUrl, {
+      signal: options.signal,
+      fetchImpl: options.fetchImpl,
+      timeoutMs: options.probeTimeoutMs || 6500,
+      proxyTimeoutMs: 5500,
+      validate: isValidHtmlPayload,
+      retries: 0,
+    });
+    if (options.signal?.aborted) throw createAbortError();
+
+    if (!probeHtml) {
+      console.warn(`✗ ${source.name}: Decoded publisher URL is blocked/unreadable (${probeUrl}) — skipping Google News fallback`);
+      return [];
+    }
+
+    // 3. Resolve remaining Google News URLs with bounded concurrency, keeping only readable article URLs
+    const resolvedItems: NewsArticle[] = [];
+    let nextIndex = 0;
+    const worker = async () => {
+      while (nextIndex < rawItems.length) {
+        if (options.signal?.aborted) throw createAbortError();
+        const idx = nextIndex++;
+        const item = rawItems[idx];
+        let realUrl: string | null;
+        if (preResolved.has(idx)) {
+          realUrl = preResolved.get(idx) ?? null;
+        } else {
+          realUrl = isGoogleNewsArticleUrl(item.link)
+            ? await resolveGoogleNewsUrl(item.link, {
+                signal: options.signal,
+                fetchImpl: options.fetchImpl,
+              })
+            : item.link;
+        }
+
+        if (!realUrl || isGoogleNewsArticleUrl(realUrl) || isNonArticleMediaUrl(realUrl)) {
+          continue;
+        }
+
+        // Strip Google News trailing " - Publisher Name" suffix from titles
+        const cleanTitle = item.title.replace(/\s+[-–—|]\s+[^-–—|]{2,40}$/, '').trim() || item.title;
+        const cleanImage = item.image && !isLikelyJunkImageUrl(item.image) ? item.image : null;
+
+        resolvedItems.push({
+          ...item,
+          id: realUrl,
+          link: realUrl,
+          title: cleanTitle,
+          content: 'বিস্তারিত দেখতে ক্লিক করুন...',
+          shortContent: 'বিস্তারিত দেখতে ক্লিক করুন...',
+          image: cleanImage,
+        });
+      }
+    };
+
+    const workers = Array.from(
+      { length: Math.min(GOOGLE_NEWS_RESOLVE_CONCURRENCY, rawItems.length) },
+      () => worker()
+    );
+    await Promise.all(workers);
+
+    if (resolvedItems.length > 0) {
+      console.log(`✓ ${source.name}: ${resolvedItems.length} news (Google News RSS resolved to full publisher URLs)`);
+    }
+    return resolvedItems;
   } catch (err) {
     if (isAbortError(err) || options.signal?.aborted) throw createAbortError();
     console.warn(`✗ ${source.name}: Google News fallback failed (${err instanceof Error ? err.message : String(err)})`);

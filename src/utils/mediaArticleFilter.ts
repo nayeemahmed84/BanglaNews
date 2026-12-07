@@ -91,9 +91,31 @@ export interface MediaFilterCandidate {
     contentHtml?: string | null;
 }
 
+const GOOGLE_NEWS_REDIRECT_PATH_REGEX = /^\/(?:rss\/)?(?:articles|read)\//i;
+
+/**
+ * Returns true if the URL is an unresolved Google News redirect wrapper
+ * (`https://news.google.com/rss/articles/...`, `/articles/...`, or `/read/...`)
+ * which only renders a Google News logo and JS redirect shell instead of readable news.
+ */
+export function isUnresolvedGoogleNewsUrl(rawUrl: string | null | undefined): boolean {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return false;
+    try {
+        const parsed = new URL(trimmed);
+        return (
+            parsed.hostname.toLowerCase() === 'news.google.com' &&
+            GOOGLE_NEWS_REDIRECT_PATH_REGEX.test(parsed.pathname)
+        );
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Returns true if an article is an unscrapable video/media-only item
- * (either its URL is a non-article media page, or its content is only a bare URL).
+ * or an unresolved Google News redirect stub without scraped full article HTML.
  */
 export function isUnscrapableMediaArticle(article: MediaFilterCandidate | null | undefined): boolean {
     if (!article) return false;
@@ -105,6 +127,10 @@ export function isUnscrapableMediaArticle(article: MediaFilterCandidate | null |
     const content = (article.content || '').trim();
     const shortContent = (article.shortContent || '').trim();
     const hasHtml = Boolean(article.contentHtml && article.contentHtml.trim().length > 0);
+
+    if (isUnresolvedGoogleNewsUrl(article.link) && !hasHtml) {
+        return true;
+    }
 
     if (!hasHtml && content && isBareUrlOnlyContent(content)) {
         return true;

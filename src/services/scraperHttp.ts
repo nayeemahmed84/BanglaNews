@@ -667,6 +667,8 @@ const JUNK_IMAGE_PATTERNS = [
     /1x1|blank\.(gif|png|jpg)|transparent\.(gif|png)/i,
     /loading\.(gif|svg|png)|spinner/i,
     /\.svg(\?|$)/i,
+    // Generic Google News G-logo returned as og:image on news.google.com redirect shells
+    /lh3\.googleusercontent\.com\/J6_coFbogxhRI9iM864NL_liGXvsQp2AupsKei7z0cNNfDvGUmWUy20nuUhkREQyrpY4bEeIBuc/i,
 ];
 
 export const isLikelyJunkImageUrl = (url: string | null | undefined): boolean => {

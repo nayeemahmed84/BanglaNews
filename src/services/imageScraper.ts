@@ -19,6 +19,7 @@ import {
     isLikelyJunkImageUrl,
     pickBestSrcsetUrl,
 } from './scraperHttp.js';
+import { isGoogleNewsArticleUrl } from './googleNewsResolver.js';
 import type { NewsArticle } from '../types';
 
 export const CACHE_KEY = 'bangla_news_image_cache';
@@ -135,6 +136,10 @@ export const getImageCacheEntry = async (
             // Confirm against SQLite and update last_accessed
             const dbHit = await getImageCacheEntryFromDb(url, { now });
             if (dbHit.hit) {
+                if (dbHit.value && isLikelyJunkImageUrl(dbHit.value)) {
+                    imageMemoryCache.delete(url);
+                    return { hit: false, value: null };
+                }
                 mem.lastAccessed = now;
                 return { hit: true, value: dbHit.value };
             }
@@ -145,6 +150,9 @@ export const getImageCacheEntry = async (
 
     const dbRes = await getImageCacheEntryFromDb(url, { now });
     if (dbRes.hit) {
+        if (dbRes.value && isLikelyJunkImageUrl(dbRes.value)) {
+            return { hit: false, value: null };
+        }
         imageMemoryCache.set(url, {
             value: dbRes.value,
             expiresAt: dbRes.expiresAt ?? now + (dbRes.value ? POSITIVE_TTL_MS : NEGATIVE_TTL_MS),
@@ -279,6 +287,9 @@ export const extractImageFromHtml = (html: string | null | undefined, baseUrl: s
 };
 
 export const scrapeImage = async (url: string, options: ScrapeImageOptions = {}): Promise<string | null> => {
+    if (!url || isGoogleNewsArticleUrl(url)) {
+        return null;
+    }
     const {
         now = Date.now(),
         deferPersist = false,
@@ -332,7 +343,7 @@ export const scrapeImagesForArticles = async (
     const articlesNeedingImages: NewsArticle[] = [];
 
     for (const article of articles) {
-        if (!article.image && article.link) {
+        if (!article.image && article.link && !isGoogleNewsArticleUrl(article.link)) {
             let cached: ImageCacheLookupResult;
             try {
                 cached = await getImageCacheEntry(article.link, now);

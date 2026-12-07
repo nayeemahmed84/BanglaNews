@@ -10,12 +10,12 @@ interface VirtualizedFeedGridProps<T> {
   virtualizeThreshold?: number;
 }
 
-function getColumnCount(width: number, viewMode: string): number {
+function getColumnCount(width: number, viewMode: string, viewDensity: string): number {
   if (viewMode === 'list') return 1;
   if (width < 640) return 1;
-  if (width < 1024) return 2;
-  if (width < 1440) return 3;
-  return 4;
+  const minColWidth = viewDensity === 'compact' ? 280 : viewDensity === 'spacious' ? 380 : 320;
+  const gap = viewDensity === 'compact' ? 16 : viewDensity === 'spacious' ? 32 : 24;
+  return Math.max(1, Math.floor((width + gap) / (minColWidth + gap)));
 }
 
 /**
@@ -51,8 +51,8 @@ export function VirtualizedFeedGrid<T>({
 
   const shouldVirtualize = items.length > virtualizeThreshold && containerWidth > 0;
   const columns = useMemo(
-    () => getColumnCount(containerWidth || 1200, viewMode),
-    [containerWidth, viewMode]
+    () => getColumnCount(containerWidth || 1200, viewMode, viewDensity),
+    [containerWidth, viewMode, viewDensity]
   );
 
   const rowCount = useMemo(
@@ -96,14 +96,17 @@ export function VirtualizedFeedGrid<T>({
             key={virtualRow.key}
             data-index={virtualRow.index}
             ref={rowVirtualizer.measureElement}
-            className={`news-grid view-density-${viewDensity} ${viewMode}-view`}
+            className={`news-grid virtualized-row view-density-${viewDensity} ${viewMode}-view`}
             style={{
               position: 'absolute',
               top: 0,
               left: 0,
               width: '100%',
               transform: `translateY(${virtualRow.start - rowVirtualizer.options.scrollMargin}px)`,
-              paddingBottom: '16px',
+              paddingBottom: viewDensity === 'compact' ? '16px' : viewDensity === 'spacious' ? '28px' : '22px',
+              ...(viewMode !== 'list'
+                ? { gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }
+                : {}),
             }}
           >
             {rowItems.map((item, colIdx) => {
