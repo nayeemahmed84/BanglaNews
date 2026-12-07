@@ -7,13 +7,16 @@
   align-items: center;
   gap: 12px;
   max-width: 440px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: var(--bg-secondary, #ffffff);
+  padding: 13px 16px;
+  border-radius: var(--radius);
+  background: var(--glass-bg-strong);
+  background-image: var(--glass-refraction);
+  backdrop-filter: var(--glass-blur-heavy);
+  -webkit-backdrop-filter: var(--glass-blur-heavy);
   color: var(--text-primary, #1f2937);
-  border: 1px solid var(--border-color, rgba(0, 0, 0, 0.12));
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
-  animation: updateBannerSlideIn 0.25s ease-out;
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow-modal);
+  animation: updateBannerSlideIn 0.28s var(--ease-liquid);
 }
 
 @keyframes updateBannerSlideIn {

@@ -1,17 +1,20 @@
 .header {
     height: var(--header-height);
-    background: rgba(var(--surface-rgb, 255, 255, 255), 0.8);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    border-bottom: 1px solid var(--border);
+    background: var(--glass-bg-chrome);
+    background-image: var(--glass-refraction);
+    backdrop-filter: var(--glass-blur-heavy);
+    -webkit-backdrop-filter: var(--glass-blur-heavy);
+    border-bottom: 1px solid var(--glass-border-subtle);
+    box-shadow: 0 4px 24px -8px rgba(15, 23, 42, 0.08), inset 0 -1px 0 rgba(255, 255, 255, 0.55);
     position: sticky;
     top: 0;
     z-index: 1000;
-    transition: background-color 0.3s ease;
+    transition: background-color 0.35s var(--ease-liquid), box-shadow 0.35s var(--ease-liquid);
 }
 
 [data-theme='dark'] .header {
-    background: rgba(30, 41, 59, 0.8);
+    background: var(--glass-bg-chrome);
+    box-shadow: 0 8px 28px -8px rgba(0, 0, 0, 0.5), inset 0 -1px 0 rgba(255, 255, 255, 0.08);
 }
 
 .header-content {
@@ -29,18 +32,26 @@
 }
 
 .logo-icon {
-    background: var(--primary);
+    background: linear-gradient(145deg, #ff3b43 0%, var(--primary) 55%, #be121a 100%);
     color: white;
     padding: 8px;
-    border-radius: 10px;
+    border-radius: 12px;
     display: flex;
     align-items: center;
     justify-content: center;
+    box-shadow: 0 6px 16px -4px rgba(var(--primary-rgb), 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+    transition: transform 0.25s var(--ease-liquid), box-shadow 0.25s var(--ease-liquid);
+}
+
+.logo-section:hover .logo-icon {
+    transform: translateY(-1px) scale(1.03);
+    box-shadow: 0 8px 20px -4px rgba(var(--primary-rgb), 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.55);
 }
 
 .logo-section h1 {
     font-size: 1.5rem;
     font-weight: 700;
+    letter-spacing: -0.02em;
     color: var(--text-main);
     white-space: nowrap;
 }
@@ -56,29 +67,47 @@
 
 .search-icon {
     position: absolute;
-    left: 12px;
+    left: 14px;
     color: var(--text-muted);
+    pointer-events: none;
+    z-index: 2;
 }
 
 .search-bar input {
     width: 100%;
-    padding: 10px 36px 10px 40px;
-    border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background: var(--background);
+    padding: 10px 38px 10px 42px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--glass-border-subtle);
+    background: var(--glass-bg-subtle);
+    backdrop-filter: var(--glass-blur-pill);
+    -webkit-backdrop-filter: var(--glass-blur-pill);
+    box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.7);
     color: var(--text-main);
     font-size: 0.95rem;
-    transition: all 0.2s ease;
+    transition: all 0.25s var(--ease-liquid);
+}
+
+[data-theme='dark'] .search-bar input {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.search-bar input:hover {
+    background: var(--glass-bg-elevated);
+    border-color: rgba(var(--primary-rgb), 0.25);
 }
 
 .search-bar input:focus {
     outline: none;
-    border-color: var(--primary);
-    box-shadow: 0 0 0 3px rgba(var(--primary-rgb), 0.2);
+    background: var(--glass-bg-strong);
+    border-color: rgba(var(--primary-rgb), 0.65);
+    box-shadow: 0 0 0 4px rgba(var(--primary-rgb), 0.14), 0 8px 20px -6px rgba(var(--primary-rgb), 0.18), var(--glass-specular);
 }
 
 [data-theme='dark'] .search-bar input:focus {
-    box-shadow: 0 0 0 3px rgba(var(--primary-rgb), 0.4);
+    background: rgba(22, 33, 56, 0.88);
+    box-shadow: 0 0 0 4px rgba(var(--primary-rgb), 0.26), 0 8px 24px -6px rgba(0, 0, 0, 0.55), var(--glass-specular);
 }
 
 .header-actions {
@@ -89,33 +118,47 @@
 
 .theme-toggle,
 .settings-btn {
-    padding: 8px;
-    border-radius: 10px;
+    padding: 9px;
+    border-radius: 12px;
     color: var(--text-main);
-    transition: background-color 0.2s ease;
-    border: none;
-    background: transparent;
+    border: 1px solid var(--glass-border-subtle);
+    background: var(--glass-bg-subtle);
+    backdrop-filter: var(--glass-blur-pill);
+    -webkit-backdrop-filter: var(--glass-blur-pill);
+    box-shadow: var(--glass-specular);
     cursor: pointer;
     display: flex;
     align-items: center;
     justify-content: center;
+    transition: all 0.22s var(--ease-liquid);
 }
 
 .theme-toggle:hover,
 .settings-btn:hover {
-    background: var(--border);
+    background: var(--glass-bg-elevated);
+    border-color: rgba(var(--primary-rgb), 0.3);
+    color: var(--primary);
+    transform: translateY(-1px);
+    box-shadow: 0 6px 16px -6px rgba(15, 23, 42, 0.16), var(--glass-specular-strong);
+}
+
+.theme-toggle:active,
+.settings-btn:active {
+    transform: translateY(0) scale(0.96);
 }
 
 [data-theme='dark'] .theme-toggle,
 [data-theme='dark'] .settings-btn {
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.15);
-    color: #ffffff;
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    color: #f8fafc;
 }
 
 [data-theme='dark'] .theme-toggle:hover,
 [data-theme='dark'] .settings-btn:hover {
-    background: var(--border);
+    background: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.24);
+    color: #ffffff;
 }
 
 .clear-search {
@@ -123,25 +166,28 @@
     right: 12px;
     top: 50%;
     transform: translateY(-50%);
-    background: var(--border);
+    background: var(--glass-bg-elevated);
+    border: 1px solid var(--glass-border-subtle);
     color: var(--text-muted);
-    width: 20px;
-    height: 20px;
+    width: 22px;
+    height: 22px;
     border-radius: 50%;
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 5;
+    transition: all 0.2s var(--ease-liquid);
 }
 
 [data-theme='dark'] .clear-search {
-    background: #334155;
+    background: rgba(255, 255, 255, 0.12);
     color: #cbd5e1;
 }
 
 .clear-search:hover {
     color: var(--primary);
-    background: var(--border);
+    background: rgba(var(--primary-rgb), 0.14);
+    border-color: rgba(var(--primary-rgb), 0.3);
 }
 
 .remote-searching {

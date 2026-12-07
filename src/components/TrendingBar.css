@@ -1,7 +1,9 @@
 .trending-bar {
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
-    padding: 12px 0;
+    background: var(--glass-bg-subtle);
+    backdrop-filter: var(--glass-blur-pill);
+    -webkit-backdrop-filter: var(--glass-blur-pill);
+    border-bottom: 1px solid var(--glass-border-subtle);
+    padding: 11px 0;
     margin-bottom: 0;
 }
 
@@ -18,7 +20,7 @@
     gap: 6px;
     font-weight: 700;
     color: var(--primary);
-    font-size: 0.9rem;
+    font-size: 0.88rem;
     white-space: nowrap;
     flex-shrink: 0;
 }
@@ -29,14 +31,11 @@
 
 .trending-tags {
     display: flex;
-    gap: 10px;
+    gap: 8px;
     overflow-x: auto;
-    padding-bottom: 4px;
-    /* for scrollbar spacing if visible */
+    padding-bottom: 2px;
     scrollbar-width: none;
-    /* firefox */
     -ms-overflow-style: none;
-    /* IE */
     mask-image: linear-gradient(to right, black 95%, transparent 100%);
     -webkit-mask-image: linear-gradient(to right, black 95%, transparent 100%);
 }
@@ -49,23 +48,25 @@
     display: flex;
     align-items: center;
     gap: 5px;
-    background: rgba(var(--primary-rgb), 0.08);
-    /* slightly stronger than subtle */
+    background: var(--glass-bg);
     color: var(--text-main);
-    border: none;
-    border-radius: 16px;
-    padding: 6px 14px;
-    font-size: 0.85rem;
+    border: 1px solid var(--glass-border-subtle);
+    box-shadow: var(--glass-specular);
+    border-radius: var(--radius-pill);
+    padding: 5px 14px;
+    font-size: 0.84rem;
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
-    transition: all 0.2s ease;
+    transition: all 0.22s var(--ease-liquid);
 }
 
 .trending-tag:hover {
-    background: var(--primary);
+    background: linear-gradient(135deg, #ff3b43 0%, var(--primary) 100%);
+    border-color: rgba(255, 255, 255, 0.3);
     color: white;
     transform: translateY(-1px);
+    box-shadow: 0 6px 16px -4px rgba(var(--primary-rgb), 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.4);
 }
 
 .trending-tag svg {

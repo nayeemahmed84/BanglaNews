@@ -2,45 +2,42 @@
     display: flex;
     flex-direction: column;
     gap: 0;
-    background: var(--surface);
+    background: var(--glass-bg);
+    background-image: linear-gradient(145deg, rgba(var(--primary-rgb), 0.06) 0%, transparent 45%), var(--glass-refraction);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
     border-radius: var(--radius);
-    border: 1px solid var(--border);
-    border-top: 4px solid var(--primary);
-    /* Premium Accent */
+    border: 1px solid var(--glass-border);
+    border-top: 3px solid var(--primary);
     overflow: hidden;
-    transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    transition: transform 0.35s var(--ease-liquid), box-shadow 0.35s var(--ease-liquid), border-color 0.25s ease;
     break-inside: avoid;
     margin-bottom: clamp(1rem, 1.8vw, 1.75rem);
     width: 100%;
-    /* Layered card effect with multiple shadows */
+    /* Soft layered liquid-glass stack depth */
     box-shadow:
-        0 4px 6px -1px rgba(0, 0, 0, 0.1),
-        0 2px 4px -1px rgba(0, 0, 0, 0.06),
-        4px 4px 0 -1px var(--surface),
-        4px 4px 0 0 var(--border),
-        8px 8px 0 -2px var(--surface),
-        8px 8px 0 -1px var(--border);
-    background: linear-gradient(135deg, rgba(var(--primary-rgb), 0.02), var(--surface));
+        var(--glass-shadow),
+        0 6px 0 -3px rgba(255, 255, 255, 0.42),
+        0 6px 14px -4px rgba(15, 23, 42, 0.1),
+        0 12px 0 -6px rgba(255, 255, 255, 0.28);
 }
 
 [data-theme='dark'] .story-cluster {
     box-shadow:
-        0 10px 15px -3px rgba(0, 0, 0, 0.3),
-        4px 4px 0 -1px var(--surface),
-        4px 4px 0 0 var(--border),
-        8px 8px 0 -2px var(--surface),
-        8px 8px 0 -1px var(--border);
-    background: linear-gradient(135deg, rgba(var(--primary-rgb), 0.05), var(--surface));
+        var(--glass-shadow),
+        0 6px 0 -3px rgba(255, 255, 255, 0.08),
+        0 8px 18px -4px rgba(0, 0, 0, 0.45),
+        0 12px 0 -6px rgba(255, 255, 255, 0.05);
+    background-image: linear-gradient(145deg, rgba(var(--primary-rgb), 0.1) 0%, transparent 48%), var(--glass-refraction);
 }
 
 .story-cluster:hover {
-    transform: translateY(-4px) translateX(-2px);
+    transform: translateY(-5px);
+    border-color: rgba(var(--primary-rgb), 0.45);
     box-shadow:
-        0 20px 25px -5px rgba(0, 0, 0, 0.2),
-        6px 6px 0 -1px var(--surface),
-        6px 6px 0 0 var(--primary),
-        12px 12px 0 -2px var(--surface),
-        12px 12px 0 -1px var(--primary);
+        var(--glass-shadow-hover),
+        0 8px 0 -3px rgba(var(--primary-rgb), 0.18),
+        0 14px 24px -6px rgba(var(--primary-rgb), 0.16);
 }
 
 .story-cluster.all-read {
@@ -53,14 +50,14 @@
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 8px;
-    padding: 8px 12px;
+    padding: 10px 14px;
     background: rgba(var(--primary-rgb), 0.08);
-    border-bottom: 1px solid var(--border);
-    transition: background 0.2s;
+    border-bottom: 1px solid var(--glass-border-subtle);
+    transition: background 0.22s var(--ease-liquid);
 }
 
 .cluster-header:hover {
-    background: rgba(var(--primary-rgb), 0.12);
+    background: rgba(var(--primary-rgb), 0.13);
 }
 
 .cluster-header-toggle {
@@ -172,11 +169,15 @@
     border-radius: 0;
     box-shadow: none;
     background: transparent;
+    background-image: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
 }
 
 .primary-article .news-card:hover {
     transform: none;
     box-shadow: none;
+    background: transparent;
 }
 
 .related-articles {

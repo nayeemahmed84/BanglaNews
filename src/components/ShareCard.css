@@ -4,27 +4,31 @@
 .share-card-overlay {
     position: fixed;
     inset: 0;
-    background: rgba(2, 6, 23, 0.82);
-    backdrop-filter: blur(8px);
+    background: rgba(7, 11, 20, 0.62);
+    backdrop-filter: blur(16px) saturate(140%);
+    -webkit-backdrop-filter: blur(16px) saturate(140%);
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 3000;
     padding: 1rem;
-    animation: fadeIn 0.18s ease-out;
+    animation: fadeIn 0.2s var(--ease-liquid);
 }
 
 .share-card-studio {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 18px;
+    background: var(--glass-bg-strong);
+    background-image: var(--glass-refraction);
+    backdrop-filter: var(--glass-blur-heavy);
+    -webkit-backdrop-filter: var(--glass-blur-heavy);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-lg);
     max-width: 900px;
     width: 100%;
     max-height: 92vh;
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    box-shadow: var(--glass-shadow-modal);
 }
 
 .share-card-header {

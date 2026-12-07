@@ -4,12 +4,15 @@
   right: 20px;
   z-index: 1150;
   max-width: 360px;
-  background: var(--bg-card, #ffffff);
+  background: var(--glass-bg-strong);
+  background-image: var(--glass-refraction);
+  backdrop-filter: var(--glass-blur-heavy);
+  -webkit-backdrop-filter: var(--glass-blur-heavy);
   color: var(--text-primary, #0f172a);
-  border: 1px solid var(--border-color, #e2e8f0);
-  border-radius: 14px;
-  padding: 12px 14px;
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.14);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  padding: 13px 16px;
+  box-shadow: var(--glass-shadow-modal);
 }
 
 .pwa-prompt-content {

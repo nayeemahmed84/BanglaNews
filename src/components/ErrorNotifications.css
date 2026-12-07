@@ -13,23 +13,26 @@
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 12px 14px;
-  border-radius: 12px;
+  padding: 12px 15px;
+  border-radius: 14px;
   color: #ffffff;
   font-size: 0.875rem;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  box-shadow: 0 14px 32px -8px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.32);
 }
 
 .error-notification-toast.error {
-  background: #b91c1c;
+  background: rgba(185, 28, 28, 0.84);
 }
 
 .error-notification-toast.warning {
-  background: #b45309;
+  background: rgba(180, 83, 9, 0.84);
 }
 
 .error-notification-toast.info {
-  background: #0369a1;
+  background: rgba(3, 105, 161, 0.84);
 }
 
 .error-notification-toast .notification-content p {

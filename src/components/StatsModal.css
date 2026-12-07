@@ -4,22 +4,27 @@
     left: 0;
     right: 0;
     bottom: 0;
-    background: rgba(0, 0, 0, 0.7);
+    background: rgba(7, 11, 20, 0.56);
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 1000;
-    backdrop-filter: blur(5px);
+    backdrop-filter: blur(14px) saturate(140%);
+    -webkit-backdrop-filter: blur(14px) saturate(140%);
     padding: 20px;
 }
 
 .stats-modal {
-    background: var(--surface);
+    background: var(--glass-bg-strong);
+    background-image: var(--glass-refraction);
+    backdrop-filter: var(--glass-blur-heavy);
+    -webkit-backdrop-filter: var(--glass-blur-heavy);
+    border: 1px solid var(--glass-border);
     color: var(--text-main);
     width: 100%;
     max-width: 600px;
-    border-radius: 20px;
-    box-shadow: 0 10px 40px rgba(0, 0, 0, 0.3);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--glass-shadow-modal);
     max-height: 90vh;
     overflow-y: auto;
     padding: 2rem;

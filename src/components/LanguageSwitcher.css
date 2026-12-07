@@ -19,19 +19,26 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--border-color, #e2e8f0);
-  background: var(--bg-secondary, #f8fafc);
+  padding: 7px 14px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--glass-border-subtle);
+  background: var(--glass-bg-subtle);
+  box-shadow: var(--glass-specular);
   color: var(--text-primary, #0f172a);
   font-size: 0.875rem;
   cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
+  transition: all 0.2s var(--ease-liquid);
+}
+
+.lang-option-btn:hover {
+  background: var(--glass-bg-elevated);
+  border-color: rgba(var(--primary-rgb), 0.28);
 }
 
 .lang-option-btn.active {
-  background: var(--accent-color, #006a4e);
-  border-color: var(--accent-color, #006a4e);
+  background: linear-gradient(135deg, #059669 0%, var(--accent-color, #006a4e) 100%);
+  border-color: rgba(255, 255, 255, 0.28);
+  box-shadow: 0 6px 16px -4px rgba(0, 106, 78, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.4);
   color: #ffffff;
   font-weight: 600;
 }
