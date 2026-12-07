@@ -321,6 +321,18 @@ describe('Lazy, bounded, SQLite-persisted summary generation (Action 5)', () => 
         expect(resolvedDates[0]).toContain('2026-12-03');
     });
 
+    it('rejects an unrelated body even when scrapedTitle matches articleTitle and body mentions Bangladesh/government', () => {
+        const title = 'রোহিঙ্গা সংকট ও জলবায়ু পরিবর্তন মোকাবেলায় বাংলাদেশের পাশে থাকার আশ্বাস';
+        const unrelatedBody =
+            'রাষ্ট্রপতির সঙ্গে কানাডার গভর্নর জেনারেলের বৈঠক। এবার শতভাগ বাড়ছে বিচার বিভাগীয় কর্মকর্তাদের বেতন। সরকারি কর্মকর্তা-কর্মচারী ও সশস্ত্র বাহিনীর পর এবার বিচার বিভাগীয় কর্মকর্তাদের বেতন বাড়ানোর সিদ্ধান্ত নিয়েছে সরকার। বাংলাদেশ জুডিশিয়াল সার্ভিসের জেলা ও দায়রা জজরা নির্ধারিত মূল বেতন পাবেন ১ লাখ ৫৬ হাজার টাকা।';
+
+        expect(isScrapedContentRelevantToTitle(title, unrelatedBody, `${title} | কালের কণ্ঠ`)).toBe(false);
+
+        const matchingBody =
+            'রোহিঙ্গা সংকট ও জলবায়ু পরিবর্তন মোকাবেলায় বাংলাদেশের পাশে থাকার আশ্বাস দিয়েছেন কানাডার গভর্নর জেনারেল। বৈঠকে রোহিঙ্গা প্রত্যাবাসন নিয়েও আলোচনা হয়।';
+        expect(isScrapedContentRelevantToTitle(title, matchingBody, `${title} | কালের কণ্ঠ`)).toBe(true);
+    });
+
     it('skips meta-filler intros and headline echoes to capture the core why and outcome of the whole article', () => {
         const title = 'ফেসবুক ফিরে পেলেও মন খারাপ ফাহমিদা নবীর';
         const articleBody = [

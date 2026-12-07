@@ -103,12 +103,14 @@ export interface CleanArticleDomOptions {
 }
 
 export interface ExtractArticleOptions {
+    expectedTitle?: string | null;
     learnedHashes?: Set<string> | null;
     learnedProfile?: LearnedCleanerProfile | null;
     recordFingerprints?: boolean;
 }
 
 export interface ScrapeArticleOptions {
+    expectedTitle?: string | null;
     signal?: AbortSignal;
     fetcher?: (url: string, signal?: AbortSignal) => Promise<string | null>;
     renderedFetcher?: (url: string, signal?: AbortSignal) => Promise<string | null>;
@@ -195,6 +197,8 @@ const JUNK_SELECTORS = [
     '.inline-ad', '.ad-slot', '.ad-unit', '.ad-box', '.ad-label', '.ad-banner',
     '.social-share', '.share-buttons', '.share-box',
     '.related-news', '.related-articles', '.more-news', '.most-read',
+    '.next-news', '.next-article', '.infinite-scroll-next', '.load-more-news',
+    '[class*="next-news"]', '[class*="next-article"]', '[class*="related-story"]', '[class*="more-story"]',
     '.comments', '.comment-section', '#disqus_thread', '.author-bio',
     '.breadcrumb', '.breadcrumbs', '.navigation', '.menu', '.navbar',
     '.tags', '.tags-list', '.tag-list', '.post-tags',
@@ -424,12 +428,17 @@ const extractPageMetadata = (doc: Document, baseUrl?: string | null): PageMetada
 };
 
 // Strategy 1: JSON-LD NewsArticle / Article extraction
-export const extractJsonLdArticleBody = (html: string, baseUrl: string | null = null): ExtractedCandidate | null => {
+export const extractJsonLdArticleBody = (
+    html: string,
+    baseUrl: string | null = null,
+    pageTitle: string | null = null
+): ExtractedCandidate | null => {
     try {
         const parser = new DOMParser();
         const doc = parser.parseFromString(html, 'text/html');
         const scripts = doc.querySelectorAll('script[type="application/ld+json"]');
         let best: ExtractedCandidate | null = null;
+        let bestScore = -1;
 
         for (const script of scripts) {
             try {
@@ -452,7 +461,22 @@ export const extractJsonLdArticleBody = (html: string, baseUrl: string | null = 
 
                     if (typeof node.articleBody === 'string' && node.articleBody.trim().length > 100) {
                         const body = node.articleBody.trim();
-                        if (!best || body.length > best.content.length) {
+                        const nodeHeadline =
+                            (typeof node.headline === 'string' ? node.headline : null) ||
+                            (typeof node.name === 'string' ? node.name : null) ||
+                            null;
+                        const relevance = analyzeTitleBodyRelevance(body, pageTitle);
+                        const titleMatchBonus = nodeHeadline && pageTitle
+                            ? computeTitleRelevanceBonus(nodeHeadline, pageTitle)
+                            : 0;
+                        const candidateScore =
+                            computeTitleRelevanceBonus(body, pageTitle) * 2 +
+                            titleMatchBonus +
+                            (relevance.totalTokens >= 3 && !relevance.isRelevant ? -6000 : 0) +
+                            Math.min(body.length, 3000);
+
+                        if (!best || candidateScore > bestScore) {
+                            bestScore = candidateScore;
                             const paragraphs = body
                                 .split(/\n+/)
                                 .map((p) => p.trim())
@@ -487,10 +511,7 @@ export const extractJsonLdArticleBody = (html: string, baseUrl: string | null = 
                                 content: body,
                                 contentHtml: paragraphs,
                                 image: resolvedImg && !isLikelyJunkImageUrl(resolvedImg) ? resolvedImg : null,
-                                title:
-                                    (typeof node.headline === 'string' ? node.headline : null) ||
-                                    (typeof node.name === 'string' ? node.name : null) ||
-                                    null,
+                                title: nodeHeadline,
                                 byline: author,
                             };
                         }
@@ -544,8 +565,10 @@ const extractNextAppRouterArticle = (doc: Document, pageTitle: string | null = n
             if (typeof val === 'string') {
                 const plain = stripTags(val);
                 if (plain.length >= 180 && !isFooterOrBoilerplate(plain)) {
-                    const relevance = computeTitleRelevanceBonus(plain, pageTitle);
-                    const score = relevance * 4 + Math.min(plain.length, 4000);
+                    const relevance = analyzeTitleBodyRelevance(plain, pageTitle);
+                    const relevanceScore = computeTitleRelevanceBonus(plain, pageTitle);
+                    const irrelevantPenalty = relevance.totalTokens >= 3 && !relevance.isRelevant ? -6000 : 0;
+                    const score = relevanceScore * 2 + irrelevantPenalty + Math.min(plain.length, 2500);
                     if (score > bestScore) {
                         bestScore = score;
                         bestHtml = val;
@@ -646,9 +669,11 @@ const extractEmbeddedJsonArticle = (
                 const trimmed = htmlField.trim();
                 const plain = stripTags(trimmed);
                 if (plain.length > 180 && !isFooterOrBoilerplate(plain)) {
+                    const relevance = analyzeTitleBodyRelevance(plain, pageTitle);
                     const bodyRelevance = computeTitleRelevanceBonus(plain, pageTitle);
                     const titleRelevance = nodeTitle ? computeTitleRelevanceBonus(nodeTitle, pageTitle) : 0;
-                    const score = titleRelevance * 6 + bodyRelevance * 4 + Math.min(plain.length, 4000);
+                    const irrelevantPenalty = relevance.totalTokens >= 3 && !relevance.isRelevant ? -6000 : 0;
+                    const score = titleRelevance * 2 + bodyRelevance * 2 + irrelevantPenalty + Math.min(plain.length, 2500);
                     if (score > bestScore) {
                         bestScore = score;
                         bestHtml = trimmed;
@@ -698,7 +723,8 @@ const extractEmbeddedJsonArticle = (
 const extractDomSelectorArticle = (
     html: string,
     url?: string | null,
-    sourceId?: string | null
+    sourceId?: string | null,
+    pageTitle: string | null = null
 ): ExtractedCandidate | null => {
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
@@ -714,6 +740,8 @@ const extractDomSelectorArticle = (
 
     const selectors = getSelectorsForRequest(url, sourceId);
     let bestCandidate: ExtractedCandidate | null = null;
+    let bestScore = -Infinity;
+    let bestIsRelevant = false;
 
     for (const selector of selectors) {
         let elements: NodeListOf<Element>;
@@ -723,7 +751,8 @@ const extractDomSelectorArticle = (
             continue;
         }
 
-        for (const el of elements) {
+        for (let idx = 0; idx < elements.length; idx++) {
+            const el = elements[idx];
             const plain = (el.textContent || '').replace(/\s+/g, ' ').trim();
             if (plain.length < 180) continue;
 
@@ -752,7 +781,24 @@ const extractDomSelectorArticle = (
                 }
             }
 
-            if (!bestCandidate || plain.length > bestCandidate.content.length) {
+            const relevance = analyzeTitleBodyRelevance(plain, pageTitle);
+            const relevanceBonus = computeTitleRelevanceBonus(plain, pageTitle);
+            const irrelevantPenalty = relevance.totalTokens >= 3 && !relevance.isRelevant ? -6000 : 0;
+            // Penalize outer containers wrapping multiple distinct <article> / .newsArticle items (infinite scroll)
+            const nestedArticles = el.querySelectorAll('article, .newsArticle').length;
+            const multiArticlePenalty = nestedArticles > 1 ? nestedArticles * 1800 : 0;
+            // Slight preference for the first matching element (main article before infinite-scroll next articles)
+            const orderPenalty = idx * 120;
+            const score =
+                Math.min(plain.length, 3500) +
+                relevanceBonus -
+                multiArticlePenalty -
+                orderPenalty +
+                irrelevantPenalty;
+
+            if (!bestCandidate || score > bestScore) {
+                bestScore = score;
+                bestIsRelevant = relevance.isRelevant;
                 bestCandidate = {
                     strategy: 'dom-selector',
                     content: plain,
@@ -761,8 +807,8 @@ const extractDomSelectorArticle = (
             }
         }
 
-        // If a high-priority site-specific selector found a substantial article, prefer it
-        if (bestCandidate && bestCandidate.content.length > 400) {
+        // If a high-priority site-specific selector found a substantial AND title-relevant article, prefer it
+        if (bestCandidate && bestCandidate.content.length > 400 && bestIsRelevant) {
             break;
         }
     }
@@ -771,7 +817,11 @@ const extractDomSelectorArticle = (
 };
 
 // Strategy 4: Mozilla Readability on a clean hydrated DOM clone
-const extractReadabilityArticle = async (html: string, url?: string | null): Promise<ExtractedCandidate | null> => {
+const extractReadabilityArticle = async (
+    html: string,
+    url?: string | null,
+    pageTitle: string | null = null
+): Promise<ExtractedCandidate | null> => {
     try {
         const parser = new DOMParser();
         const doc = parser.parseFromString(html, 'text/html');
@@ -796,6 +846,8 @@ const extractReadabilityArticle = async (html: string, url?: string | null): Pro
             '.footer', '#footer', '[role="contentinfo"]', '[role="navigation"]', '[role="complementary"]',
             '.advertisement', '.inline-ad', '.ad-slot', '.ad-unit', '.ad-box', '.ad-label', '.adsbygoogle', '.google-ads', '.outbrain', '.taboola',
             '.related-news', '.social-share', '.jeg_ad', '.jeg_ad_section',
+            '.next-news', '.next-article', '.infinite-scroll-next', '.load-more-news',
+            '[class*="next-news"]', '[class*="next-article"]', '[class*="related-story"]', '[class*="more-story"]',
             '[data-testid="recommendations"]', '[data-testid="top-stories"]',
             '[data-testid="related-content"]', '[data-component="advertisement"]',
             '.well.well-sm',
@@ -804,6 +856,41 @@ const extractReadabilityArticle = async (html: string, url?: string | null): Pro
             '.article-share-sidebar', '.article-gear-sidebar', '.details-meta',
         ];
         safePreClean.forEach((s) => doc.querySelectorAll(s).forEach((el) => el.remove()));
+
+        // On infinite-scroll / multi-article pages (e.g. Kaler Kantho), Readability can merge
+        // sibling <article> / .newsArticle blocks into a single parent wrapper. Keep only the
+        // primary title-matching article block before invoking Readability.
+        const allArticleNodes = Array.from(doc.querySelectorAll('article, .newsArticle'));
+        const topLevelArticles = allArticleNodes.filter(
+            (el) => !allArticleNodes.some((other) => other !== el && other.contains(el))
+        );
+        if (topLevelArticles.length > 1) {
+            const substantive = topLevelArticles.filter(
+                (el) => (el.textContent || '').replace(/\s+/g, ' ').trim().length >= 140
+            );
+            if (substantive.length > 1) {
+                let primaryEl = substantive[0];
+                let bestScore = -Infinity;
+                substantive.forEach((el, idx) => {
+                    const plain = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                    const rel = analyzeTitleBodyRelevance(plain, pageTitle);
+                    const score =
+                        computeTitleRelevanceBonus(plain, pageTitle) +
+                        (rel.totalTokens >= 3 && !rel.isRelevant ? -6000 : 0) +
+                        Math.min(plain.length, 2500) -
+                        idx * 150;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        primaryEl = el;
+                    }
+                });
+                for (const el of topLevelArticles) {
+                    if (el !== primaryEl) {
+                        el.remove();
+                    }
+                }
+            }
+        }
 
         const { Readability } = await import('@mozilla/readability');
         if (!Readability) return null;
@@ -830,24 +917,29 @@ const extractReadabilityArticle = async (html: string, url?: string | null): Pro
 };
 
 // Strategy 5: Density-based heuristic container & paragraph cluster extractor
-const extractHeuristicArticle = (html: string, url?: string | null): ExtractedCandidate | null => {
+const extractHeuristicArticle = (
+    html: string,
+    url?: string | null,
+    pageTitle: string | null = null
+): ExtractedCandidate | null => {
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
 
     normalizeDomUrlsAndImages(doc, url);
     JUNK_SELECTORS.forEach((s) => doc.querySelectorAll(s).forEach((el) => el.remove()));
 
-    // Score candidate containers by paragraph text density (penalizing link-heavy nav/sidebars)
+    // Score candidate containers by paragraph text density + title relevance (penalizing link-heavy nav/sidebars & multi-article wrappers)
     const containers = Array.from(doc.querySelectorAll('article, main, section, div'));
     let bestContainer: ExtractedCandidate | null = null;
-    let bestScore = 0;
+    let bestScore = -Infinity;
 
     for (const container of containers) {
         const directParagraphs = Array.from(container.querySelectorAll('p'))
             .filter((p) => (p.textContent || '').trim().length >= 35);
         if (directParagraphs.length < 2) continue;
 
-        const totalText = directParagraphs.reduce((sum, p) => sum + (p.textContent || '').trim().length, 0);
+        const plain = directParagraphs.map((p) => (p.textContent || '').trim()).join('\n\n');
+        const totalText = plain.length;
         if (totalText < 200) continue;
 
         const linkText = Array.from(container.querySelectorAll('a'))
@@ -855,15 +947,25 @@ const extractHeuristicArticle = (html: string, url?: string | null): ExtractedCa
         const linkRatio = linkText / Math.max(totalText, 1);
         if (linkRatio > 0.45) continue;
 
-        // Slight preference for tighter containers (fewer nested divs) so we don't pick <body> wrapper
+        // Slight preference for tighter containers (fewer nested divs) and single-article blocks
         const nestedDivs = container.querySelectorAll('div').length;
-        const score = totalText * (1 - linkRatio) - nestedDivs * 8;
+        const nestedArticles = container.querySelectorAll('article, .newsArticle').length;
+        const multiArticlePenalty = nestedArticles > 1 ? nestedArticles * 1800 : 0;
+        const relevance = analyzeTitleBodyRelevance(plain, pageTitle);
+        const relevanceBonus = computeTitleRelevanceBonus(plain, pageTitle);
+        const irrelevantPenalty = relevance.totalTokens >= 3 && !relevance.isRelevant ? -6000 : 0;
+        const score =
+            Math.min(totalText, 4000) * (1 - linkRatio) -
+            nestedDivs * 8 -
+            multiArticlePenalty +
+            relevanceBonus +
+            irrelevantPenalty;
 
         if (score > bestScore) {
             bestScore = score;
             bestContainer = {
                 strategy: 'heuristic-container',
-                content: directParagraphs.map((p) => (p.textContent || '').trim()).join('\n\n'),
+                content: plain,
                 contentHtml: directParagraphs.map((p) => p.outerHTML).join('\n'),
             };
         }
@@ -894,37 +996,133 @@ const extractHeuristicArticle = (html: string, url?: string | null): ExtractedCa
     return null;
 };
 
-// Compute lightweight keyword overlap between article title and candidate body
-// so real story bodies outscore unrelated sidebars/footers
-const computeTitleRelevanceBonus = (plainText: string | null | undefined, title: string | null | undefined): number => {
-    if (!plainText || !title) return 0;
-    const titleWords = normalizeBanglaText(title)
+// Core grammatical stopwords excluded even for very short titles
+const CORE_TITLE_STOP_WORDS = new Set([
+    'এবং', 'কিন্তু', 'তবে', 'অথবা', 'থেকে', 'জন্য', 'করে', 'করেছে', 'করেছেন', 'হয়ে', 'হয়েছে', 'হয়েছেন',
+    'ছিল', 'ছিলেন', 'হবে', 'হবেন', 'তার', 'তাঁর', 'তাদের', 'এই', 'সেই', 'যার', 'যারা', 'নিয়ে', 'দিয়ে',
+    'সঙ্গে', 'সাথে', 'মধ্যে', 'উপর', 'নিচে', 'দিকে', 'কাছে', 'পর্যন্ত', 'হিসেবে', 'বিষয়ে',
+    'the', 'and', 'for', 'with', 'from', 'that', 'this', 'have', 'has', 'had', 'are', 'was', 'were',
+    'will', 'would', 'could', 'should', 'into', 'over', 'after', 'before', 'about', 'amid', 'under',
+]);
+
+// Ubiquitous news/portal filler words that appear in almost every Bangladeshi news article
+// and should not by themselves make an unrelated article look relevant to a headline
+const UBIQUITOUS_NEWS_WORDS = new Set([
+    ...CORE_TITLE_STOP_WORDS,
+    'বাংলাদেশ', 'বাংলাদেশের', 'বাংলাদেশে', 'সরকার', 'সরকারের', 'সরকারি', 'ঢাকা', 'ঢাকায়', 'ঢাকার',
+    'দেশ', 'দেশের', 'দেশে', 'জাতীয়', 'আন্তর্জাতিক', 'সংবাদ', 'খবর', 'নিউজ', 'প্রতিবেদন', 'অনলাইন',
+    'কালের', 'কণ্ঠ', 'প্রথম', 'আলো', 'ডেইলি', 'স্টার', 'পোস্ট', 'বিডি',
+    'জানান', 'জানালেন', 'জানাল', 'জানিয়েছে', 'জানিয়েছেন', 'বলেন', 'বললেন', 'বলেছে', 'বলেছেন',
+    'থাকার', 'থাকবে', 'থাকছে', 'পাশে', 'এবার', 'নতুন', 'আরও', 'সব', 'বড়', 'বেশি', 'কম',
+    'bangladesh', 'government', 'dhaka', 'news', 'report', 'today', 'latest', 'online', 'says', 'said',
+]);
+
+const extractTitleTokens = (title: string | null | undefined): string[] => {
+    if (!title) return [];
+    const normalized = normalizeBanglaText(title)
         .toLowerCase()
+        // Strip trailing portal suffix like " | কালের কণ্ঠ" or " - Prothom Alo"
+        .replace(/\s*[|–—]\s*[^|–—]{2,40}$/, '')
+        .trim();
+    const rawTokens = normalized
         .split(/[\s,।?!:;\-–—|"'()[\]{}]+/)
         .filter((w) => w.length >= 3);
-    if (titleWords.length === 0) return 0;
-    const uniqueWords = Array.from(new Set(titleWords));
-    const lowerBody = normalizeBanglaText(plainText).toLowerCase();
-    let matches = 0;
-    for (const word of uniqueWords) {
-        if (lowerBody.includes(word)) matches++;
-    }
-    const ratio = matches / uniqueWords.length;
-    return Math.round(ratio * 1200);
+    const distinctive = Array.from(new Set(rawTokens.filter((w) => !UBIQUITOUS_NEWS_WORDS.has(w))));
+    if (distinctive.length >= 2) return distinctive;
+    return Array.from(new Set(rawTokens.filter((w) => !CORE_TITLE_STOP_WORDS.has(w))));
 };
 
-// Score extraction candidates to pick the richest, cleanest full article
+const tokenMatchesBody = (token: string, lowerBody: string): boolean => {
+    if (lowerBody.includes(token)) return true;
+    // Handle Bengali/English inflections by matching a 4+ char stem prefix
+    if (token.length >= 5 && lowerBody.includes(token.slice(0, token.length - 2))) {
+        return true;
+    }
+    return false;
+};
+
+export interface TitleBodyRelevance {
+    totalTokens: number;
+    matchedTokens: number;
+    ratio: number;
+    leadRatio: number;
+    isRelevant: boolean;
+}
+
+/**
+ * Evaluates whether an extracted article body actually belongs to the given headline.
+ * Checks the body text itself (never masked by page <title>/og:title) and ignores
+ * ubiquitous news filler words so an unrelated article on the same portal cannot pass.
+ */
+export const analyzeTitleBodyRelevance = (
+    plainText: string | null | undefined,
+    title: string | null | undefined
+): TitleBodyRelevance => {
+    if (!plainText || !title || plainText.trim().length < 100) {
+        return { totalTokens: 0, matchedTokens: 0, ratio: 0, leadRatio: 0, isRelevant: true };
+    }
+    const tokens = extractTitleTokens(title);
+    if (tokens.length === 0) {
+        return { totalTokens: 0, matchedTokens: 0, ratio: 0, leadRatio: 0, isRelevant: true };
+    }
+
+    const lowerBody = normalizeBanglaText(plainText).toLowerCase();
+    const lowerLead = lowerBody.slice(0, 900);
+    let matches = 0;
+    let leadMatches = 0;
+    for (const token of tokens) {
+        if (tokenMatchesBody(token, lowerBody)) {
+            matches++;
+            if (tokenMatchesBody(token, lowerLead)) {
+                leadMatches++;
+            }
+        }
+    }
+
+    const ratio = matches / tokens.length;
+    const leadRatio = leadMatches / tokens.length;
+    const isRelevant =
+        tokens.length < 3
+            ? true
+            : tokens.length === 3
+                ? matches >= 1
+                : matches >= 2 || ratio >= 0.34;
+
+    return {
+        totalTokens: tokens.length,
+        matchedTokens: matches,
+        ratio,
+        leadRatio,
+        isRelevant,
+    };
+};
+
+export const isBodyRelevantToTitle = (
+    title: string | null | undefined,
+    plainBody: string | null | undefined
+): boolean => analyzeTitleBodyRelevance(plainBody, title).isRelevant;
+
+// Compute keyword overlap bonus between article title and candidate body
+// so real story bodies decisively outscore unrelated sidebars/infinite-scroll articles
+const computeTitleRelevanceBonus = (plainText: string | null | undefined, title: string | null | undefined): number => {
+    const rel = analyzeTitleBodyRelevance(plainText, title);
+    if (rel.totalTokens === 0) return 0;
+    return Math.round(rel.ratio * 3500 + rel.leadRatio * 1500);
+};
+
+// Score extraction candidates to pick the richest, cleanest, title-matched full article
 const scoreCandidate = (candidate: ExtractedCandidate | null | undefined, pageTitle: string | null = null): number => {
     if (!candidate || !candidate.contentHtml) return -1;
     const plain = (candidate.content || stripTags(candidate.contentHtml)).trim();
     if (plain.length < 100) return -1;
     if (isFooterOrBoilerplate(plain)) return -1;
 
-    // Cap length bonus so a noisy wrapper with 50k chars of sidebar doesn't automatically beat a clean 4k article
-    const effectiveLen = Math.min(plain.length, 15000);
+    // Cap length bonus tightly so a bloated 15k infinite-scroll/unrelated dump cannot beat a clean relevant article
+    const effectiveLen = Math.min(plain.length, 4500);
     const pCount = (candidate.contentHtml.match(/<p[\s>]/gi) || []).length;
     const hasImages = /<img\s/i.test(candidate.contentHtml) ? 120 : 0;
     const effectiveTitle = pageTitle || candidate.title;
+    const relevance = analyzeTitleBodyRelevance(plain, effectiveTitle);
     const relevanceBonus = computeTitleRelevanceBonus(plain, effectiveTitle);
 
     const strategyBonuses: Record<ExtractionStrategy, number> = {
@@ -939,6 +1137,11 @@ const scoreCandidate = (candidate: ExtractedCandidate | null | undefined, pageTi
         'heuristic-paragraphs': 50,
     };
     const strategyBonus = strategyBonuses[candidate.strategy] || 0;
+
+    // Heavily demote candidates whose body does not match the headline so any relevant candidate always wins
+    if (relevance.totalTokens >= 3 && !relevance.isRelevant) {
+        return Math.max(1, Math.min(plain.length, 250) + Math.round(strategyBonus * 0.25));
+    }
 
     return effectiveLen + Math.min(pCount, 25) * 40 + hasImages + strategyBonus + relevanceBonus;
 };
@@ -1641,7 +1844,12 @@ export const extractArticleFromHtml = async (
     options: ExtractArticleOptions = {}
 ): Promise<ExtractArticleResult | null> => {
     if (!html) return null;
-    const { learnedHashes = null, learnedProfile = null, recordFingerprints = false } = options;
+    const {
+        expectedTitle = null,
+        learnedHashes = null,
+        learnedProfile = null,
+        recordFingerprints = false,
+    } = options;
     const effectiveHashes = learnedProfile?.learnedHashes && learnedProfile.learnedHashes.size > 0
         ? (learnedHashes && learnedHashes.size > 0
             ? new Set([...learnedHashes, ...learnedProfile.learnedHashes])
@@ -1651,85 +1859,104 @@ export const extractArticleFromHtml = async (
     const parser = new DOMParser();
     const metaDoc = parser.parseFromString(html, 'text/html');
     const meta = extractPageMetadata(metaDoc, url);
+    const referenceTitle = expectedTitle || meta.title || null;
 
     const candidates: ExtractedCandidate[] = [];
 
-    const readabilityResult = await extractReadabilityArticle(html, url);
+    const readabilityResult = await extractReadabilityArticle(html, url, referenceTitle);
     if (readabilityResult) candidates.push(readabilityResult);
 
-    const domResult = extractDomSelectorArticle(html, url, sourceId);
+    const domResult = extractDomSelectorArticle(html, url, sourceId, referenceTitle);
     if (domResult) candidates.push(domResult);
 
     const microdataResult = extractMicrodataArticle(metaDoc, url);
     if (microdataResult) candidates.push(microdataResult);
 
-    const jsonLdResult = extractJsonLdArticleBody(html, url);
+    const jsonLdResult = extractJsonLdArticleBody(html, url, referenceTitle);
     if (jsonLdResult) candidates.push(jsonLdResult);
 
-    const embeddedJsonResult = extractEmbeddedJsonArticle(metaDoc, url, meta.title);
+    const embeddedJsonResult = extractEmbeddedJsonArticle(metaDoc, url, referenceTitle);
     if (embeddedJsonResult) candidates.push(embeddedJsonResult);
 
     const nuxtRemixResult = extractNuxtOrRemixArticle(metaDoc, url);
     if (nuxtRemixResult) candidates.push(nuxtRemixResult);
 
-    const heuristicResult = extractHeuristicArticle(html, url);
+    const heuristicResult = extractHeuristicArticle(html, url, referenceTitle);
     if (heuristicResult) candidates.push(heuristicResult);
 
     if (candidates.length === 0) {
         return { ampUrl: meta.ampUrl, meta, best: null };
     }
 
-    const validCandidates = candidates.filter((c) => scoreCandidate(c, meta.title) > 0);
+    const validCandidates = candidates.filter((c) => scoreCandidate(c, referenceTitle) > 0);
     if (validCandidates.length === 0) {
         return { ampUrl: meta.ampUrl, meta, best: null };
     }
 
-    validCandidates.sort((a, b) => scoreCandidate(b, meta.title) - scoreCandidate(a, meta.title));
-    const winner = validCandidates[0];
-
-    const leadImage = meta.leadImage || winner.image || null;
-    const deduplicatedHtml = deduplicateImages(winner.contentHtml, leadImage, sourceId);
-    const articleTitle = winner.title || meta.title || null;
+    validCandidates.sort((a, b) => scoreCandidate(b, referenceTitle) - scoreCandidate(a, referenceTitle));
 
     const effectiveSourceId = sourceId || normalizeHostname(url) || null;
     const shouldRecord = Boolean(recordFingerprints && effectiveSourceId && url);
-    const observations = shouldRecord ? createEmptyCleanerObservation() : null;
 
-    const cleanedHtml = cleanArticleDom(
-        postProcessContent(deduplicatedHtml, sourceId),
-        {
-            title: articleTitle,
-            learnedHashes: effectiveHashes,
-            learnedProfile,
-            observations,
+    let fallbackBest: ScrapedArticleResult | null = null;
+
+    for (const candidate of validCandidates) {
+        const leadImage = meta.leadImage || candidate.image || null;
+        const deduplicatedHtml = deduplicateImages(candidate.contentHtml, leadImage, sourceId);
+        const articleTitle = expectedTitle || candidate.title || meta.title || null;
+        const observations = shouldRecord ? createEmptyCleanerObservation() : null;
+
+        const cleanedHtml = cleanArticleDom(
+            postProcessContent(deduplicatedHtml, sourceId),
+            {
+                title: articleTitle,
+                learnedHashes: effectiveHashes,
+                learnedProfile,
+                observations,
+            }
+        );
+
+        const processedHtml = formatArticleHtmlForReadability(cleanedHtml);
+        const cleanText = stripTags(processedHtml) || candidate.content;
+
+        if (isFooterOrBoilerplate(cleanText, { learnedHashes: effectiveHashes }) || cleanText.length < 100) {
+            continue;
         }
-    );
 
-    // Record all cleaner observations (block fingerprints, unusual/suspect blocks, removed DOM
-    // selectors, recurring in-body media, inline tags) into SQLite so the cleaner improves every load
-    if (shouldRecord && effectiveSourceId && url && observations) {
-        recordCleanerObservations(effectiveSourceId, url, observations).catch(() => {});
-    }
+        const isRelevant = !referenceTitle || isBodyRelevantToTitle(referenceTitle, cleanText);
+        const resultObj: ScrapedArticleResult = {
+            content: cleanText,
+            contentHtml: processedHtml,
+            image: leadImage,
+            title: candidate.title || meta.title || null,
+            byline: candidate.byline || meta.byline || null,
+            publishedTime: meta.publishedTime || null,
+            strategy: candidate.strategy,
+        };
 
-    const processedHtml = formatArticleHtmlForReadability(cleanedHtml);
-    const cleanText = stripTags(processedHtml) || winner.content;
+        if (isRelevant) {
+            // Record all cleaner observations (block fingerprints, unusual/suspect blocks, removed DOM
+            // selectors, recurring in-body media, inline tags) into SQLite so the cleaner improves every load
+            if (shouldRecord && effectiveSourceId && url && observations) {
+                recordCleanerObservations(effectiveSourceId, url, observations).catch(() => {});
+            }
+            return {
+                ampUrl: meta.ampUrl,
+                meta,
+                best: resultObj,
+            };
+        }
 
-    if (isFooterOrBoilerplate(cleanText, { learnedHashes: effectiveHashes }) || cleanText.length < 100) {
-        return { ampUrl: meta.ampUrl, meta, best: null };
+        // Only allow an unverified fallback when caller did NOT provide an explicit expectedTitle
+        if (!expectedTitle && !fallbackBest) {
+            fallbackBest = resultObj;
+        }
     }
 
     return {
         ampUrl: meta.ampUrl,
         meta,
-        best: {
-            content: cleanText,
-            contentHtml: processedHtml,
-            image: leadImage,
-            title: winner.title || meta.title || null,
-            byline: winner.byline || meta.byline || null,
-            publishedTime: meta.publishedTime || null,
-            strategy: winner.strategy,
-        },
+        best: fallbackBest,
     };
 };
 
@@ -1781,7 +2008,7 @@ export const scrapeArticle = async (
     options: ScrapeArticleOptions = {}
 ): Promise<ScrapedArticleResult | null> => {
     if (!rawUrl || isNonArticleMediaUrl(rawUrl)) return null;
-    const { signal, fetcher, renderedFetcher } = options;
+    const { expectedTitle = null, signal, fetcher, renderedFetcher } = options;
 
     let url = rawUrl;
     if (isGoogleNewsArticleUrl(url)) {
@@ -1823,7 +2050,8 @@ export const scrapeArticle = async (
             const domainProfile = !fetcher
                 ? await getDomainScraperProfile(url).catch(() => null)
                 : null;
-            const extractOpts = {
+            const extractOpts: ExtractArticleOptions = {
+                expectedTitle,
                 learnedProfile,
                 recordFingerprints: Boolean(effectiveSourceId && !fetcher),
             };
@@ -1864,6 +2092,7 @@ export const scrapeArticle = async (
                         const nextHtml = await fetchHtml(nextUrl, signal);
                         if (!nextHtml || signal?.aborted) break;
                         const nextExtracted = await extractArticleFromHtml(nextHtml, nextUrl, sourceId, {
+                            expectedTitle,
                             learnedProfile,
                             recordFingerprints: false,
                         });

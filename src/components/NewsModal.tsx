@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, lazy } from 'react';
 import { X, ExternalLink, Clock, Link2, Check, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff } from 'lucide-react';
-import { scrapeArticle, cleanArticleDom, isFooterOrBoilerplate } from '../services/articleScraper';
+import { scrapeArticle, cleanArticleDom, isFooterOrBoilerplate, isBodyRelevantToTitle } from '../services/articleScraper';
 import {
     formatArticleHtmlForReadability,
     formatPlainTextForReadability,
@@ -124,11 +124,14 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                 // Scrape full content if not already done, to ensure offline version is complete
                 let articleToSave = { ...news };
                 if (!scraped) {
-                    const result = await scrapeArticle(link, sourceId);
+                    const result = await scrapeArticle(link, sourceId, { expectedTitle: title });
                     if (result) {
-                        articleToSave.contentHtml = result.contentHtml;
-                        articleToSave.content = result.content || content;
-                        articleToSave.image = result.image || image;
+                        const resultPlain = (result.content || result.contentHtml?.replace(/<[^>]+>/g, ' ') || '').trim();
+                        if (isBodyRelevantToTitle(title, resultPlain)) {
+                            articleToSave.contentHtml = result.contentHtml;
+                            articleToSave.content = result.content || content;
+                            articleToSave.image = result.image || image;
+                        }
                     }
                 }
                 const saved = await saveForOffline(articleToSave);
@@ -178,7 +181,15 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         const effectiveSourceId = sourceId || normalizeHostname(link) || null;
         const articleLearningKey = link || news.id || null;
 
-        if (news.contentHtml) {
+        const hasRelevantInlineHtml = Boolean(
+            news.contentHtml &&
+            isBodyRelevantToTitle(
+                title,
+                news.contentHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+            )
+        );
+
+        if (hasRelevantInlineHtml && news.contentHtml) {
             let cancelled = false;
             setScraped(true);
             summarizeAndCacheFullArticle(news, news.contentHtml).catch(() => {});
@@ -238,7 +249,8 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                             const plainCached = cleanedCached.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
                             if (
                                 plainCached.length >= 100 &&
-                                !isFooterOrBoilerplate(plainCached, { learnedHashes: profile?.learnedHashes ?? null })
+                                !isFooterOrBoilerplate(plainCached, { learnedHashes: profile?.learnedHashes ?? null }) &&
+                                isBodyRelevantToTitle(title, plainCached)
                             ) {
                                 setFullContentHtml(cleanedCached);
                                 if (cached.content && cached.content.length > (content?.length || 0)) {
@@ -259,10 +271,22 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                 }
 
                 // 2. Scrape directly (Tauri native HTTP or concurrent proxy race)
-                const result = await scrapeArticle(link, sourceId, { signal: controller.signal });
+                const result = await scrapeArticle(link, sourceId, {
+                    signal: controller.signal,
+                    expectedTitle: title,
+                });
                 if (cancelled) return;
 
                 if (result) {
+                    const resultPlain = (
+                        result.content ||
+                        (result.contentHtml ? result.contentHtml.replace(/<[^>]+>/g, ' ') : '')
+                    ).replace(/\s+/g, ' ').trim();
+
+                    if (!isBodyRelevantToTitle(title, resultPlain)) {
+                        return;
+                    }
+
                     let sanitizedHtml = null;
                     if (result.contentHtml) {
                         const sanitized = sanitizeArticleHtmlResult(result.contentHtml);
@@ -453,7 +477,12 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     );
 
     const descriptionStyle = { fontSize: fontSize + 'px', lineHeight: 1.9 };
-    const displayContentHtml = fullContentHtml || news.contentHtml || null;
+    const safeInlineContentHtml = useMemo(() => {
+        if (!news.contentHtml) return null;
+        const plain = news.contentHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        return isBodyRelevantToTitle(title, plain) ? news.contentHtml : null;
+    }, [news.contentHtml, title]);
+    const displayContentHtml = fullContentHtml || safeInlineContentHtml || null;
     const articleBodyRef = useRef<HTMLDivElement>(null);
 
     const sanitizedMainResult = useMemo(() => {

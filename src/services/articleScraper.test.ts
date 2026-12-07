@@ -460,6 +460,88 @@ describe('articleScraper multi-strategy extraction', () => {
         expect(extracted!.best!.content).not.toContain('পিলখানা হত্যাকাণ্ডের');
         expect(extracted!.best!.publishedTime).toBe('2026-12-03T06:30:00+06:00');
     });
+
+    it('prefers the shorter title-matching article over a longer infinite-scroll next article on Kaler Kantho', async () => {
+        const expectedTitle = 'রোহিঙ্গা সংকট ও জলবায়ু পরিবর্তন মোকাবেলায় বাংলাদেশের পাশে থাকার আশ্বাস';
+        const realBody =
+            '<p>রাষ্ট্রপতির সঙ্গে কানাডার গভর্নর জেনারেলের বৈঠকে রোহিঙ্গা সংকট ও জলবায়ু পরিবর্তন মোকাবেলায় বাংলাদেশের পাশে থাকার আশ্বাস দেওয়া হয়েছে।</p>' +
+            '<p>বৈঠকে রোহিঙ্গা প্রত্যাবাসন এবং জলবায়ু ঝুঁকি কমাতে দ্বিপাক্ষিক সহযোগিতা জোরদারের বিষয়ে আলোচনা হয়।</p>';
+        const longerUnrelatedBody =
+            '<h2>এবার শতভাগ বাড়ছে বিচার বিভাগীয় কর্মকর্তাদের বেতন</h2>' +
+            '<p>সরকারি কর্মকর্তা-কর্মচারী ও সশস্ত্র বাহিনীর পর এবার বিচার বিভাগীয় কর্মকর্তাদের বেতন বাড়ানোর সিদ্ধান্ত নিয়েছে সরকার। বাংলাদেশ জুডিশিয়াল সার্ভিসের জেলা ও দায়রা জজ বা সমপর্যায়ের বিচারকেরা ওই পদে পাঁচ বছর চাকরি পূর্ণ করলে নির্ধারিত মূল বেতন পাবেন ১ লাখ ৫৬ হাজার টাকা।</p>'.repeat(8);
+
+        const html = `
+            <html>
+              <head>
+                <title>${expectedTitle} | কালের কণ্ঠ</title>
+              </head>
+              <body>
+                <main>
+                  <article class="newsArticle">
+                    <h1>${expectedTitle}</h1>
+                    ${realBody}
+                  </article>
+                  <article class="newsArticle">
+                    ${longerUnrelatedBody}
+                  </article>
+                </main>
+              </body>
+            </html>
+        `;
+
+        const extracted = await extractArticleFromHtml(
+            html,
+            'https://www.kalerkantho.com/online/national/2026/12/07/99222',
+            'kaler-kantho',
+            { expectedTitle }
+        );
+        expect(extracted?.best).toBeTruthy();
+        expect(extracted!.best!.content).toContain('রোহিঙ্গা সংকট');
+        expect(extracted!.best!.content).not.toContain('বিচার বিভাগীয় কর্মকর্তাদের বেতন');
+    });
+
+    it('rejects a static page containing only an unrelated body even when <title> matches and falls back to rendered HTML', async () => {
+        const expectedTitle = 'রোহিঙ্গা সংকট ও জলবায়ু পরিবর্তন মোকাবেলায় বাংলাদেশের পাশে থাকার আশ্বাস';
+        const mismatchedStaticHtml = `
+            <html>
+              <head><title>${expectedTitle} | কালের কণ্ঠ</title></head>
+              <body>
+                <article class="newsArticle">
+                  <p>রাষ্ট্রপতির সঙ্গে কানাডার গভর্নর জেনারেলের বৈঠক</p>
+                  <h2>এবার শতভাগ বাড়ছে বিচার বিভাগীয় কর্মকর্তাদের বেতন</h2>
+                  <p>সরকারি কর্মকর্তা-কর্মচারী ও সশস্ত্র বাহিনীর পর এবার বিচার বিভাগীয় কর্মকর্তাদের বেতন বাড়ানোর সিদ্ধান্ত নিয়েছে সরকার। বাংলাদেশ জুডিশিয়াল সার্ভিসের জেলা ও দায়রা জজ বা সমপর্যায়ের বিচারকেরা ওই পদে পাঁচ বছর চাকরি পূর্ণ করলে নির্ধারিত মূল বেতন পাবেন ১ লাখ ৫৬ হাজার টাকা।</p>
+                  <p>এ ছাড়া বিচারকদের সব গ্রেডের প্রারম্ভিক মূল বেতন ১০০ শতাংশ বাড়ানোর সিদ্ধান্ত হয়েছে বলে আইন মন্ত্রণালয় জানিয়েছে।</p>
+                </article>
+              </body>
+            </html>
+        `;
+        const renderedMatchingHtml = `
+            <html>
+              <head><title>${expectedTitle} | কালের কণ্ঠ</title></head>
+              <body>
+                <article class="newsArticle">
+                  <h1>${expectedTitle}</h1>
+                  <p>রোহিঙ্গা সংকট ও জলবায়ু পরিবর্তন মোকাবেলায় বাংলাদেশের পাশে থাকার আশ্বাস দিয়েছেন কানাডার গভর্নর জেনারেল।</p>
+                  <p>বঙ্গভবনে রাষ্ট্রপতির সঙ্গে বৈঠকে রোহিঙ্গা প্রত্যাবাসন ও জলবায়ু পরিবর্তন মোকাবেলায় যৌথ উদ্যোগের ওপর গুরুত্বারোপ করা হয়।</p>
+                </article>
+              </body>
+            </html>
+        `;
+
+        const result = await scrapeArticle(
+            'https://www.kalerkantho.com/online/national/2026/12/07/99223',
+            'kaler-kantho',
+            {
+                expectedTitle,
+                fetcher: async () => mismatchedStaticHtml,
+                renderedFetcher: async () => renderedMatchingHtml,
+            }
+        );
+
+        expect(result).toBeTruthy();
+        expect(result!.content).toContain('রোহিঙ্গা সংকট');
+        expect(result!.content).not.toContain('বিচার বিভাগীয় কর্মকর্তাদের বেতন');
+    });
 });
 
 describe('imageScraper enhanced extraction', () => {
