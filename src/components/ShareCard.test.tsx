@@ -30,6 +30,18 @@ vi.mock('../utils/downloadBlob', () => ({
     downloadBlob: (...args: unknown[]) => mockDownloadBlob(...args)
 }));
 
+const mockGenerateCaricatureDataUrl = vi.fn(
+    async (_url: string, opts: { style: string }) => `data:image/jpeg;base64,caricature-${opts.style}`
+);
+vi.mock('../utils/caricatureFilter', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../utils/caricatureFilter')>();
+    return {
+        ...actual,
+        generateCaricatureDataUrl: (url: string, opts: { style: string }) =>
+            mockGenerateCaricatureDataUrl(url, opts)
+    };
+});
+
 const sampleNews = {
     id: 'news-1',
     title: 'ব্রেকিং: ঢাকায় ভারী বৃষ্টিপাতের পূর্বাভাস দিয়েছে আবহাওয়া অফিস',
@@ -46,6 +58,7 @@ beforeEach(() => {
     mockRenderPhotoCardToCanvas.mockClear();
     mockDownloadBlob.mockClear();
     mockCanvasToBlob.mockClear();
+    mockGenerateCaricatureDataUrl.mockClear();
 });
 
 afterEach(() => {
@@ -269,5 +282,126 @@ describe('ShareCard Studio', () => {
         } finally {
             await teardownTestDatabase();
         }
+    });
+
+    it('toggles satire caricature mode, switches styles, and exports the caricature image', async () => {
+        const { container, getByRole } = render(
+            <ShareCard news={sampleNews} onClose={() => {}} />
+        );
+
+        const caricatureBtn = getByRole('button', { name: /ক্যারিকেচার/ });
+        expect(caricatureBtn.getAttribute('aria-pressed')).toBe('false');
+
+        // Enable caricature mode
+        fireEvent.click(caricatureBtn);
+
+        await waitFor(() => {
+            expect(mockGenerateCaricatureDataUrl).toHaveBeenCalledWith(
+                expect.any(String),
+                expect.objectContaining({ style: 'caricature' })
+            );
+            const photoEl = container.querySelector('[data-pc-photo="true"]') as HTMLElement | null;
+            expect(photoEl?.style.backgroundImage).toContain('caricature-caricature');
+        });
+
+        // Switch style to Editorial Comic (পত্রিকা কার্টুন)
+        fireEvent.click(getByRole('radio', { name: /পত্রিকা কার্টুন/ }));
+        await waitFor(() => {
+            expect(mockGenerateCaricatureDataUrl).toHaveBeenCalledWith(
+                expect.any(String),
+                expect.objectContaining({ style: 'comic' })
+            );
+            const photoEl = container.querySelector('[data-pc-photo="true"]') as HTMLElement | null;
+            expect(photoEl?.style.backgroundImage).toContain('caricature-comic');
+        });
+
+        // Download should pass the caricature data URL into the Canvas renderer
+        fireEvent.click(getByRole('button', { name: /ডাউনলোড/ }));
+        await waitFor(() => {
+            expect(mockRenderPhotoCardToCanvas).toHaveBeenCalledTimes(1);
+        });
+        const [options] = mockRenderPhotoCardToCanvas.mock.calls[0] as [{ imageUrl?: string }];
+        expect(options.imageUrl).toBe('data:image/jpeg;base64,caricature-comic');
+    });
+
+    it('supports inline editing of headline, summary, and category with reset and Canvas export', async () => {
+        const { container, getByRole, getByLabelText } = render(
+            <ShareCard news={sampleNews} onClose={() => {}} />
+        );
+
+        // Open inline text editor
+        fireEvent.click(getByRole('button', { name: /টেক্সট এডিট/ }));
+
+        const headlineInput = getByLabelText('শিরোনাম');
+        const summaryInput = getByLabelText('সারাংশ');
+        const categoryInput = getByLabelText('ক্যাটাগরি / ট্যাগ');
+
+        fireEvent.change(headlineInput, { target: { value: 'ব্যঙ্গ: বৃষ্টি থামাতে ছাতা সম্মেলন' } });
+        fireEvent.change(summaryInput, { target: { value: 'শহরের সব ছাতা আজ জরুরি বৈঠকে বসেছে।' } });
+        fireEvent.change(categoryInput, { target: { value: 'ব্যঙ্গসংবাদ' } });
+
+        expect(container.querySelector('.pc-headline')?.textContent).toContain('বৃষ্টি থামাতে ছাতা সম্মেলন');
+        expect(container.querySelector('.pc-summary')?.textContent).toContain('শহরের সব ছাতা');
+        expect(container.querySelector('.pc-tv-ribbon')?.textContent).toContain('ব্যঙ্গসংবাদ');
+
+        // Export passes edited text into Canvas renderer
+        fireEvent.click(getByRole('button', { name: /ডাউনলোড/ }));
+        await waitFor(() => {
+            expect(mockRenderPhotoCardToCanvas).toHaveBeenCalledTimes(1);
+        });
+        const [options] = mockRenderPhotoCardToCanvas.mock.calls[0] as [
+            { title?: string; summary?: string; category?: string }
+        ];
+        expect(options.title).toBe('ব্যঙ্গ: বৃষ্টি থামাতে ছাতা সম্মেলন');
+        expect(options.summary).toBe('শহরের সব ছাতা আজ জরুরি বৈঠকে বসেছে।');
+        expect(options.category).toBe('ব্যঙ্গসংবাদ');
+
+        // Reset restores original headline & category
+        fireEvent.click(getByRole('button', { name: /রিসেট/ }));
+        expect(container.querySelector('.pc-headline')?.textContent).toContain(sampleNews.title);
+        expect(container.querySelector('.pc-tv-ribbon')?.textContent).toContain('জাতীয়');
+    });
+
+    it('supports custom photo upload, zoom slider, and drag-to-pan reflected in Canvas export', async () => {
+        const { container, getByRole, getByLabelText } = render(
+            <ShareCard news={sampleNews} onClose={() => {}} />
+        );
+
+        // Upload a custom PNG file
+        const fileInput = getByLabelText('কাস্টম ছবি আপলোড') as HTMLInputElement;
+        const fakeFile = new File(['fake-png-content'], 'satire.png', { type: 'image/png' });
+        fireEvent.change(fileInput, { target: { files: [fakeFile] } });
+
+        await waitFor(() => {
+            const photoEl = container.querySelector('[data-pc-photo="true"]') as HTMLElement | null;
+            expect(photoEl?.style.backgroundImage).toContain('data:image/png;base64,');
+        });
+
+        // Adjust zoom slider to 1.6x
+        const zoomSlider = getByLabelText('ছবির জুম') as HTMLInputElement;
+        fireEvent.change(zoomSlider, { target: { value: '1.6' } });
+
+        // Drag preview frame to pan
+        const frame = container.querySelector('.share-card-scaled-frame') as HTMLElement;
+        fireEvent.pointerDown(frame, { button: 0, clientX: 100, clientY: 100, pointerId: 1 });
+        fireEvent.pointerMove(frame, { clientX: 140, clientY: 120, pointerId: 1 });
+        fireEvent.pointerUp(frame, { pointerId: 1 });
+
+        const photoEl = container.querySelector('[data-pc-photo="true"]') as HTMLElement;
+        expect(photoEl.style.transform).toContain('scale(1.6)');
+        expect(photoEl.style.transform).toContain('translate(');
+
+        // Export passes uploaded photo + zoom + pan into Canvas renderer
+        fireEvent.click(getByRole('button', { name: /ডাউনলোড/ }));
+        await waitFor(() => {
+            expect(mockRenderPhotoCardToCanvas).toHaveBeenCalledTimes(1);
+        });
+        const [options] = mockRenderPhotoCardToCanvas.mock.calls[0] as [
+            { imageUrl?: string; photoZoom?: number; photoPanX?: number; photoPanY?: number }
+        ];
+        expect(options.imageUrl).toMatch(/^data:image\/png;base64,/);
+        expect(options.photoZoom).toBe(1.6);
+        expect(options.photoPanX).toBeGreaterThan(0);
+        expect(options.photoPanY).toBeGreaterThan(0);
     });
 });

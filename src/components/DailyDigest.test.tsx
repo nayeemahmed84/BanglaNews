@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, fireEvent, waitFor, cleanup } from '@testing-library/react';
-import DailyDigest from './DailyDigest';
+import DailyDigest, { getCleanDigestExcerpt } from './DailyDigest';
 import { buildDigestSharePayload } from '../utils/digestShare';
 
 const sampleNews = [
@@ -97,5 +97,98 @@ describe('DailyDigest sharing', () => {
         fireEvent.click(getByTitle('শেয়ার করুন'));
         const alert = await findByRole('alert');
         expect(alert.textContent).toContain('অনুমতি পাওয়া যায়নি');
+    });
+
+    it('opens the selected article and closes the digest when an article is clicked or activated via keyboard', () => {
+        const onClose = vi.fn();
+        const onSelectArticle = vi.fn();
+
+        const { getByText } = render(
+            <DailyDigest
+                isOpen={true}
+                onClose={onClose}
+                onSelectArticle={onSelectArticle}
+                news={sampleNews}
+                categories={sampleCategories}
+            />
+        );
+
+        const headline = getByText('জাতীয় বাজেট ঘোষণা');
+        fireEvent.click(headline);
+        expect(onClose).toHaveBeenCalledTimes(1);
+        expect(onSelectArticle).toHaveBeenCalledWith(sampleNews[0]);
+
+        fireEvent.keyDown(headline.closest('.digest-article') as HTMLElement, { key: 'Enter' });
+        expect(onClose).toHaveBeenCalledTimes(2);
+        expect(onSelectArticle).toHaveBeenCalledTimes(2);
+    });
+
+    it('strips RSS placeholder text and double ellipses from digest excerpts', () => {
+        expect(
+            getCleanDigestExcerpt({
+                id: 'p1',
+                title: 'লাকসামে নেতা গ্রেপ্তার',
+                source: 'কালের কণ্ঠ',
+                link: 'https://example.com/1',
+                pubDate: '2026-12-07T10:00:00Z',
+                category: 'Politics',
+                content: 'বিস্তারিত দেখতে ক্লিক করুন...'
+            })
+        ).toBe('');
+
+        const clean = getCleanDigestExcerpt({
+            id: 'p2',
+            title: 'শিরোনাম',
+            source: 'প্রথম আলো',
+            link: 'https://example.com/2',
+            pubDate: '2026-12-07T10:00:00Z',
+            category: 'Business',
+            summary: '<p>অর্থনৈতিক প্রবৃদ্ধি নিয়ে নতুন পূর্বাভাস দিয়েছে কেন্দ্রীয় ব্যাংক।</p>',
+            content: 'বিস্তারিত দেখতে ক্লিক করুন...'
+        });
+        expect(clean).toBe('অর্থনৈতিক প্রবৃদ্ধি নিয়ে নতুন পূর্বাভাস দিয়েছে কেন্দ্রীয় ব্যাংক।');
+    });
+
+    it('filters sections by category pills, shows front-page briefing, and renders empty state when no news', () => {
+        const multiNews = [
+            ...sampleNews,
+            {
+                id: '2',
+                title: 'বাংলাদেশ ক্রিকেট দলের জয়',
+                source: 'ডেইলি স্টার',
+                link: 'https://example.com/cricket',
+                pubDate: '2026-12-07T10:00:00Z',
+                category: 'Sports',
+                content: 'রোমাঞ্চকর ম্যাচে জয় পেয়েছে বাংলাদেশ ক্রিকেট দল।'
+            }
+        ];
+        const onSelectArticle = vi.fn();
+        const onClose = vi.fn();
+
+        const { container, getByRole, queryByText, unmount } = render(
+            <DailyDigest
+                isOpen={true}
+                onClose={onClose}
+                onSelectArticle={onSelectArticle}
+                news={multiNews}
+                categories={['All', 'Business', 'Sports']}
+            />
+        );
+
+        // Front-page briefing should show both lead stories
+        expect(container.querySelector('.digest-briefing')).not.toBeNull();
+
+        // Filter to Sports only
+        fireEvent.click(getByRole('button', { name: 'খেলা' }));
+        expect(container.querySelector('.digest-briefing')).toBeNull();
+        expect(queryByText('জাতীয় বাজেট ঘোষণা')).toBeNull();
+        expect(queryByText('বাংলাদেশ ক্রিকেট দলের জয়')).not.toBeNull();
+        unmount();
+
+        // Empty state when no articles
+        const empty = render(
+            <DailyDigest isOpen={true} onClose={() => {}} news={[]} categories={['All', 'Business']} />
+        );
+        expect(empty.container.querySelector('.digest-empty')).not.toBeNull();
     });
 });

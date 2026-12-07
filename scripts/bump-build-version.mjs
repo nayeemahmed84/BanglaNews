@@ -20,8 +20,17 @@ function parseSemver(version) {
 }
 
 function bumpPatch(version) {
-  const [major, minor, patch] = parseSemver(version);
-  return `${major}.${minor}.${patch + 1}`;
+  let [major, minor, patch] = parseSemver(version);
+  patch += 1;
+  if (patch >= 100) {
+    patch = 0;
+    minor += 1;
+  }
+  if (minor >= 100) {
+    minor = 0;
+    major += 1;
+  }
+  return `${major}.${minor}.${patch}`;
 }
 
 function formatTag(version) {

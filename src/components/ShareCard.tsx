@@ -11,8 +11,19 @@ import {
     Sparkles,
     AlignLeft,
     AlertCircle,
-    Loader2
+    Loader2,
+    Smile,
+    Pencil,
+    Upload,
+    RotateCcw,
+    ZoomIn,
+    Move
 } from 'lucide-react';
+import {
+    CARICATURE_STYLES,
+    generateCaricatureDataUrl,
+    type CaricatureStyleId
+} from '../utils/caricatureFilter';
 import { parsePublicationDate } from '../utils/dateUtils';
 import { useModalFocusTrap } from '../utils/useModalFocusTrap';
 import {
@@ -67,6 +78,9 @@ interface PhotoCardSurfaceProps {
     imageUrl?: string | null;
     hasUsableImage: boolean;
     focalCssValue: string;
+    photoZoom: number;
+    photoPanX: number;
+    photoPanY: number;
     source: string;
     sourceColor: string;
     category: string;
@@ -86,6 +100,9 @@ function PhotoCardSurface({
     imageUrl,
     hasUsableImage,
     focalCssValue,
+    photoZoom,
+    photoPanX,
+    photoPanY,
     source,
     sourceColor,
     category,
@@ -114,12 +131,17 @@ function PhotoCardSurface({
     );
 
     const safeAccent = sourceColor || '#dc2626';
-    const photoStyle = hasUsableImage
+    const hasPhotoTransform = photoZoom !== 1 || photoPanX !== 0 || photoPanY !== 0;
+    const photoStyle: React.CSSProperties | undefined = hasUsableImage
         ? {
               backgroundImage: `url("${escapeCssUrl(imageUrl || '')}")`,
               backgroundSize: 'cover',
               backgroundPosition: focalCssValue,
-              backgroundRepeat: 'no-repeat'
+              backgroundRepeat: 'no-repeat',
+              transform: hasPhotoTransform
+                  ? `translate(${photoPanX}%, ${photoPanY}%) scale(${photoZoom})`
+                  : undefined,
+              transformOrigin: 'center center'
           }
         : undefined;
 
@@ -181,7 +203,9 @@ function PhotoCardSurface({
 
                 <div className="pc-editorial-media-wrap">
                     {hasUsableImage ? (
-                        <div className="pc-photo-box" data-pc-photo="true" style={photoStyle} />
+                        <div className="pc-photo-box pc-photo-clip">
+                            <div className="pc-photo-layer" data-pc-photo="true" style={photoStyle} />
+                        </div>
                     ) : (
                         <div className="pc-photo-fallback pc-photo-fallback--light">
                             <span>{source || 'বাংলার খবর'}</span>
@@ -227,7 +251,9 @@ function PhotoCardSurface({
 
                 <div className="pc-breaking-media-wrap">
                     {hasUsableImage ? (
-                        <div className="pc-photo-box" data-pc-photo="true" style={photoStyle} />
+                        <div className="pc-photo-box pc-photo-clip">
+                            <div className="pc-photo-layer" data-pc-photo="true" style={photoStyle} />
+                        </div>
                     ) : (
                         <div className="pc-photo-fallback pc-photo-fallback--dark">
                             <span>{source || 'বাংলার খবর'}</span>
@@ -259,7 +285,9 @@ function PhotoCardSurface({
                 style={canvasStyle}
             >
                 {hasUsableImage && (
-                    <div className="pc-quote-bg-photo" data-pc-photo="true" style={photoStyle} aria-hidden="true" />
+                    <div className="pc-quote-bg-photo pc-photo-clip" aria-hidden="true">
+                        <div className="pc-photo-layer" data-pc-photo="true" style={photoStyle} />
+                    </div>
                 )}
                 <div className="pc-quote-bg-overlay" aria-hidden="true" />
                 <div className="pc-quote-frame">
@@ -304,7 +332,9 @@ function PhotoCardSurface({
             style={canvasStyle}
         >
             {hasUsableImage ? (
-                <div className="pc-tv-bg-photo" data-pc-photo="true" style={photoStyle} />
+                <div className="pc-tv-bg-photo pc-photo-clip">
+                    <div className="pc-photo-layer" data-pc-photo="true" style={photoStyle} />
+                </div>
             ) : (
                 <div className="pc-tv-bg-fallback" />
             )}
@@ -362,6 +392,13 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
 
     const modalRef = useRef<HTMLDivElement>(null);
     const previewStageRef = useRef<HTMLDivElement>(null);
+    const fileInputRef = useRef<HTMLInputElement>(null);
+    const dragStateRef = useRef<{
+        startX: number;
+        startY: number;
+        originPanX: number;
+        originPanY: number;
+    } | null>(null);
     const statusTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const [template, setTemplate] = useState(image ? 'tv-dark' : 'quote-card');
@@ -375,6 +412,19 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const [summaryLoading, setSummaryLoading] = useState(false);
     const [imageBroken, setImageBroken] = useState(false);
     const [exportImageUrl, setExportImageUrl] = useState<string | null>(null);
+    const [customImageUrl, setCustomImageUrl] = useState<string | null>(null);
+    const [photoZoom, setPhotoZoom] = useState(1);
+    const [photoPanX, setPhotoPanX] = useState(0);
+    const [photoPanY, setPhotoPanY] = useState(0);
+    const [isDraggingPhoto, setIsDraggingPhoto] = useState(false);
+    const [customTitle, setCustomTitle] = useState<string | null>(null);
+    const [customSummary, setCustomSummary] = useState<string | null>(null);
+    const [customCategory, setCustomCategory] = useState<string | null>(null);
+    const [isEditingText, setIsEditingText] = useState(false);
+    const [caricatureStyle, setCaricatureStyle] = useState<CaricatureStyleId>('none');
+    const [caricatureImageUrl, setCaricatureImageUrl] = useState<string | null>(null);
+    const [caricatureLoading, setCaricatureLoading] = useState(false);
+    const caricatureCacheRef = useRef<Map<string, string>>(new Map());
     const imageDataUrlPromiseRef = useRef<Promise<string | null> | null>(null);
     const userModifiedPrefsRef = useRef(false);
     const latestPrefsRef = useRef<PhotoCardPrefs>({
@@ -403,6 +453,11 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     }, [news?.summary, inlineBody, title]);
 
     const activeSummary = fullSummary || instantSummary;
+    const effectiveTitle = customTitle !== null ? customTitle : title;
+    const effectiveSummary = customSummary !== null ? customSummary : activeSummary;
+    const effectiveCategory = customCategory !== null ? customCategory : category;
+    const hasCustomText = customTitle !== null || customSummary !== null || customCategory !== null;
+    const hasCustomFraming = photoZoom !== 1 || photoPanX !== 0 || photoPanY !== 0;
 
     // Upgrade to cached/scraped whole-article summary in the background with priority & strict timeout
     useEffect(() => {
@@ -528,6 +583,8 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
 
     const handleFocalChange = useCallback((nextFocalId: string) => {
         setFocalId(nextFocalId);
+        setPhotoPanX(0);
+        setPhotoPanY(0);
         persistPhotoCardPrefs({ focalId: nextFocalId });
     }, [persistPhotoCardPrefs]);
 
@@ -579,7 +636,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         [focalId]
     );
 
-    const hasUsableImage = Boolean(image && !imageBroken);
+    const hasUsableImage = Boolean(customImageUrl || (image && !imageBroken));
 
     const formattedDate = useMemo(() => {
         const primary = !news?.isDateUnknown ? parsePublicationDate(pubDate) : null;
@@ -597,6 +654,18 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     // Preload image to detect broken URLs cleanly and resolve into a CORS-safe data: URL for html2canvas
     useEffect(() => {
         setExportImageUrl(null);
+        setCustomImageUrl(null);
+        setPhotoZoom(1);
+        setPhotoPanX(0);
+        setPhotoPanY(0);
+        setCustomTitle(null);
+        setCustomSummary(null);
+        setCustomCategory(null);
+        setIsEditingText(false);
+        setCaricatureStyle('none');
+        setCaricatureImageUrl(null);
+        setCaricatureLoading(false);
+        caricatureCacheRef.current.clear();
         imageDataUrlPromiseRef.current = null;
 
         if (!image) {
@@ -683,18 +752,220 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         }, 3500);
     }, []);
 
+    // Generate & cache client-side caricature photo when caricature mode is enabled
+    useEffect(() => {
+        if (caricatureStyle === 'none' || !hasUsableImage) {
+            setCaricatureLoading(false);
+            return undefined;
+        }
+
+        let cancelled = false;
+        const activeStyle = caricatureStyle;
+
+        const run = async () => {
+            let sourceUrl = customImageUrl || exportImageUrl;
+            if (!sourceUrl && imageDataUrlPromiseRef.current) {
+                sourceUrl = await Promise.race([
+                    imageDataUrlPromiseRef.current,
+                    new Promise<string | null>((resolve) => setTimeout(() => resolve(null), 6000))
+                ]);
+            }
+            const finalSource = sourceUrl || image;
+            if (cancelled || !finalSource) {
+                if (!cancelled) setCaricatureLoading(false);
+                return;
+            }
+
+            const cacheKey = `${finalSource.slice(0, 64)}|${finalSource.length}|${activeStyle}|${focalId}`;
+            const cached = caricatureCacheRef.current.get(cacheKey);
+            if (cached) {
+                setCaricatureImageUrl(cached);
+                setCaricatureLoading(false);
+                return;
+            }
+
+            setCaricatureLoading(true);
+            // Yield a frame so the loading spinner paints before Canvas pixel processing
+            await new Promise((resolve) => setTimeout(resolve, 16));
+            if (cancelled) return;
+
+            try {
+                const result = await generateCaricatureDataUrl(finalSource, {
+                    style: activeStyle,
+                    focalId
+                });
+                if (cancelled) return;
+                if (result) {
+                    caricatureCacheRef.current.set(cacheKey, result);
+                    setCaricatureImageUrl(result);
+                } else {
+                    setCaricatureStyle('none');
+                    flashStatus('error', 'এই ছবিটিকে ক্যারিকেচার করা যায়নি।');
+                }
+            } catch {
+                if (!cancelled) {
+                    setCaricatureStyle('none');
+                    flashStatus('error', 'এই ছবিটিকে ক্যারিকেচার করা যায়নি।');
+                }
+            } finally {
+                if (!cancelled) setCaricatureLoading(false);
+            }
+        };
+
+        run();
+        return () => {
+            cancelled = true;
+        };
+    }, [caricatureStyle, customImageUrl, exportImageUrl, flashStatus, focalId, hasUsableImage, image]);
+
+    const handleToggleCaricature = useCallback(() => {
+        setCaricatureStyle((prev) => (prev === 'none' ? 'caricature' : 'none'));
+    }, []);
+
+    const loadCustomImageFile = useCallback(
+        (file: File, successMessage: string) => {
+            if (!file.type.startsWith('image/')) {
+                flashStatus('error', 'অনুগ্রহ করে একটি বৈধ ছবি নির্বাচন করুন।');
+                return;
+            }
+            const reader = new FileReader();
+            reader.onload = () => {
+                if (typeof reader.result === 'string' && reader.result.startsWith('data:image/')) {
+                    setCustomImageUrl(reader.result);
+                    setImageBroken(false);
+                    setPhotoZoom(1);
+                    setPhotoPanX(0);
+                    setPhotoPanY(0);
+                    setCaricatureImageUrl(null);
+                    caricatureCacheRef.current.clear();
+                    flashStatus('success', successMessage);
+                } else {
+                    flashStatus('error', 'ছবিটি পড়া যায়নি।');
+                }
+            };
+            reader.onerror = () => {
+                flashStatus('error', 'ছবিটি লোড করতে সমস্যা হয়েছে।');
+            };
+            reader.readAsDataURL(file);
+        },
+        [flashStatus]
+    );
+
+    const handlePhotoUploadChange = useCallback(
+        (e: React.ChangeEvent<HTMLInputElement>) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (file) {
+                loadCustomImageFile(file, 'নতুন ছবি যোগ করা হয়েছে!');
+            }
+        },
+        [loadCustomImageFile]
+    );
+
+    const handleResetCustomPhoto = useCallback(() => {
+        setCustomImageUrl(null);
+        setPhotoZoom(1);
+        setPhotoPanX(0);
+        setPhotoPanY(0);
+        setCaricatureImageUrl(null);
+        caricatureCacheRef.current.clear();
+        flashStatus('success', 'আসল ছবি ফিরিয়ে আনা হয়েছে।');
+    }, [flashStatus]);
+
+    const handleResetPhotoFraming = useCallback(() => {
+        setPhotoZoom(1);
+        setPhotoPanX(0);
+        setPhotoPanY(0);
+    }, []);
+
+    const handleResetCustomText = useCallback(() => {
+        setCustomTitle(null);
+        setCustomSummary(null);
+        setCustomCategory(null);
+    }, []);
+
+    // Global Ctrl+V paste handler for replacing the card photo from clipboard
+    useEffect(() => {
+        const onPaste = (e: ClipboardEvent) => {
+            const items = e.clipboardData?.items;
+            if (!items) return;
+            for (let i = 0; i < items.length; i++) {
+                const item = items[i];
+                if (item.type?.startsWith('image/')) {
+                    const file = item.getAsFile();
+                    if (file) {
+                        e.preventDefault();
+                        loadCustomImageFile(file, 'ক্লিপবোর্ড থেকে ছবি যোগ করা হয়েছে!');
+                        return;
+                    }
+                }
+            }
+        };
+        window.addEventListener('paste', onPaste);
+        return () => window.removeEventListener('paste', onPaste);
+    }, [loadCustomImageFile]);
+
+    const handlePreviewPointerDown = useCallback(
+        (e: React.PointerEvent<HTMLDivElement>) => {
+            if (!hasUsableImage || e.button !== 0) return;
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+            dragStateRef.current = {
+                startX: e.clientX,
+                startY: e.clientY,
+                originPanX: photoPanX,
+                originPanY: photoPanY
+            };
+            setIsDraggingPhoto(true);
+        },
+        [hasUsableImage, photoPanX, photoPanY]
+    );
+
+    const handlePreviewPointerMove = useCallback(
+        (e: React.PointerEvent<HTMLDivElement>) => {
+            const drag = dragStateRef.current;
+            if (!drag) return;
+            const safeScale = Math.max(0.15, previewScale);
+            const dxCard = (e.clientX - drag.startX) / safeScale;
+            const dyCard = (e.clientY - drag.startY) / safeScale;
+            const nextPanX = Math.max(-50, Math.min(50, drag.originPanX + (dxCard / activeRatio.width) * 100));
+            const nextPanY = Math.max(-50, Math.min(50, drag.originPanY + (dyCard / activeRatio.height) * 100));
+            setPhotoPanX(Math.round(nextPanX * 10) / 10);
+            setPhotoPanY(Math.round(nextPanY * 10) / 10);
+        },
+        [activeRatio.height, activeRatio.width, previewScale]
+    );
+
+    const handlePreviewPointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+        if (!dragStateRef.current) return;
+        dragStateRef.current = null;
+        setIsDraggingPhoto(false);
+        e.currentTarget.releasePointerCapture?.(e.pointerId);
+    }, []);
+
     const captureCardBlob = useCallback(async (mimeType: 'image/jpeg' | 'image/png' = 'image/jpeg'): Promise<Blob> => {
         if (document.fonts?.ready) {
             await document.fonts.ready;
         }
 
         // Wait for CORS-safe local data: URL so Canvas 2D never taints on cross-origin photos
-        let safePhotoUrl = exportImageUrl;
+        let safePhotoUrl =
+            caricatureStyle !== 'none' && caricatureImageUrl
+                ? caricatureImageUrl
+                : customImageUrl || exportImageUrl;
         if (!safePhotoUrl && hasUsableImage && imageDataUrlPromiseRef.current) {
             safePhotoUrl = await Promise.race([
                 imageDataUrlPromiseRef.current,
                 new Promise<string | null>((resolve) => setTimeout(() => resolve(null), 6000))
             ]);
+            if (caricatureStyle !== 'none' && safePhotoUrl) {
+                const generated = await generateCaricatureDataUrl(safePhotoUrl, {
+                    style: caricatureStyle,
+                    focalId
+                });
+                if (generated) {
+                    safePhotoUrl = generated;
+                }
+            }
         }
 
         const timeoutPromise = new Promise<never>((_, reject) =>
@@ -705,15 +976,18 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
             renderPhotoCardToCanvas({
                 template,
                 ratio: activeRatio,
-                title,
-                summary: activeSummary,
+                title: effectiveTitle,
+                summary: effectiveSummary,
                 showSummary,
                 imageUrl: safePhotoUrl || image,
                 hasUsableImage,
                 focalId,
+                photoZoom,
+                photoPanX,
+                photoPanY,
                 source,
                 sourceColor,
-                category,
+                category: effectiveCategory,
                 formattedDate,
                 highlightEnabled,
                 showCategory,
@@ -737,21 +1011,27 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         });
     }, [
         activeRatio,
-        activeSummary,
-        category,
+        caricatureImageUrl,
+        caricatureStyle,
+        customImageUrl,
+        effectiveCategory,
+        effectiveSummary,
+        effectiveTitle,
         exportImageUrl,
         focalId,
         formattedDate,
         hasUsableImage,
         highlightEnabled,
         image,
+        photoPanX,
+        photoPanY,
+        photoZoom,
         showCategory,
         showCta,
         showSummary,
         source,
         sourceColor,
-        template,
-        title
+        template
     ]);
 
     const saveBlobToDisk = useCallback(async (blob: Blob) => {
@@ -854,18 +1134,26 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         }
     };
 
+    const activeDisplayImageUrl =
+        caricatureStyle !== 'none' && caricatureImageUrl
+            ? caricatureImageUrl
+            : customImageUrl || exportImageUrl || image;
+
     const cardProps = {
         template,
         ratio: activeRatio,
-        title,
-        summary: activeSummary,
+        title: effectiveTitle,
+        summary: effectiveSummary,
         showSummary,
-        imageUrl: exportImageUrl || image,
+        imageUrl: activeDisplayImageUrl,
         hasUsableImage,
         focalCssValue: activeFocal.cssValue,
+        photoZoom,
+        photoPanX,
+        photoPanY,
         source,
         sourceColor,
-        category,
+        category: effectiveCategory,
         formattedDate,
         highlightEnabled,
         showCategory,
@@ -917,11 +1205,16 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                     {/* Live Preview Column */}
                     <div className="share-card-stage" ref={previewStageRef}>
                         <div
-                            className="share-card-scaled-frame"
+                            className={`share-card-scaled-frame ${hasUsableImage ? 'is-pannable' : ''} ${isDraggingPhoto ? 'is-dragging' : ''}`}
                             style={{
                                 width: `${scaledWidth}px`,
                                 height: `${scaledHeight}px`
                             }}
+                            onPointerDown={handlePreviewPointerDown}
+                            onPointerMove={handlePreviewPointerMove}
+                            onPointerUp={handlePreviewPointerUp}
+                            onPointerCancel={handlePreviewPointerUp}
+                            title={hasUsableImage ? 'ড্র্যাগ করে ছবির অবস্থান পরিবর্তন করুন' : undefined}
                         >
                             <div
                                 className="share-card-scaled-inner"
@@ -934,6 +1227,14 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                 <PhotoCardSurface {...cardProps} />
                             </div>
                         </div>
+                        <p className="sc-stage-hint">
+                            <Move size={12} />
+                            <span>
+                                {hasUsableImage
+                                    ? 'ড্র্যাগ করে ছবি সরান • Ctrl+V দিয়ে নতুন ছবি পেস্ট করুন'
+                                    : 'Ctrl+V দিয়ে ক্লিপবোর্ড থেকে ছবি পেস্ট করুন'}
+                            </span>
+                        </p>
                     </div>
 
                     {/* Controls Column */}
@@ -977,26 +1278,85 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                             </div>
                         </div>
 
-                        {/* Photo Focal Point */}
-                        {hasUsableImage && (
-                            <div className="sc-control-group">
-                                <span className="sc-control-label">ছবির ফোকাস (ক্রপ)</span>
-                                <div className="sc-segmented" role="radiogroup" aria-label="ছবির ফোকাস">
-                                    {FOCAL_POSITIONS.map((pos) => (
+                        {/* Custom Photo Upload, Focal Point & Zoom */}
+                        <div className="sc-control-group">
+                            <div className="sc-control-label-row">
+                                <span className="sc-control-label">ছবি ও ক্রপ</span>
+                                <div className="sc-photo-action-btns">
+                                    <input
+                                        ref={fileInputRef}
+                                        type="file"
+                                        accept="image/*"
+                                        className="sc-sr-only"
+                                        onChange={handlePhotoUploadChange}
+                                        aria-label="কাস্টম ছবি আপলোড"
+                                    />
+                                    <button
+                                        type="button"
+                                        className="sc-mini-btn"
+                                        onClick={() => fileInputRef.current?.click()}
+                                        title="ডিভাইস থেকে নতুন ছবি আপলোড করুন (বা Ctrl+V চাপুন)"
+                                    >
+                                        <Upload size={12} />
+                                        <span>ছবি আপলোড</span>
+                                    </button>
+                                    {customImageUrl && (
                                         <button
-                                            key={pos.id}
                                             type="button"
-                                            role="radio"
-                                            aria-checked={focalId === pos.id}
-                                            className={`sc-seg-btn ${focalId === pos.id ? 'active' : ''}`}
-                                            onClick={() => handleFocalChange(pos.id)}
+                                            className="sc-mini-btn sc-mini-btn--reset"
+                                            onClick={handleResetCustomPhoto}
+                                            title="আসল সংবাদ ছবিতে ফিরে যান"
                                         >
-                                            {pos.label}
+                                            <RotateCcw size={12} />
+                                            <span>আসল ছবি</span>
                                         </button>
-                                    ))}
+                                    )}
                                 </div>
                             </div>
-                        )}
+                            {hasUsableImage && (
+                                <>
+                                    <div className="sc-segmented" role="radiogroup" aria-label="ছবির ফোকাস">
+                                        {FOCAL_POSITIONS.map((pos) => (
+                                            <button
+                                                key={pos.id}
+                                                type="button"
+                                                role="radio"
+                                                aria-checked={focalId === pos.id}
+                                                className={`sc-seg-btn ${focalId === pos.id ? 'active' : ''}`}
+                                                onClick={() => handleFocalChange(pos.id)}
+                                            >
+                                                {pos.label}
+                                            </button>
+                                        ))}
+                                    </div>
+                                    <div className="sc-zoom-row">
+                                        <ZoomIn size={14} className="sc-zoom-icon" />
+                                        <input
+                                            type="range"
+                                            min={1}
+                                            max={2.5}
+                                            step={0.05}
+                                            value={photoZoom}
+                                            onChange={(e) => setPhotoZoom(Number(e.target.value))}
+                                            className="sc-zoom-slider"
+                                            aria-label="ছবির জুম"
+                                        />
+                                        <span className="sc-zoom-value">{Math.round(photoZoom * 100)}%</span>
+                                        {hasCustomFraming && (
+                                            <button
+                                                type="button"
+                                                className="sc-mini-btn sc-mini-btn--reset"
+                                                onClick={handleResetPhotoFraming}
+                                                title="জুম ও অবস্থান রিসেট করুন"
+                                                aria-label="জুম ও অবস্থান রিসেট"
+                                            >
+                                                <RotateCcw size={12} />
+                                            </button>
+                                        )}
+                                    </div>
+                                </>
+                            )}
+                        </div>
 
                         {/* Quick Toggles */}
                         <div className="sc-control-group">
@@ -1040,8 +1400,116 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                 >
                                     <span>ফুটার বার্তা</span>
                                 </button>
+                                {hasUsableImage && (
+                                    <button
+                                        type="button"
+                                        aria-pressed={caricatureStyle !== 'none'}
+                                        className={`sc-chip-toggle sc-chip-caricature ${caricatureStyle !== 'none' ? 'active' : ''}`}
+                                        onClick={handleToggleCaricature}
+                                        disabled={caricatureLoading}
+                                        title="স্যাটায়ার সংবাদের জন্য ছবিকে মজার ক্যারিকেচারে রূপান্তর করুন"
+                                    >
+                                        {caricatureLoading ? (
+                                            <Loader2 size={14} className="sc-spin" />
+                                        ) : (
+                                            <Smile size={14} />
+                                        )}
+                                        <span>ক্যারিকেচার</span>
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    aria-pressed={isEditingText}
+                                    className={`sc-chip-toggle ${isEditingText || hasCustomText ? 'active' : ''}`}
+                                    onClick={() => setIsEditingText((prev) => !prev)}
+                                    title="শিরোনাম, সারাংশ বা ক্যাটাগরি সম্পাদনা করুন"
+                                >
+                                    <Pencil size={14} />
+                                    <span>টেক্সট এডিট</span>
+                                </button>
                             </div>
                         </div>
+
+                        {/* Inline Text Editor Panel */}
+                        {isEditingText && (
+                            <div className="sc-control-group sc-text-editor-panel">
+                                <div className="sc-control-label-row">
+                                    <span className="sc-control-label">টেক্সট সম্পাদনা</span>
+                                    {hasCustomText && (
+                                        <button
+                                            type="button"
+                                            className="sc-mini-btn sc-mini-btn--reset"
+                                            onClick={handleResetCustomText}
+                                        >
+                                            <RotateCcw size={12} />
+                                            <span>রিসেট</span>
+                                        </button>
+                                    )}
+                                </div>
+                                <label className="sc-editor-field">
+                                    <span className="sc-editor-field-label">শিরোনাম</span>
+                                    <textarea
+                                        rows={2}
+                                        className="sc-editor-textarea"
+                                        value={effectiveTitle}
+                                        onChange={(e) => setCustomTitle(e.target.value)}
+                                        placeholder="ফটো কার্ডের শিরোনাম লিখুন..."
+                                    />
+                                </label>
+                                <label className="sc-editor-field">
+                                    <span className="sc-editor-field-label">সারাংশ</span>
+                                    <textarea
+                                        rows={2}
+                                        className="sc-editor-textarea"
+                                        value={effectiveSummary}
+                                        onChange={(e) => {
+                                            setCustomSummary(e.target.value);
+                                            if (!showSummary && e.target.value.trim()) {
+                                                setShowSummary(true);
+                                            }
+                                        }}
+                                        placeholder="সংক্ষিপ্ত সারাংশ বা স্যাটায়ার ক্যাপশন..."
+                                    />
+                                </label>
+                                <label className="sc-editor-field">
+                                    <span className="sc-editor-field-label">ক্যাটাগরি / ট্যাগ</span>
+                                    <input
+                                        type="text"
+                                        className="sc-editor-input"
+                                        value={effectiveCategory}
+                                        onChange={(e) => setCustomCategory(e.target.value)}
+                                        placeholder="যেমন: ব্যঙ্গসংবাদ, ব্রেকিং..."
+                                    />
+                                </label>
+                            </div>
+                        )}
+
+                        {/* Caricature Style Picker (shown when Caricature mode is active) */}
+                        {hasUsableImage && caricatureStyle !== 'none' && (
+                            <div className="sc-control-group sc-caricature-panel">
+                                <span className="sc-control-label">ক্যারিকেচার স্টাইল (স্যাটায়ার)</span>
+                                <div
+                                    className="sc-segmented"
+                                    role="radiogroup"
+                                    aria-label="ক্যারিকেচার স্টাইল"
+                                >
+                                    {CARICATURE_STYLES.map((styleOpt) => (
+                                        <button
+                                            key={styleOpt.id}
+                                            type="button"
+                                            role="radio"
+                                            aria-checked={caricatureStyle === styleOpt.id}
+                                            className={`sc-seg-btn ${caricatureStyle === styleOpt.id ? 'active' : ''}`}
+                                            onClick={() => setCaricatureStyle(styleOpt.id)}
+                                            disabled={caricatureLoading}
+                                            title={styleOpt.description}
+                                        >
+                                            {styleOpt.label}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
 
                         {/* Status banner */}
                         {statusMessage && (

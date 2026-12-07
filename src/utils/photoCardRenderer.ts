@@ -14,6 +14,9 @@ export interface PhotoCardRenderOptions {
   imageUrl?: string | null;
   hasUsableImage: boolean;
   focalId: string;
+  photoZoom?: number;
+  photoPanX?: number;
+  photoPanY?: number;
   source: string;
   sourceColor: string;
   category: string;
@@ -77,7 +80,10 @@ function drawCoverImage(
   dw: number,
   dh: number,
   focalYRatio: number,
-  radius = 0
+  radius = 0,
+  zoom = 1,
+  panX = 0,
+  panY = 0
 ) {
   ctx.save();
   if (radius > 0) {
@@ -87,6 +93,18 @@ function drawCoverImage(
     ctx.beginPath();
     ctx.rect(dx, dy, dw, dh);
     ctx.clip();
+  }
+
+  const safeZoom = Number.isFinite(zoom) ? Math.max(1, Math.min(3, zoom)) : 1;
+  const safePanX = Number.isFinite(panX) ? Math.max(-50, Math.min(50, panX)) : 0;
+  const safePanY = Number.isFinite(panY) ? Math.max(-50, Math.min(50, panY)) : 0;
+
+  if (safeZoom !== 1 || safePanX !== 0 || safePanY !== 0) {
+    const cx = dx + dw / 2;
+    const cy = dy + dh / 2;
+    ctx.translate(cx + (safePanX / 100) * dw, cy + (safePanY / 100) * dh);
+    ctx.scale(safeZoom, safeZoom);
+    ctx.translate(-cx, -cy);
   }
 
   const imgRatio = img.naturalWidth / img.naturalHeight;
@@ -292,6 +310,9 @@ export async function renderPhotoCardToCanvas(
     imageUrl,
     hasUsableImage,
     focalId,
+    photoZoom = 1,
+    photoPanX = 0,
+    photoPanY = 0,
     source,
     sourceColor,
     category,
@@ -368,7 +389,7 @@ export async function renderPhotoCardToCanvas(
         : 0.46;
     const mediaH = Math.round(H * mediaHeightRatio);
     if (photoImg) {
-      drawCoverImage(ctx, photoImg, mediaX, mediaY, mediaW, mediaH, focalY, 12);
+      drawCoverImage(ctx, photoImg, mediaX, mediaY, mediaW, mediaH, focalY, 12, photoZoom, photoPanX, photoPanY);
     } else {
       ctx.fillStyle = '#e2e8f0';
       drawRoundedRect(ctx, mediaX, mediaY, mediaW, mediaH, 12);
@@ -478,7 +499,7 @@ export async function renderPhotoCardToCanvas(
         : 0.48;
     const mediaH = Math.round(H * mediaHeightRatio);
     if (photoImg) {
-      drawCoverImage(ctx, photoImg, mediaX, mediaY, mediaW, mediaH, focalY, 10);
+      drawCoverImage(ctx, photoImg, mediaX, mediaY, mediaW, mediaH, focalY, 10, photoZoom, photoPanX, photoPanY);
     } else {
       ctx.fillStyle = '#1e293b';
       drawRoundedRect(ctx, mediaX, mediaY, mediaW, mediaH, 10);
@@ -551,7 +572,7 @@ export async function renderPhotoCardToCanvas(
     if (photoImg) {
       ctx.save();
       ctx.globalAlpha = 0.24;
-      drawCoverImage(ctx, photoImg, 0, 0, W, H, focalY);
+      drawCoverImage(ctx, photoImg, 0, 0, W, H, focalY, 0, photoZoom, photoPanX, photoPanY);
       ctx.restore();
     }
 
@@ -652,7 +673,7 @@ export async function renderPhotoCardToCanvas(
   ctx.fillRect(0, 0, W, H);
 
   if (photoImg) {
-    drawCoverImage(ctx, photoImg, 0, 0, W, H, focalY);
+    drawCoverImage(ctx, photoImg, 0, 0, W, H, focalY, 0, photoZoom, photoPanX, photoPanY);
   } else {
     const fallbackGrad = ctx.createLinearGradient(0, 0, W, H);
     fallbackGrad.addColorStop(0, '#1e293b');

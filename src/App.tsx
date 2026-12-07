@@ -1752,6 +1752,7 @@ function App() {
           <DailyDigest
             isOpen={showDigest}
             onClose={() => setShowDigest(false)}
+            onSelectArticle={handleCardClick}
             news={allNews}
             categories={DIGEST_CATEGORY_IDS}
           />
