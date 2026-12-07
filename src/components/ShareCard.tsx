@@ -9,11 +9,17 @@ import {
     Copy,
     Check,
     Sparkles,
+    AlignLeft,
     AlertCircle,
     Loader2
 } from 'lucide-react';
 import { parsePublicationDate } from '../utils/dateUtils';
 import { useModalFocusTrap } from '../utils/useModalFocusTrap';
+import {
+    generateExtractiveSummary,
+    requestFullArticleSummary,
+    subscribeArticleSummary
+} from '../utils/textAnalysis';
 import {
     getPreference,
     setPreference,
@@ -25,6 +31,7 @@ import {
     FOCAL_POSITIONS,
     parseHeadlineSegments,
     getHeadlineFontSize,
+    getSummaryFontSize,
     escapeCssUrl,
     resolveImageToDataUrl
 } from '../utils/photoCardUtils';
@@ -47,6 +54,7 @@ interface PhotoCardPrefs {
     focalId: string;
     highlightEnabled: boolean;
     showCategory: boolean;
+    showSummary: boolean;
     showCta: boolean;
 }
 
@@ -54,6 +62,8 @@ interface PhotoCardSurfaceProps {
     template: string;
     ratio: RatioSpec;
     title: string;
+    summary?: string;
+    showSummary: boolean;
     imageUrl?: string | null;
     hasUsableImage: boolean;
     focalCssValue: string;
@@ -71,6 +81,8 @@ function PhotoCardSurface({
     template,
     ratio,
     title,
+    summary,
+    showSummary,
     imageUrl,
     hasUsableImage,
     focalCssValue,
@@ -83,14 +95,22 @@ function PhotoCardSurface({
     showCta,
     ctaText
 }: PhotoCardSurfaceProps) {
+    const trimmedSummary = showSummary ? (summary || '').trim() : '';
+    const hasSummary = trimmedSummary.length > 0;
+
     const headlineSegments = useMemo(
         () => parseHeadlineSegments(title, highlightEnabled),
         [title, highlightEnabled]
     );
 
     const headlineFontSize = useMemo(
-        () => getHeadlineFontSize(title, template, ratio.id),
-        [title, template, ratio.id]
+        () => getHeadlineFontSize(title, template, ratio.id, hasSummary),
+        [title, template, ratio.id, hasSummary]
+    );
+
+    const summaryFontSize = useMemo(
+        () => getSummaryFontSize(template, ratio.id),
+        [template, ratio.id]
     );
 
     const safeAccent = sourceColor || '#dc2626';
@@ -132,6 +152,15 @@ function PhotoCardSurface({
         </div>
     );
 
+    const renderSummary = () =>
+        hasSummary ? (
+            <p className="pc-summary" style={{ fontSize: `${summaryFontSize}px` }}>
+                {trimmedSummary}
+            </p>
+        ) : null;
+
+    const summaryModifier = hasSummary ? ' pc-has-summary' : '';
+
     const canvasStyle = {
         width: `${ratio.width}px`,
         height: `${ratio.height}px`,
@@ -141,7 +170,7 @@ function PhotoCardSurface({
     if (template === 'editorial-light') {
         return (
             <div
-                className={`pc-canvas pc-tpl-editorial pc-ratio-${ratio.id}`}
+                className={`pc-canvas pc-tpl-editorial pc-ratio-${ratio.id}${summaryModifier}`}
                 style={canvasStyle}
             >
                 <div className="pc-editorial-top-rule" />
@@ -168,6 +197,7 @@ function PhotoCardSurface({
                         </div>
                     )}
                     {renderHeadline()}
+                    {renderSummary()}
                 </div>
 
                 <div className="pc-editorial-footer">
@@ -183,7 +213,7 @@ function PhotoCardSurface({
     if (template === 'breaking-band') {
         return (
             <div
-                className={`pc-canvas pc-tpl-breaking pc-ratio-${ratio.id}`}
+                className={`pc-canvas pc-tpl-breaking pc-ratio-${ratio.id}${summaryModifier}`}
                 style={canvasStyle}
             >
                 <div className="pc-breaking-corner-stripes" aria-hidden="true" />
@@ -208,6 +238,7 @@ function PhotoCardSurface({
 
                 <div className="pc-breaking-body">
                     {renderHeadline()}
+                    {renderSummary()}
                     {showCta && <p className="pc-breaking-cta">{ctaText}</p>}
                 </div>
 
@@ -224,7 +255,7 @@ function PhotoCardSurface({
     if (template === 'quote-card') {
         return (
             <div
-                className={`pc-canvas pc-tpl-quote pc-ratio-${ratio.id}`}
+                className={`pc-canvas pc-tpl-quote pc-ratio-${ratio.id}${summaryModifier}`}
                 style={canvasStyle}
             >
                 {hasUsableImage && (
@@ -244,6 +275,7 @@ function PhotoCardSurface({
                     <div className="pc-quote-center">
                         <div className="pc-quote-mark" aria-hidden="true">“</div>
                         {renderHeadline()}
+                        {renderSummary()}
                         <div className="pc-quote-divider" />
                         {source && (
                             <div className="pc-quote-attribution">
@@ -268,7 +300,7 @@ function PhotoCardSurface({
     // Default: 'tv-dark' (Jamuna TV / Somoy TV Full-Bleed style)
     return (
         <div
-            className={`pc-canvas pc-tpl-tv-dark pc-ratio-${ratio.id}`}
+            className={`pc-canvas pc-tpl-tv-dark pc-ratio-${ratio.id}${summaryModifier}`}
             style={canvasStyle}
         >
             {hasUsableImage ? (
@@ -298,6 +330,7 @@ function PhotoCardSurface({
                     <div className="pc-tv-accent-bar" aria-hidden="true" />
                     <div className="pc-tv-headline-col">
                         {renderHeadline()}
+                        {renderSummary()}
                         {showCta && <p className="pc-tv-cta">{ctaText}</p>}
                     </div>
                 </div>
@@ -336,7 +369,10 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const [focalId, setFocalId] = useState('top');
     const [highlightEnabled, setHighlightEnabled] = useState(true);
     const [showCategory, setShowCategory] = useState(true);
+    const [showSummary, setShowSummary] = useState(true);
     const [showCta, setShowCta] = useState(true);
+    const [fullSummary, setFullSummary] = useState('');
+    const [summaryLoading, setSummaryLoading] = useState(false);
     const [imageBroken, setImageBroken] = useState(false);
     const [exportImageUrl, setExportImageUrl] = useState<string | null>(null);
     const imageDataUrlPromiseRef = useRef<Promise<string | null> | null>(null);
@@ -347,8 +383,76 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         focalId: 'top',
         highlightEnabled: true,
         showCategory: true,
+        showSummary: true,
         showCta: true
     });
+
+    const articleKey = String(news?.id || news?.link || '');
+    const inlineBody = news?.contentHtml || news?.content || news?.shortContent || '';
+    const newsRef = useRef(news);
+    newsRef.current = news;
+
+    // Instant synchronous summary from already-available article text (0ms, never blocks on network/queues)
+    const instantSummary = useMemo(() => {
+        const prebuilt = typeof news?.summary === 'string' ? news.summary.trim() : '';
+        if (prebuilt.length >= 25) return prebuilt;
+        if (inlineBody.trim().length >= 50) {
+            return generateExtractiveSummary(inlineBody, title);
+        }
+        return '';
+    }, [news?.summary, inlineBody, title]);
+
+    const activeSummary = fullSummary || instantSummary;
+
+    // Upgrade to cached/scraped whole-article summary in the background with priority & strict timeout
+    useEffect(() => {
+        setFullSummary('');
+        const currentNews = newsRef.current;
+        if (!currentNews) {
+            setSummaryLoading(false);
+            return undefined;
+        }
+
+        let cancelled = false;
+        const controller = new AbortController();
+
+        const unsub = articleKey
+            ? subscribeArticleSummary(articleKey, (updated) => {
+                  if (!cancelled && updated) {
+                      setFullSummary(updated);
+                      setSummaryLoading(false);
+                  }
+              })
+            : () => {};
+
+        // Safety timer guarantees the chip spinner can never hang indefinitely
+        const spinnerTimeout = setTimeout(() => {
+            if (!cancelled) {
+                setSummaryLoading(false);
+                controller.abort();
+            }
+        }, 8000);
+
+        setSummaryLoading(true);
+        requestFullArticleSummary(currentNews, { signal: controller.signal, priority: true })
+            .then((summary) => {
+                if (!cancelled && summary) {
+                    setFullSummary(summary);
+                }
+            })
+            .catch(() => {})
+            .finally(() => {
+                clearTimeout(spinnerTimeout);
+                if (!cancelled) setSummaryLoading(false);
+            });
+
+        return () => {
+            cancelled = true;
+            clearTimeout(spinnerTimeout);
+            controller.abort();
+            unsub();
+        };
+    }, [articleKey, title, inlineBody]);
 
     // Hydrate saved Photo Card Studio preferences from SQLite on open
     useEffect(() => {
@@ -384,6 +488,10 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                 if (typeof saved.showCategory === 'boolean') {
                     next.showCategory = saved.showCategory;
                     setShowCategory(saved.showCategory);
+                }
+                if (typeof saved.showSummary === 'boolean') {
+                    next.showSummary = saved.showSummary;
+                    setShowSummary(saved.showSummary);
                 }
                 if (typeof saved.showCta === 'boolean') {
                     next.showCta = saved.showCta;
@@ -435,6 +543,14 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         setShowCategory((prev) => {
             const next = !prev;
             persistPhotoCardPrefs({ showCategory: next });
+            return next;
+        });
+    }, [persistPhotoCardPrefs]);
+
+    const handleToggleSummary = useCallback(() => {
+        setShowSummary((prev) => {
+            const next = !prev;
+            persistPhotoCardPrefs({ showSummary: next });
             return next;
         });
     }, [persistPhotoCardPrefs]);
@@ -590,6 +706,8 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                 template,
                 ratio: activeRatio,
                 title,
+                summary: activeSummary,
+                showSummary,
                 imageUrl: safePhotoUrl || image,
                 hasUsableImage,
                 focalId,
@@ -619,6 +737,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         });
     }, [
         activeRatio,
+        activeSummary,
         category,
         exportImageUrl,
         focalId,
@@ -628,6 +747,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         image,
         showCategory,
         showCta,
+        showSummary,
         source,
         sourceColor,
         template,
@@ -738,6 +858,8 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         template,
         ratio: activeRatio,
         title,
+        summary: activeSummary,
+        showSummary,
         imageUrl: exportImageUrl || image,
         hasUsableImage,
         focalCssValue: activeFocal.cssValue,
@@ -896,6 +1018,19 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                     onClick={handleToggleCategory}
                                 >
                                     <span>ক্যাটাগরি</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    aria-pressed={showSummary}
+                                    className={`sc-chip-toggle ${showSummary ? 'active' : ''}`}
+                                    onClick={handleToggleSummary}
+                                >
+                                    {summaryLoading && showSummary && !activeSummary ? (
+                                        <Loader2 size={14} className="sc-spin" />
+                                    ) : (
+                                        <AlignLeft size={14} />
+                                    )}
+                                    <span>সারাংশ</span>
                                 </button>
                                 <button
                                     type="button"

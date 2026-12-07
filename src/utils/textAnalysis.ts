@@ -32,7 +32,8 @@ export interface NativeAiSummarizerInstance {
 }
 
 export interface NativeAiSummarizerFactory {
-    capabilities: () => Promise<{ available: string }>;
+    capabilities?: () => Promise<{ available: string }>;
+    availability?: () => Promise<string>;
     create: (options?: {
         type?: string;
         format?: string;
@@ -48,6 +49,7 @@ export interface NativeAiApi {
 declare global {
     interface Window {
         ai?: NativeAiApi;
+        Summarizer?: NativeAiSummarizerFactory;
     }
 }
 
@@ -225,13 +227,14 @@ export function getSmartCategory(text: unknown): string {
 }
 
 // Documented processing bounds for summary generation
-export const MAX_SUMMARY_INPUT_CHARS = 6000;
-export const MAX_SUMMARY_SENTENCES = 25;
+export const MAX_SUMMARY_INPUT_CHARS = 8000;
+export const MAX_SUMMARY_SENTENCES = 30;
 export const SUMMARY_CONCURRENCY_LIMIT = 2;
 export const FULL_SUMMARY_MIN_CONTENT_CHARS = 380;
-export const MAX_CARD_SUMMARY_CHARS = 210;
+export const MAX_CARD_SUMMARY_CHARS = 215;
 export const HARD_MAX_CARD_SUMMARY_CHARS = 240;
 export const BACKGROUND_SCRAPE_CONCURRENCY = 2;
+const SUMMARY_ALGO_VERSION = 'v2';
 
 const summaryCache = new Map<string, string>();
 const summaryCacheTimestamps = new Map<string, number>();
@@ -265,7 +268,7 @@ const hashText = (str: unknown): string => {
 };
 
 export const getSummaryContentHash = (content: unknown, title: string = ''): string =>
-    hashText(`${title || ''}::${content || ''}`);
+    hashText(`${SUMMARY_ALGO_VERSION}::${title || ''}::${content || ''}`);
 
 export const getSummaryCacheKey = (articleId: unknown, content: unknown, title: string = ''): string => {
     const idPart = String(articleId || 'anon');
@@ -450,9 +453,111 @@ export const isScrapedContentRelevantToTitle = (
     return false;
 };
 
-const SUMMARY_LEADING_PREFIX_REGEX = /^(?:(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|staff\s*correspondent|online\s*desk)\s*[:\-–—|]+\s*|(?:ঢাকা|চট্টগ্রাম|সিলেট|রাজশাহী|খুলনা|বরিশাল|রংপুর|ময়মনসিংহ|কুমিল্লা|গাজীপুর|নারায়ণগঞ্জ|কক্সবাজার|যশোর|বগুড়া|লন্ডন|ওয়াশিংটন|নিউইয়র্ক|নয়াদিল্লি|কলকাতা|DHAKA|CHATTOGRAM|CHITTAGONG|SYLHET|LONDON|WASHINGTON|NEW\s+YORK)(?:\s*,\s*[A-Za-z0-9\s.]{2,15})?(?:\s*\((?:UNB|BSS|Reuters|AFP|AP|বাসস|ইউএনবি)\))?\s*[:\-–—]\s*)/i;
-const SUMMARY_INFO_SIGNAL_REGEX = /(?:জানান|বলেন|জানিয়েছেন|ঘোষণা|সিদ্ধান্ত|অনুমোদন|নিহত|আহত|আটক|গ্রেপ্তার|উদ্ধার|অভিযোগ|দাবি|নির্দেশ|শুরু|বন্ধ|চালু|বৃদ্ধি|হ্রাস|বাজেট|মামলা|রায়|announced|confirmed|reported|said|approved|arrested|killed|injured|launched|decided)/i;
+const SUMMARY_LEADING_PREFIX_REGEX = /^(?:(?:নিজস্ব\s*প্রতিবেদক|স্টাফ\s*রিপোর্টার|অনলাইন\s*ডেস্ক|ডেস্ক\s*রিপোর্ট|বিশেষ\s*প্রতিনিধি|বিনোদন\s*প্রতিবেদক|ক্রীড়া\s*প্রতিবেদক|খেলা\s*ডেস্ক|বিনোদন\s*ডেস্ক|staff\s*correspondent|online\s*desk|entertainment\s*desk|sports\s*desk)\s*[:\-–—|]+\s*|(?:ঢাকা|চট্টগ্রাম|সিলেট|রাজশাহী|খুলনা|বরিশাল|রংপুর|ময়মনসিংহ|কুমিল্লা|গাজীপুর|নারায়ণগঞ্জ|কক্সবাজার|যশোর|বগুড়া|লন্ডন|ওয়াশিংটন|নিউইয়র্ক|নয়াদিল্লি|কলকাতা|DHAKA|CHATTOGRAM|CHITTAGONG|SYLHET|LONDON|WASHINGTON|NEW\s+YORK)(?:\s*,\s*[A-Za-z0-9\s.]{2,15})?(?:\s*\((?:UNB|BSS|Reuters|AFP|AP|বাসস|ইউএনবি)\))?\s*[:\-–—]\s*)/i;
+const SUMMARY_INFO_SIGNAL_REGEX = /(?:জানান|বলেন|জানিয়েছেন|ঘোষণা|সিদ্ধান্ত|অনুমোদন|নিহত|আহত|আটক|গ্রেপ্তার|উদ্ধার|অভিযোগ|দাবি|নির্দেশ|শুরু|বন্ধ|চালু|বৃদ্ধি|হ্রাস|বাজেট|মামলা|রায়|পদক্ষেপ|সতর্ক|আহ্বান|লক্ষ্যমাত্রা|চুক্তি|উদ্বোধন|পুনরুদ্ধার|বাতিল|স্থগিত|announced|confirmed|reported|said|approved|arrested|killed|injured|launched|decided|ordered|warned|recovered|suspended)/i;
+const SUMMARY_CAUSAL_SIGNAL_REGEX = /(?:কারণ|কারণে|কেননা|ফলে|যার\s+ফলে|এর\s+ফলে|প্রভাবে|প্রেক্ষিতে|মূলত|হতাশ|ক্ষোভ|ক্ষুব্ধ|দুঃখ|মন\s*খারাপ|মুছে|হারিয়ে|হ্যাক|ক্ষতিগ্রস্ত|সংকট|সমস্যা|চাপে|উদ্দেশ্যে|ব্যাখ্যা|অভিযোগ\s*করেন|দাবি\s*করেন|because|due\s+to|caused|resulted|following|amid|citing|explained|reason|impact|lost|deleted|hacked)/i;
+const SUMMARY_OUTCOME_SIGNAL_REGEX = /(?:অবশেষে|ফলে|সিদ্ধান্ত|লক্ষ্যমাত্রা|আগামী|নির্দেশ|সতর্ক|আহ্বান|পদক্ষেপ|চালু|বন্ধ|সমাধান|প্রত্যাশা|আশঙ্কা|সম্ভাবনা|উদ্যোগ|eventually|expected|planned|will\s+begin|urged|advised|measures|outcome|impact|warned)/i;
+const SUMMARY_META_FILLER_REGEX = /^(?:সম্প্রতি|গতকাল|আজ|রবিবার|সোমবার|মঙ্গলবার|বুধবার|বৃহস্পতিবার|শুক্রবার|শনিবার)?\s*(?:এক\s+)?(?:ফেসবুক\s*পোস্টে|স্ট্যাটাসে|ভিডিও\s*বার্তায়|সাক্ষাৎকারে|বিবৃতিতে|সংবাদ\s*সম্মেলনে)\s+(?:তিনি|তাঁরা|তারা)\s+(?:এ\s*কথা|এই\s*কথা|বিষয়টি|এসব\s*কথা|এমনটাই)\s+(?:জানান|বলেন|লেখেন|তুলে\s*ধরেন|প্রকাশ\s*করেন)[।.]?$|^(?:এ\s*নিয়ে|বিষয়টি\s*নিয়ে|ঘটনাটি\s*নিয়ে)\s+(?:সামাজিক\s*যোগাযোগমাধ্যমে|নেটদুনিয়ায়|সর্বত্র|দেশজুড়ে)\s+(?:ব্যাপক\s+)?(?:আলোচনা|সমালোচনা|তোলপাড়|বিতর্ক)\s+(?:চলছে|শুরু\s*হয়েছে|সৃষ্টি\s*হয়েছে)[।.]?$|^(?:নিচে|নিম্নে)\s+(?:তার|তাঁর|তাদের)\s+(?:পোস্টটি|বক্তব্য|বিবৃতি)\s+(?:তুলে\s*ধরা|দেওয়া)\s+হলো/i;
+const SUMMARY_DANGLING_OPENER_REGEX = /^(?:তিনি\s+আরও|এছাড়াও?|এছাড়া\s+তিনি|তবে\s+তিনি|এরপর\s+তিনি|সেখানে\s+তিনি|এ\s+বিষয়ে\s+তিনি|এমনকি\s+তিনি|তখন\s+তিনি|ওদিকে|অন্যদিকে|পাশাপাশি\s+তিনি|he\s+also|she\s+also|they\s+also|moreover|furthermore|additionally|however,\s+(?:he|she|they|it))\b/i;
 const TRUNCATED_FRAGMENT_REGEX = /(?:\(\s*\.{2,}|…|\.{3}|,\s*$|\(\s*[^\)]{0,25}$)/;
+
+// Expanded journalistic & functional stopwords for semantic TF-IDF summary scoring
+const SUMMARY_STOP_WORDS = new Set<string>([
+    ...STOP_WORDS,
+    'তিনি', 'তার', 'তাঁর', 'তাদের', 'তাঁদের', 'তারা', 'তাঁরা', 'নিজের', 'নিজে', 'নিজ',
+    'আমাদের', 'আমার', 'আমি', 'আমরা', 'আপনার', 'আপনি', 'তোমার', 'এরপর', 'তবুও',
+    'এছাড়াও', 'এছাড়া', 'আরও', 'আরো', 'বলেছেন', 'বলেছিলেন', 'জানিয়েছেন', 'জানা',
+    'হয়েছে', 'হয়েছিল', 'হয়', 'হবে', 'করেছেন', 'রয়েছেন', 'থাকেন', 'দেখা', 'বলা',
+    'একটি', 'একজন', 'সেটি', 'এটি', 'এটা', 'সেটা', 'যেটা', 'যাতে', 'যেন', 'তাই',
+    'কিংবা', 'অর্থাৎ', 'মূলত', 'প্রায়', 'অবশ্য', 'ইতোমধ্যে', 'ইতিমধ্যে', 'সম্প্রতি',
+    'বর্তমানে', 'উল্লেখ্য', 'সময়', 'সময়ে', 'কথা', 'জানিয়ে', 'বলে', 'করে', 'হয়ে',
+    'থাকা', 'থেকে', 'নিয়ে', 'দিয়ে', 'পাওয়া', 'হওয়া', 'করা', 'থাকতে', 'হচ্ছে',
+    'the', 'and', 'for', 'that', 'with', 'this', 'from', 'have', 'has', 'had',
+    'was', 'were', 'are', 'been', 'will', 'would', 'could', 'should', 'their',
+    'they', 'them', 'his', 'her', 'its', 'also', 'said', 'told', 'more', 'into',
+    'over', 'after', 'about', 'which', 'while', 'where', 'when', 'what', 'who'
+]);
+
+// Common Bangla inflectional suffixes ordered longest-first for lightweight morphological stemming
+const BANGLA_SUFFIXES = [
+    'গুলোর', 'গুলির', 'গুলোকে', 'গুলিকে', 'গুলোতে', 'গুলিতে', 'দেরকে', 'টিকে', 'টাকে',
+    'গুলোর', 'গুলো', 'গুলি', 'দের', 'টির', 'টার', 'খানা', 'খানি', 'ভাবে', 'সহ',
+    'য়ের', 'য়ে', 'ের', 'কে', 'তে', 'টি', 'টা', 'র', 'ে', 'য়'
+];
+
+const stemSummaryToken = (raw: string): string => {
+    const w = raw.trim().toLowerCase();
+    if (w.length <= 3) return w;
+
+    if (/[\u0980-\u09FF]/.test(w)) {
+        for (const suffix of BANGLA_SUFFIXES) {
+            if (w.endsWith(suffix) && w.length - suffix.length >= 3) {
+                return w.slice(0, -suffix.length);
+            }
+        }
+        return w;
+    }
+
+    // Lightweight English stemmer for English BanglaNews portals (Daily Star, TBS, etc.)
+    if (/^[a-z]+$/.test(w) && w.length >= 5) {
+        if (w.endsWith('ies') && w.length > 5) return `${w.slice(0, -3)}y`;
+        if (w.endsWith('ing') && w.length > 6) return w.slice(0, -3);
+        if (w.endsWith('ed') && w.length > 5) return w.slice(0, -2);
+        if (w.endsWith('es') && w.length > 5) return w.slice(0, -2);
+        if (w.endsWith('s') && !w.endsWith('ss') && w.length > 4) return w.slice(0, -1);
+    }
+    return w;
+};
+
+const extractSemanticStems = (text: string): string[] => {
+    const tokens = normalizeBanglaText(text || '')
+        .replace(/[।\-,|!?"'`:;()[\]{}“”‘’—–/\\]/g, ' ')
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((w) => w.length > 1 && !SUMMARY_STOP_WORDS.has(w));
+
+    const stems: string[] = [];
+    for (const token of tokens) {
+        const stem = stemSummaryToken(token);
+        if (stem.length > 1 && !SUMMARY_STOP_WORDS.has(stem)) {
+            stems.push(stem);
+        }
+    }
+    return stems;
+};
+
+const buildTfIdfVector = (stems: string[], idf: Map<string, number>): { vec: Map<string, number>; norm: number } => {
+    const counts = new Map<string, number>();
+    for (const stem of stems) {
+        counts.set(stem, (counts.get(stem) ?? 0) + 1);
+    }
+    const vec = new Map<string, number>();
+    let sumSq = 0;
+    const total = Math.max(1, stems.length);
+    for (const [stem, count] of counts.entries()) {
+        const tf = 0.5 + 0.5 * (count / total);
+        const weight = tf * (idf.get(stem) ?? 1.0);
+        vec.set(stem, weight);
+        sumSq += weight * weight;
+    }
+    return { vec, norm: Math.sqrt(sumSq) || 1 };
+};
+
+const cosineSim = (
+    a: { vec: Map<string, number>; norm: number },
+    b: { vec: Map<string, number>; norm: number }
+): number => {
+    if (a.vec.size === 0 || b.vec.size === 0) return 0;
+    const [smaller, larger] = a.vec.size <= b.vec.size ? [a.vec, b.vec] : [b.vec, a.vec];
+    let dot = 0;
+    for (const [term, w] of smaller.entries()) {
+        const other = larger.get(term);
+        if (other !== undefined) {
+            dot += w * other;
+        }
+    }
+    return dot / (a.norm * b.norm);
+};
 
 /**
  * Cleanly fits a single long sentence into `maxChars` at a clause/word boundary
@@ -488,17 +593,21 @@ const ensureTerminalPunctuation = (sentence: string): string => {
 };
 
 /**
- * Deterministic, sentence-bounded TextRank + journalistic-signal extractive summarizer.
- * Caps input length at MAX_SUMMARY_INPUT_CHARS and candidate sentences at MAX_SUMMARY_SENTENCES.
- * Always produces a crisp 1–2 sentence summary that fits within 2–3 card lines without mid-word cutoffs.
+ * Context-aware whole-article semantic summarizer (Bangla + English).
+ * Combines morphological stemming, TF-IDF whole-document centroid similarity,
+ * weighted TextRank, causal/outcome discourse signals, headline complementarity,
+ * and coverage-aware Maximal Marginal Relevance (MMR) across the entire article
+ * (opening, middle body, and conclusion) to convey the full gist in 1–3 crisp sentences.
  */
 export function generateExtractiveSummary(
     content: unknown,
     title: string = '',
-    options: { maxChars?: number } = {}
+    options: { maxChars?: number; maxSentences?: number } = {}
 ): string {
     if (!content || typeof content !== 'string') return '';
     const maxChars = options.maxChars ?? MAX_CARD_SUMMARY_CHARS;
+    const hardLimit = Math.max(maxChars, HARD_MAX_CARD_SUMMARY_CHARS);
+    const maxSelectedSentences = options.maxSentences ?? 3;
 
     const normalized = polishInlinePunctuation(
         normalizeBanglaText(stripHtmlTags(content))
@@ -510,14 +619,22 @@ export function generateExtractiveSummary(
 
     const boundedContent = normalized.slice(0, MAX_SUMMARY_INPUT_CHARS);
 
-    const rawSentences = splitIntoSentences(boundedContent)
+    const filteredSentences = splitIntoSentences(boundedContent)
         .map((s) => s.replace(SUMMARY_LEADING_PREFIX_REGEX, '').trim())
         .filter((s) => s.length >= 22 && s.length < 520)
         .filter((s, idx, arr) => {
             const pos = idx === 0 || idx === arr.length - 1 ? 'edge' : 'middle';
             return !classifyTextBlock(s, { position: pos }).isBoilerplate;
-        })
-        .slice(0, MAX_SUMMARY_SENTENCES);
+        });
+
+    // Preserve both opening/body AND conclusion on very long articles
+    const rawSentences =
+        filteredSentences.length > MAX_SUMMARY_SENTENCES
+            ? [
+                  ...filteredSentences.slice(0, MAX_SUMMARY_SENTENCES - 6),
+                  ...filteredSentences.slice(-6)
+              ]
+            : filteredSentences;
 
     // Prefer complete sentences over RSS-truncated tail fragments like "মঙ্গলবার (..."
     const completeSentences = rawSentences.filter(
@@ -531,111 +648,227 @@ export function generateExtractiveSummary(
 
     if (sentences.length === 1) {
         const only = ensureTerminalPunctuation(sentences[0]);
-        return only.length <= HARD_MAX_CARD_SUMMARY_CHARS
+        return only.length <= hardLimit
             ? only
             : trimSentenceCleanly(only, maxChars);
     }
 
-    const cleanWords = (text: string): string[] => (text || '')
-        .replace(/[।\-,|!?"'`:;()[\]{}“”‘’]/g, ' ')
-        .toLowerCase()
-        .split(/\s+/)
-        .filter((w) => w.length > 1 && !STOP_WORDS.has(w));
+    const n = sentences.length;
+    const sentenceStems = sentences.map((s) => extractSemanticStems(s));
+    const sentenceStemSets = sentenceStems.map((stems) => new Set(stems));
+    const titleStemSet = new Set(extractSemanticStems(title));
 
-    const sentenceWords = sentences.map((s) => new Set(cleanWords(s)));
-    const titleWords = new Set(cleanWords(title));
-
-    const scores: number[] = new Array(sentences.length).fill(1.0);
-
-    for (let iter = 0; iter < 5; iter++) {
-        const nextScores: number[] = new Array(sentences.length).fill(0.15);
-
-        for (let i = 0; i < sentences.length; i++) {
-            for (let j = 0; j < sentences.length; j++) {
-                if (i === j) continue;
-
-                const setI = sentenceWords[i];
-                const setJ = sentenceWords[j];
-                let intersection = 0;
-                setI.forEach((w) => { if (setJ.has(w)) intersection++; });
-
-                const union = setI.size + setJ.size - intersection;
-                const similarity = union > 0 ? intersection / union : 0;
-
-                if (similarity > 0) {
-                    nextScores[i] += similarity * scores[j];
-                }
-            }
+    // 1. Compute smoothed IDF across all sentences to identify what truly defines this story
+    const docFreq = new Map<string, number>();
+    const totalTermFreq = new Map<string, number>();
+    for (let i = 0; i < n; i++) {
+        for (const stem of sentenceStems[i]) {
+            totalTermFreq.set(stem, (totalTermFreq.get(stem) ?? 0) + 1);
         }
-
-        const max = Math.max(...nextScores, 1e-6);
-        for (let i = 0; i < sentences.length; i++) scores[i] = nextScores[i] / max;
+        sentenceStemSets[i].forEach((stem) => {
+            docFreq.set(stem, (docFreq.get(stem) ?? 0) + 1);
+        });
     }
 
-    const finalRankings = sentences.map((s, idx) => {
-        let score = scores[idx];
-
-        let titleMatch = 0;
-        sentenceWords[idx].forEach((w) => { if (titleWords.has(w)) titleMatch++; });
-        score += (titleMatch / Math.max(1, titleWords.size)) * 0.45;
-
-        // Lead & early-body bias (inverted pyramid journalism)
-        if (idx === 0) score += 0.35;
-        else if (idx === 1) score += 0.22;
-        else if (idx === 2) score += 0.12;
-        else if (idx === sentences.length - 1 && SUMMARY_INFO_SIGNAL_REGEX.test(s)) score += 0.08;
-
-        // Information density: concrete numbers/stats and reporting/outcome verbs
-        if (/[0-9০-৯]+/.test(s)) score += 0.14;
-        if (SUMMARY_INFO_SIGNAL_REGEX.test(s)) score += 0.16;
-
-        // Conciseness preference for card readability
-        if (s.length >= 45 && s.length <= 145) score += 0.12;
-        else if (s.length > 220) score -= 0.18;
-
-        // Penalize sentences that merely echo the headline verbatim
-        const words = Array.from(sentenceWords[idx]);
-        const titleOverlapRatio = words.length > 0 ? titleMatch / words.length : 0;
-        if (titleOverlapRatio > 0.72) score -= 0.55;
-
-        return { text: ensureTerminalPunctuation(s), score, index: idx };
+    const idf = new Map<string, number>();
+    docFreq.forEach((df, stem) => {
+        idf.set(stem, Math.log((n + 1) / (df + 1)) + 1);
     });
 
-    const topCandidates = [...finalRankings].sort((a, b) => b.score - a.score);
-    const selected: typeof finalRankings = [];
-    const seenWords = new Set<string>();
-    let totalChars = 0;
+    // 2. Build TF-IDF vectors for every sentence and the whole-article topic centroid
+    const sentenceVectors = sentenceStems.map((stems) => buildTfIdfVector(stems, idf));
 
-    for (const cand of topCandidates) {
-        if (selected.length >= 2) break;
-        if (cand.score < 0.1) continue;
+    const centroidVec = new Map<string, number>();
+    let centroidSumSq = 0;
+    totalTermFreq.forEach((tf, stem) => {
+        const df = docFreq.get(stem) ?? 1;
+        // Core story concepts appear in >=2 sentences or in the title
+        const crossSentenceBoost = df >= 2 ? 1.35 : titleStemSet.has(stem) ? 1.2 : 0.85;
+        const w = (1 + Math.log(tf)) * (idf.get(stem) ?? 1.0) * crossSentenceBoost;
+        centroidVec.set(stem, w);
+        centroidSumSq += w * w;
+    });
+    const centroid = { vec: centroidVec, norm: Math.sqrt(centroidSumSq) || 1 };
 
-        const words = Array.from(sentenceWords[cand.index]);
-        let overlap = 0;
-        words.forEach((w) => { if (seenWords.has(w)) overlap++; });
-        const overlapRatio = overlap / Math.max(1, words.length);
+    // Top salient concepts representing the backbone of the whole article
+    const salientConcepts = new Set(
+        Array.from(centroidVec.entries())
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, Math.min(18, Math.max(8, Math.ceil(centroidVec.size * 0.35))))
+            .map(([stem]) => stem)
+    );
 
-        if (selected.length === 0) {
-            // If the #1 sentence is overly long, see if a nearly-as-good sentence fits cleanly
-            if (cand.text.length > HARD_MAX_CARD_SUMMARY_CHARS) {
-                const conciseAlt = topCandidates.find(
-                    (alt) => alt.text.length <= maxChars && alt.score >= cand.score * 0.78
-                );
-                if (conciseAlt) {
-                    selected.push(conciseAlt);
-                    totalChars = conciseAlt.text.length;
-                    sentenceWords[conciseAlt.index].forEach((w) => seenWords.add(w));
-                    continue;
+    // 3. Pairwise TF-IDF cosine similarity matrix + weighted TextRank
+    const simMatrix: number[][] = Array.from({ length: n }, () => new Array(n).fill(0));
+    for (let i = 0; i < n; i++) {
+        for (let j = i + 1; j < n; j++) {
+            const sim = cosineSim(sentenceVectors[i], sentenceVectors[j]);
+            simMatrix[i][j] = sim;
+            simMatrix[j][i] = sim;
+        }
+    }
+
+    const textRank: number[] = new Array(n).fill(1.0);
+    for (let iter = 0; iter < 5; iter++) {
+        const nextScores: number[] = new Array(n).fill(0.15);
+        for (let i = 0; i < n; i++) {
+            let sum = 0;
+            for (let j = 0; j < n; j++) {
+                if (i !== j && simMatrix[i][j] > 0.04) {
+                    sum += simMatrix[i][j] * textRank[j];
                 }
             }
-            selected.push(cand);
-            totalChars = cand.text.length;
-            words.forEach((w) => seenWords.add(w));
-        } else if (overlapRatio < 0.42 && totalChars + 1 + cand.text.length <= HARD_MAX_CARD_SUMMARY_CHARS) {
-            selected.push(cand);
-            totalChars += 1 + cand.text.length;
-            words.forEach((w) => seenWords.add(w));
+            nextScores[i] += 0.85 * sum;
         }
+        const max = Math.max(...nextScores, 1e-6);
+        for (let i = 0; i < n; i++) textRank[i] = nextScores[i] / max;
+    }
+
+    // 4. Multi-faceted contextual scoring across the whole article
+    const candidates = sentences.map((s, idx) => {
+        const stemSet = sentenceStemSets[idx];
+        const centroidSim = cosineSim(sentenceVectors[idx], centroid);
+
+        // Blend whole-article centroid relevance with TextRank centrality
+        let score = centroidSim * 0.58 + textRank[idx] * 0.42;
+
+        // Headline complementarity: reward connecting to the headline while adding NEW details,
+        // and strongly penalize sentences that merely repeat the headline
+        let titleMatch = 0;
+        stemSet.forEach((w) => {
+            if (titleStemSet.has(w)) titleMatch++;
+        });
+        const titleCoverage = titleStemSet.size > 0 ? titleMatch / titleStemSet.size : 0;
+        const sentEchoRatio = stemSet.size > 0 ? titleMatch / stemSet.size : 0;
+
+        if (titleStemSet.size > 0) {
+            if (sentEchoRatio > 0.72) {
+                score -= 0.62;
+            } else if (titleCoverage > 0 && sentEchoRatio <= 0.55) {
+                score += Math.min(0.32, titleCoverage * 0.38);
+            } else if (titleCoverage > 0) {
+                score += 0.12;
+            }
+        }
+
+        // Balanced narrative position: gentle lead anchor + conclusion/outcome awareness
+        const relPos = n > 1 ? idx / (n - 1) : 0;
+        if (idx === 0) score += 0.18;
+        else if (idx === 1) score += 0.11;
+        else if (relPos >= 0.72 && (SUMMARY_OUTCOME_SIGNAL_REGEX.test(s) || SUMMARY_CAUSAL_SIGNAL_REGEX.test(s))) {
+            score += 0.14;
+        }
+
+        // Causal/explanatory ("why"), outcome ("what next"), and concrete-fact signals
+        if (SUMMARY_CAUSAL_SIGNAL_REGEX.test(s)) score += 0.22;
+        if (SUMMARY_INFO_SIGNAL_REGEX.test(s)) score += 0.14;
+        if (/[0-9০-৯]+/.test(s)) score += 0.14;
+        if (/[“”‘’"']/.test(s) && s.length >= 45 && s.length <= 185) score += 0.08;
+
+        // Penalize meta-filler intros & dangling pronoun openers
+        const isMetaFiller = SUMMARY_META_FILLER_REGEX.test(s);
+        const isDangling = SUMMARY_DANGLING_OPENER_REGEX.test(s);
+        if (isMetaFiller) score -= 0.55;
+        if (isDangling) score -= 0.16;
+
+        // Readability & conciseness preference
+        if (s.length >= 45 && s.length <= 145) score += 0.12;
+        else if (s.length > 220) score -= 0.2;
+
+        // Divide article into 3 narrative zones (opening / body / conclusion) for whole-story coverage
+        const zone = relPos < 0.34 ? 0 : relPos < 0.7 ? 1 : 2;
+
+        return {
+            text: ensureTerminalPunctuation(s),
+            score,
+            index: idx,
+            zone,
+            isDangling,
+            isMetaFiller,
+        };
+    });
+
+    // 5. Coverage-aware Maximal Marginal Relevance (MMR) selection
+    const selected: typeof candidates = [];
+    const selectedIndices = new Set<number>();
+    const coveredSalient = new Set<string>();
+    const coveredZones = new Set<number>();
+    let totalChars = 0;
+
+    // Pick the best self-contained anchor sentence first
+    const sortedByBase = [...candidates].sort((a, b) => b.score - a.score);
+    const pickAnchor = (): (typeof candidates)[number] | undefined => {
+        const strongNonDangling = sortedByBase.find(
+            (c) => !c.isMetaFiller && !c.isDangling && c.text.length <= hardLimit
+        );
+        if (strongNonDangling && strongNonDangling.score >= sortedByBase[0].score * 0.72) {
+            return strongNonDangling;
+        }
+        const fitBest = sortedByBase.find((c) => !c.isMetaFiller && c.text.length <= hardLimit);
+        if (fitBest && fitBest.score >= sortedByBase[0].score * 0.72) {
+            return fitBest;
+        }
+        return sortedByBase[0];
+    };
+
+    const anchor = pickAnchor();
+    if (anchor) {
+        selected.push(anchor);
+        selectedIndices.add(anchor.index);
+        coveredZones.add(anchor.zone);
+        totalChars = anchor.text.length;
+        sentenceStemSets[anchor.index].forEach((stem) => {
+            if (salientConcepts.has(stem)) coveredSalient.add(stem);
+        });
+    }
+
+    // Iteratively add up to `maxSelectedSentences` complementary sentences that cover new story facets
+    while (selected.length < maxSelectedSentences) {
+        let bestCand: (typeof candidates)[number] | null = null;
+        let bestMmr = -Infinity;
+
+        for (const cand of candidates) {
+            if (selectedIndices.has(cand.index)) continue;
+            if (cand.isMetaFiller || cand.score < 0.1) continue;
+            if (totalChars + 1 + cand.text.length > hardLimit) continue;
+
+            // Max cosine similarity to already-selected sentences (redundancy guard)
+            let maxSim = 0;
+            for (const sel of selected) {
+                const sim = simMatrix[cand.index][sel.index];
+                if (sim > maxSim) maxSim = sim;
+            }
+            if (maxSim > 0.48) continue;
+
+            // Fraction of uncovered salient document concepts that this sentence introduces
+            let newlyCovered = 0;
+            sentenceStemSets[cand.index].forEach((stem) => {
+                if (salientConcepts.has(stem) && !coveredSalient.has(stem)) {
+                    newlyCovered++;
+                }
+            });
+            const coverageGain = salientConcepts.size > 0
+                ? newlyCovered / Math.max(1, Math.min(6, salientConcepts.size - coveredSalient.size))
+                : 0;
+
+            const zoneDiversityBonus = coveredZones.has(cand.zone) ? 0 : 0.11;
+            const mmr = 0.62 * cand.score + 0.38 * Math.min(1, coverageGain) - 0.55 * maxSim + zoneDiversityBonus;
+
+            if (mmr > bestMmr) {
+                bestMmr = mmr;
+                bestCand = cand;
+            }
+        }
+
+        if (!bestCand || bestMmr < 0.12) break;
+
+        selected.push(bestCand);
+        selectedIndices.add(bestCand.index);
+        coveredZones.add(bestCand.zone);
+        totalChars += 1 + bestCand.text.length;
+        sentenceStemSets[bestCand.index].forEach((stem) => {
+            if (salientConcepts.has(stem)) coveredSalient.add(stem);
+        });
     }
 
     if (selected.length === 0) {
@@ -647,15 +880,31 @@ export function generateExtractiveSummary(
         .map((s) => s.text)
         .join(' ');
 
-    return joined.length <= HARD_MAX_CARD_SUMMARY_CHARS
+    return joined.length <= hardLimit
         ? joined
         : trimSentenceCleanly(joined, maxChars);
 }
 
+const withTimeout = <T>(promise: Promise<T>, timeoutMs: number): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Summary operation timed out')), timeoutMs);
+        promise.then(
+            (val) => {
+                clearTimeout(timer);
+                resolve(val);
+            },
+            (err) => {
+                clearTimeout(timer);
+                reject(err);
+            }
+        );
+    });
+
 /**
- * Generates an intelligent 1-2 sentence summary from content.
- * Uses native browser AI (Gemini Nano) if available (releasing the summarizer in finally),
- * otherwise falls back to the bounded deterministic extractive algorithm.
+ * Generates an intelligent 1–3 sentence summary capturing the full news gist.
+ * Tries Native Browser AI (Chrome Built-in Summarizer / Gemini Nano) ONLY when immediately ready
+ * (never triggering multi-GB background downloads) with strict timeouts and language guards,
+ * otherwise uses our Bangla+English whole-article semantic TF-IDF + Centroid + TextRank + MMR engine.
  */
 export async function generateSummary(content: unknown, title: string = ''): Promise<string> {
     if (!content || typeof content !== 'string' || content.trim().length < 50) {
@@ -663,27 +912,67 @@ export async function generateSummary(content: unknown, title: string = ''): Pro
     }
 
     const boundedInput = content.trim().slice(0, MAX_SUMMARY_INPUT_CHARS);
+    const inputIsBangla = /[\u0980-\u09FF]/.test(boundedInput);
 
-    // 1. Try Native Browser AI (Gemini Nano) with cached capability check & guaranteed cleanup
-    if (typeof window !== 'undefined' && window.ai?.summarizer) {
+    // 1. Try Native Browser AI (standard `window.Summarizer` or legacy `window.ai.summarizer`)
+    const nativeFactory =
+        typeof window !== 'undefined'
+            ? (window.Summarizer || window.ai?.summarizer || null)
+            : null;
+
+    if (nativeFactory) {
         let summarizer: NativeAiSummarizerInstance | null = null;
         try {
             if (cachedNativeCapability === null) {
-                const capabilities = await window.ai.summarizer.capabilities();
-                cachedNativeCapability = capabilities?.available !== 'no' ? 'available' : 'unavailable';
+                if (typeof nativeFactory.availability === 'function') {
+                    const status = await withTimeout(nativeFactory.availability(), 1500);
+                    // Only use when already downloaded/ready; 'downloadable'/'downloading' can hang indefinitely
+                    cachedNativeCapability = status === 'available' || status === 'readily'
+                        ? 'available'
+                        : 'unavailable';
+                } else if (typeof nativeFactory.capabilities === 'function') {
+                    const capabilities = await withTimeout(nativeFactory.capabilities(), 1500);
+                    cachedNativeCapability = capabilities?.available === 'readily' || capabilities?.available === 'available'
+                        ? 'available'
+                        : 'unavailable';
+                } else {
+                    cachedNativeCapability = 'unavailable';
+                }
             }
 
             if (cachedNativeCapability === 'available') {
-                summarizer = await window.ai.summarizer.create({
-                    type: 'tl;dr',
-                    format: 'plain-text',
-                    length: 'short',
-                    sharedContext: title ? `The article title is: ${title}` : ''
-                });
+                const langHint = inputIsBangla
+                    ? 'Write the summary in natural Bangla (বাংলা).'
+                    : 'Write the summary in concise English.';
+                const contextParts = [
+                    'Summarize the core gist of the entire news article (what happened, why, and the main outcome) in 2 concise sentences without repeating the headline.',
+                    langHint,
+                    title ? `Headline: ${title}` : ''
+                ].filter(Boolean);
 
-                const summary = await summarizer.summarize(boundedInput.substring(0, 4000));
-                if (summary && typeof summary === 'string' && summary.trim().length > 10) {
-                    return summary.trim();
+                summarizer = await withTimeout(
+                    nativeFactory.create({
+                        type: 'tldr',
+                        format: 'plain-text',
+                        length: 'short',
+                        sharedContext: contextParts.join(' ')
+                    }),
+                    2000
+                );
+
+                const summary = await withTimeout(
+                    summarizer.summarize(boundedInput.substring(0, 4500)),
+                    3500
+                );
+                if (summary && typeof summary === 'string') {
+                    const cleanedAi = polishInlinePunctuation(normalizeBanglaText(summary)).trim();
+                    const aiHasBangla = /[\u0980-\u09FF]/.test(cleanedAi);
+                    // Reject cross-language drift (e.g. English Nano output on a Bangla article)
+                    if (cleanedAi.length > 20 && (!inputIsBangla || aiHasBangla)) {
+                        return cleanedAi.length <= HARD_MAX_CARD_SUMMARY_CHARS
+                            ? ensureTerminalPunctuation(cleanedAi)
+                            : trimSentenceCleanly(cleanedAi, MAX_CARD_SUMMARY_CHARS);
+                    }
                 }
             }
         } catch (e) {
@@ -697,7 +986,7 @@ export async function generateSummary(content: unknown, title: string = ''): Pro
         }
     }
 
-    // 2. Deterministic bounded extractive fallback
+    // 2. Context-aware deterministic whole-article semantic summarizer
     return generateExtractiveSummary(boundedInput, title);
 }
 
@@ -730,7 +1019,7 @@ export function requestArticleSummary(
 
     if (!article) return Promise.resolve('');
 
-    const content = article.content || article.shortContent || '';
+    const content = article.content || article.contentHtml || article.shortContent || '';
     const title = article.title || '';
     if (!content || content.trim().length < 50) {
         return Promise.resolve('');
@@ -800,6 +1089,7 @@ export function requestArticleSummary(
 export interface RequestFullArticleSummaryOptions {
     signal?: AbortSignal;
     concurrency?: number;
+    priority?: boolean;
     scraperFn?: (url: string, sourceId?: string | null, opts?: { signal?: AbortSignal }) => Promise<{ content?: string; contentHtml?: string; image?: string | null; title?: string | null; publishedTime?: string | null } | null>;
     summarizerFn?: (content: string, title?: string) => Promise<string> | string;
 }
@@ -884,6 +1174,7 @@ export function requestFullArticleSummary(
     const {
         signal,
         concurrency = BACKGROUND_SCRAPE_CONCURRENCY,
+        priority = false,
         scraperFn = scrapeArticle,
         summarizerFn = generateSummary,
     } = options;
@@ -941,7 +1232,7 @@ export function requestFullArticleSummary(
             if (typeof navigator !== 'undefined' && navigator.onLine === false) return '';
 
             return await new Promise<string>((resolve) => {
-                bgScrapeQueue.push({
+                const task = {
                     signal,
                     cancel: () => resolve(''),
                     run: async () => {
@@ -1005,7 +1296,12 @@ export function requestFullArticleSummary(
                             resolve('');
                         }
                     },
-                });
+                };
+                if (priority) {
+                    bgScrapeQueue.unshift(task);
+                } else {
+                    bgScrapeQueue.push(task);
+                }
                 drainBgScrapeQueue(Math.max(1, concurrency));
             });
         } finally {

@@ -1,6 +1,7 @@
 import {
   type AspectRatioOption,
   getHeadlineFontSize,
+  getSummaryFontSize,
   parseHeadlineSegments,
 } from './photoCardUtils';
 
@@ -8,6 +9,8 @@ export interface PhotoCardRenderOptions {
   template: string;
   ratio: AspectRatioOption;
   title: string;
+  summary?: string;
+  showSummary?: boolean;
   imageUrl?: string | null;
   hasUsableImage: boolean;
   focalId: string;
@@ -181,6 +184,72 @@ function drawHeadlineLines(
   return y;
 }
 
+function layoutPlainTextLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  maxLines: number
+): string[] {
+  const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned || maxLines <= 0) return [];
+
+  const words = cleaned.split(' ');
+  const lines: string[] = [];
+  let current = '';
+  let truncated = false;
+
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    const candidate = current ? `${current} ${word}` : word;
+    if (current && ctx.measureText(candidate).width > maxWidth) {
+      lines.push(current);
+      if (lines.length >= maxLines) {
+        truncated = true;
+        break;
+      }
+      current = word;
+    } else {
+      current = candidate;
+    }
+  }
+
+  if (!truncated && current && lines.length < maxLines) {
+    lines.push(current);
+  }
+
+  if (truncated && lines.length > 0) {
+    let last = lines[lines.length - 1].replace(/[,;:\-–—\s]+$/, '');
+    while (last.length > 1 && ctx.measureText(`${last}…`).width > maxWidth) {
+      const lastSpace = last.lastIndexOf(' ');
+      last = lastSpace > 0 ? last.slice(0, lastSpace) : last.slice(0, -1);
+      last = last.replace(/[,;:\-–—\s]+$/, '');
+    }
+    lines[lines.length - 1] = `${last}…`;
+  }
+
+  return lines;
+}
+
+function drawPlainTextLines(
+  ctx: CanvasRenderingContext2D,
+  lines: string[],
+  x: number,
+  startY: number,
+  lineHeight: number,
+  color: string,
+  align: 'left' | 'center' = 'left'
+): number {
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = color;
+  let y = startY;
+  for (const line of lines) {
+    const drawX = align === 'center' ? x - ctx.measureText(line).width / 2 : x;
+    ctx.fillText(line, drawX, y);
+    y += lineHeight;
+  }
+  return y;
+}
+
 function drawBrandMark(
   ctx: CanvasRenderingContext2D,
   iconImg: HTMLImageElement | null,
@@ -218,6 +287,8 @@ export async function renderPhotoCardToCanvas(
     template,
     ratio,
     title,
+    summary = '',
+    showSummary = false,
     imageUrl,
     hasUsableImage,
     focalId,
@@ -230,6 +301,9 @@ export async function renderPhotoCardToCanvas(
     showCta,
     ctaText,
   } = options;
+
+  const trimmedSummary = showSummary ? String(summary || '').trim() : '';
+  const hasSummary = trimmedSummary.length > 0;
 
   const scale = ratio.exportScale || 3;
   const W = ratio.width;
@@ -255,8 +329,10 @@ export async function renderPhotoCardToCanvas(
     loadImage('/icon.png', 1500),
   ]);
 
-  const headlineFontSize = getHeadlineFontSize(title, template, ratio.id);
+  const headlineFontSize = getHeadlineFontSize(title, template, ratio.id, hasSummary);
   const headlineLineHeight = Math.round(headlineFontSize * 1.32);
+  const summaryFontSize = getSummaryFontSize(template, ratio.id);
+  const summaryLineHeight = Math.round(summaryFontSize * 1.5);
 
   if (template === 'editorial-light') {
     // Cream editorial background
@@ -279,7 +355,18 @@ export async function renderPhotoCardToCanvas(
     const mediaX = 28;
     const mediaY = 62;
     const mediaW = W - 56;
-    const mediaH = Math.round(H * (ratio.id === 'landscape' ? 0.44 : 0.46));
+    const mediaHeightRatio = hasSummary
+      ? ratio.id === 'landscape'
+        ? 0.41
+        : ratio.id === 'square'
+          ? 0.40
+          : ratio.id === 'portrait'
+            ? 0.44
+            : 0.45
+      : ratio.id === 'landscape'
+        ? 0.44
+        : 0.46;
+    const mediaH = Math.round(H * mediaHeightRatio);
     if (photoImg) {
       drawCoverImage(ctx, photoImg, mediaX, mediaY, mediaW, mediaH, focalY, 12);
     } else {
@@ -295,7 +382,8 @@ export async function renderPhotoCardToCanvas(
     }
 
     // Body
-    let cursorY = mediaY + mediaH + 20;
+    const footerY = H - 44;
+    let cursorY = mediaY + mediaH + 18;
     if (showCategory && category) {
       ctx.fillStyle = accent;
       ctx.fillRect(28, cursorY + 3, 4, 15);
@@ -303,15 +391,34 @@ export async function renderPhotoCardToCanvas(
       ctx.font = `700 13px ${FONT_FAMILY}`;
       ctx.textBaseline = 'top';
       ctx.fillText(category, 40, cursorY + 2);
-      cursorY += 26;
+      cursorY += 24;
     }
 
     ctx.font = `700 ${headlineFontSize}px ${FONT_FAMILY}`;
-    const lines = layoutHeadlineLines(ctx, title, highlightEnabled, W - 56, 4);
-    drawHeadlineLines(ctx, lines, 28, cursorY, headlineLineHeight, '#0f172a', accent);
+    const lines = layoutHeadlineLines(ctx, title, highlightEnabled, W - 56, hasSummary ? 3 : 4);
+    const afterHeadlineY = drawHeadlineLines(
+      ctx,
+      lines,
+      28,
+      cursorY,
+      headlineLineHeight,
+      '#0f172a',
+      accent
+    );
+
+    if (hasSummary) {
+      const summaryStartY = afterHeadlineY + 8;
+      const availableH = footerY - 16 - summaryStartY;
+      const maxFitLines = Math.floor(availableH / summaryLineHeight);
+      const maxLines = Math.min(ratio.id === 'story' ? 4 : 3, Math.max(0, maxFitLines));
+      if (maxLines > 0) {
+        ctx.font = `500 ${summaryFontSize}px ${FONT_FAMILY}`;
+        const summaryLines = layoutPlainTextLines(ctx, trimmedSummary, W - 56, maxLines);
+        drawPlainTextLines(ctx, summaryLines, 28, summaryStartY, summaryLineHeight, '#334155');
+      }
+    }
 
     // Footer divider & text
-    const footerY = H - 44;
     ctx.strokeStyle = '#e2e8f0';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -358,7 +465,18 @@ export async function renderPhotoCardToCanvas(
     const mediaX = 24;
     const mediaY = 60;
     const mediaW = W - 48;
-    const mediaH = Math.round(H * (ratio.id === 'landscape' ? 0.44 : 0.48));
+    const mediaHeightRatio = hasSummary
+      ? ratio.id === 'landscape'
+        ? 0.41
+        : ratio.id === 'square'
+          ? 0.41
+          : ratio.id === 'portrait'
+            ? 0.44
+            : 0.46
+      : ratio.id === 'landscape'
+        ? 0.44
+        : 0.48;
+    const mediaH = Math.round(H * mediaHeightRatio);
     if (photoImg) {
       drawCoverImage(ctx, photoImg, mediaX, mediaY, mediaW, mediaH, focalY, 10);
     } else {
@@ -371,10 +489,11 @@ export async function renderPhotoCardToCanvas(
     ctx.fillRect(mediaX, mediaY + mediaH - 5, mediaW, 5);
 
     // Body
-    const bodyY = mediaY + mediaH + 20;
+    const footerY = H - 46;
+    const bodyY = mediaY + mediaH + 18;
     ctx.font = `700 ${headlineFontSize}px ${FONT_FAMILY}`;
-    const lines = layoutHeadlineLines(ctx, title, highlightEnabled, W - 48, 4);
-    const afterHeadlineY = drawHeadlineLines(
+    const lines = layoutHeadlineLines(ctx, title, highlightEnabled, W - 48, hasSummary ? 3 : 4);
+    let bodyCursorY = drawHeadlineLines(
       ctx,
       lines,
       24,
@@ -384,15 +503,35 @@ export async function renderPhotoCardToCanvas(
       '#facc15'
     );
 
+    if (hasSummary) {
+      const summaryStartY = bodyCursorY + 8;
+      const ctaReserve = showCta ? 26 : 0;
+      const availableH = footerY - 12 - ctaReserve - summaryStartY;
+      const maxFitLines = Math.floor(availableH / summaryLineHeight);
+      const targetMax = ratio.id === 'portrait' || ratio.id === 'story' ? 3 : 2;
+      const maxLines = Math.min(targetMax, Math.max(0, maxFitLines));
+      if (maxLines > 0) {
+        ctx.font = `400 ${summaryFontSize}px ${FONT_FAMILY}`;
+        const summaryLines = layoutPlainTextLines(ctx, trimmedSummary, W - 48, maxLines);
+        bodyCursorY = drawPlainTextLines(
+          ctx,
+          summaryLines,
+          24,
+          summaryStartY,
+          summaryLineHeight,
+          '#cbd5e1'
+        );
+      }
+    }
+
     if (showCta) {
       ctx.fillStyle = '#94a3b8';
       ctx.font = `500 13px ${FONT_FAMILY}`;
       ctx.textBaseline = 'top';
-      ctx.fillText(ctaText, 24, Math.min(afterHeadlineY + 8, H - 72));
+      ctx.fillText(ctaText, 24, Math.min(bodyCursorY + 8, H - 72));
     }
 
     // Footer
-    const footerY = H - 46;
     drawBrandMark(ctx, iconImg, 24, footerY, 'light');
     if (source) {
       ctx.fillStyle = '#cbd5e1';
@@ -440,10 +579,18 @@ export async function renderPhotoCardToCanvas(
     const dateW = ctx.measureText(formattedDate).width;
     ctx.fillText(formattedDate, W - 40 - dateW, 46);
 
-    // Center quote
+    // Center quote + optional summary
     ctx.font = `700 ${headlineFontSize}px ${FONT_FAMILY}`;
-    const lines = layoutHeadlineLines(ctx, title, highlightEnabled, W - 96, 5);
-    const totalTextH = lines.length * headlineLineHeight;
+    const lines = layoutHeadlineLines(ctx, title, highlightEnabled, W - 96, hasSummary ? 4 : 5);
+
+    let summaryLines: string[] = [];
+    if (hasSummary) {
+      ctx.font = `400 ${summaryFontSize}px ${FONT_FAMILY}`;
+      summaryLines = layoutPlainTextLines(ctx, trimmedSummary, W - 96, 3);
+    }
+
+    const summaryBlockH = summaryLines.length > 0 ? 12 + summaryLines.length * summaryLineHeight : 0;
+    const totalTextH = lines.length * headlineLineHeight + summaryBlockH;
     const startY = Math.max(100, (H - totalTextH) / 2 - 12);
 
     ctx.fillStyle = accent;
@@ -452,7 +599,7 @@ export async function renderPhotoCardToCanvas(
     ctx.fillText('“', W / 2 - 14, startY - 46);
 
     ctx.font = `700 ${headlineFontSize}px ${FONT_FAMILY}`;
-    const endY = drawHeadlineLines(
+    let endY = drawHeadlineLines(
       ctx,
       lines,
       W / 2,
@@ -462,6 +609,19 @@ export async function renderPhotoCardToCanvas(
       '#facc15',
       'center'
     );
+
+    if (summaryLines.length > 0) {
+      ctx.font = `400 ${summaryFontSize}px ${FONT_FAMILY}`;
+      endY = drawPlainTextLines(
+        ctx,
+        summaryLines,
+        W / 2,
+        endY + 12,
+        summaryLineHeight,
+        '#cbd5e1',
+        'center'
+      );
+    }
 
     ctx.fillStyle = accent;
     ctx.fillRect(W / 2 - 32, endY + 14, 64, 3);
@@ -505,7 +665,7 @@ export async function renderPhotoCardToCanvas(
   const scrim = ctx.createLinearGradient(0, 0, 0, H);
   scrim.addColorStop(0, 'rgba(2, 6, 23, 0.55)');
   scrim.addColorStop(0.35, 'rgba(2, 6, 23, 0.12)');
-  scrim.addColorStop(0.62, 'rgba(2, 6, 23, 0.72)');
+  scrim.addColorStop(hasSummary ? 0.52 : 0.62, 'rgba(2, 6, 23, 0.78)');
   scrim.addColorStop(1, 'rgba(2, 6, 23, 0.96)');
   ctx.fillStyle = scrim;
   ctx.fillRect(0, 0, W, H);
@@ -529,10 +689,19 @@ export async function renderPhotoCardToCanvas(
   const dateW = ctx.measureText(formattedDate).width;
   ctx.fillText(formattedDate, W - 24 - dateW, 36);
 
-  // Bottom headline block
+  // Bottom headline + optional summary block
   ctx.font = `700 ${headlineFontSize}px ${FONT_FAMILY}`;
-  const lines = layoutHeadlineLines(ctx, title, highlightEnabled, W - 64, 4);
-  const blockH = lines.length * headlineLineHeight + (showCta ? 26 : 0);
+  const lines = layoutHeadlineLines(ctx, title, highlightEnabled, W - 64, hasSummary ? 3 : 4);
+
+  let tvSummaryLines: string[] = [];
+  if (hasSummary) {
+    ctx.font = `400 ${summaryFontSize}px ${FONT_FAMILY}`;
+    const maxTvSummaryLines = ratio.id === 'portrait' || ratio.id === 'story' ? 3 : 2;
+    tvSummaryLines = layoutPlainTextLines(ctx, trimmedSummary, W - 64, maxTvSummaryLines);
+  }
+
+  const tvSummaryH = tvSummaryLines.length > 0 ? 8 + tvSummaryLines.length * summaryLineHeight : 0;
+  const blockH = lines.length * headlineLineHeight + tvSummaryH + (showCta ? 26 : 0);
   const headlineY = H - 68 - blockH;
 
   // Left vertical accent bar
@@ -540,7 +709,8 @@ export async function renderPhotoCardToCanvas(
   drawRoundedRect(ctx, 24, headlineY + 4, 5, blockH - 6, 3);
   ctx.fill();
 
-  const afterHeadlineY = drawHeadlineLines(
+  ctx.font = `700 ${headlineFontSize}px ${FONT_FAMILY}`;
+  let afterHeadlineY = drawHeadlineLines(
     ctx,
     lines,
     40,
@@ -549,6 +719,18 @@ export async function renderPhotoCardToCanvas(
     '#ffffff',
     '#facc15'
   );
+
+  if (tvSummaryLines.length > 0) {
+    ctx.font = `400 ${summaryFontSize}px ${FONT_FAMILY}`;
+    afterHeadlineY = drawPlainTextLines(
+      ctx,
+      tvSummaryLines,
+      40,
+      afterHeadlineY + 8,
+      summaryLineHeight,
+      '#e2e8f0'
+    );
+  }
 
   if (showCta) {
     ctx.fillStyle = '#cbd5e1';

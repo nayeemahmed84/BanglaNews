@@ -31,6 +31,9 @@ describe('Lazy, bounded, SQLite-persisted summary generation (Action 5)', () => 
         if (typeof window !== 'undefined' && 'ai' in window) {
             delete window.ai;
         }
+        if (typeof window !== 'undefined' && 'Summarizer' in window) {
+            delete window.Summarizer;
+        }
     });
 
     it('persists summaries in SQLite by article ID and content/title hash and reuses them across memory reset', async () => {
@@ -316,5 +319,66 @@ describe('Lazy, bounded, SQLite-persisted summary generation (Action 5)', () => 
         expect(validSummary).toContain('সরিষা');
         expect(resolvedDates).toHaveLength(1);
         expect(resolvedDates[0]).toContain('2026-12-03');
+    });
+
+    it('skips meta-filler intros and headline echoes to capture the core why and outcome of the whole article', () => {
+        const title = 'ফেসবুক ফিরে পেলেও মন খারাপ ফাহমিদা নবীর';
+        const articleBody = [
+            'ফেসবুক ফিরে পেলেও মন খারাপ ফাহমিদা নবীর।',
+            'সম্প্রতি এক ফেসবুক পোস্টে তিনি এ কথা জানান।',
+            'এ নিয়ে সামাজিক যোগাযোগমাধ্যমে ব্যাপক আলোচনা চলছে।',
+            'দীর্ঘদিন ধরে হ্যাক হওয়া নিজের অফিশিয়াল ফেসবুক পেজটি সম্প্রতি ফিরে পেয়েছেন জনপ্রিয় সংগীতশিল্পী ফাহমিদা নবী।',
+            'তবে আইডি ফিরে পেলেও গত কয়েক বছরের অসংখ্য স্মৃতি, গান ও গুরুত্বপূর্ণ ছবি মুছে যাওয়ায় তিনি চরম হতাশা প্রকাশ করেছেন।',
+            'ভক্তদের সতর্ক থাকার আহ্বান জানিয়ে তিনি সাইবার নিরাপত্তা জোরদার করার ওপর গুরুত্ব দিয়েছেন।'
+        ].join(' ');
+
+        const summary = generateExtractiveSummary(articleBody, title);
+
+        expect(summary).not.toContain('সামাজিক যোগাযোগমাধ্যমে ব্যাপক আলোচনা চলছে');
+        expect(summary).not.toContain('এক ফেসবুক পোস্টে তিনি এ কথা জানান');
+        // Must capture the actual "why" (memories/photos deleted causing disappointment)
+        expect(summary).toMatch(/মুছে|হতাশা|স্মৃতি/);
+        expect(summary.length).toBeLessThanOrEqual(HARD_MAX_CARD_SUMMARY_CHARS);
+    });
+
+    it('rejects English-only Native AI output on a Bangla article and falls back to Bangla semantic summary', async () => {
+        const destroy = vi.fn();
+        window.Summarizer = {
+            availability: vi.fn(async () => 'available'),
+            create: vi.fn(async () => ({
+                summarize: vi.fn(async () => 'This is an English summary returned by a non-Bangla model.'),
+                destroy
+            }))
+        };
+
+        const banglaArticle = [
+            'রাজধানীতে বায়ুদূষণ রোধে নতুন কর্মপরিকল্পনা ঘোষণা করেছে পরিবেশ অধিদপ্তর।',
+            'অবৈধ ইটভাটা ও কালো ধোঁয়া নির্গমনকারী যানবাহনের বিরুদ্ধে আগামী সপ্তাহ থেকে ভ্রাম্যমাণ আদালত পরিচালনা করা হবে।',
+            'এতে শীতকালে ঢাকার বাতাসের মান ৩০ শতাংশ পর্যন্ত উন্নত হবে বলে আশা করছেন বিশেষজ্ঞরা।'
+        ].join(' ');
+
+        const summary = await generateSummary(banglaArticle, 'বায়ুদূষণ রোধে নতুন কর্মপরিকল্পনা');
+
+        expect(destroy).toHaveBeenCalledTimes(1);
+        expect(/[\u0980-\u09FF]/.test(summary)).toBe(true);
+        expect(summary).not.toContain('English summary');
+    });
+
+    it('never hangs on downloadable Native AI models and immediately falls back to local semantic summary', async () => {
+        const createMock = vi.fn(() => new Promise<never>(() => {})); // would hang forever if called
+        window.Summarizer = {
+            availability: vi.fn(async () => 'downloadable'),
+            create: createMock
+        };
+
+        const article = [
+            'সরকারি চাকরিতে ৩৯৩টি শূন্য পদে নিয়োগের জন্য নতুন বিজ্ঞপ্তি প্রকাশ করা হয়েছে।',
+            'এসএসসি পাস প্রার্থীরা আগামী ৩০ ডিসেম্বর পর্যন্ত অনলাইনে আবেদন করতে পারবেন বলে বিজ্ঞপ্তিতে জানানো হয়েছে।'
+        ].join(' ');
+
+        const summary = await generateSummary(article, '৩৯৩ জনের সরকারি চাকরি, এসএসসি পাসে আবেদন');
+
+        expect(createMock).not.toHaveBeenCalled();
+        expect(summary).toContain('৩৯৩');
     });
 });

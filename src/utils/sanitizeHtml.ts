@@ -57,7 +57,7 @@ export const ARTICLE_SANITIZE_CONFIG = Object.freeze({
         'form', 'input', 'button', 'textarea', 'select',
         'svg', 'math', 'meta', 'link', 'base'
     ],
-    FORBID_ATTR: ['style'],
+    FORBID_ATTR: ['style', 'autoplay'],
     ALLOW_DATA_ATTR: false,
     ALLOWED_URI_REGEXP: SAFE_URI_REGEX
 });
@@ -123,6 +123,12 @@ const getPurifier = (customPurifier?: PurifierInput): PurifierLike | null => {
                         node.removeAttribute('srcset');
                     }
                 }
+            }
+            if (tagName === 'VIDEO' || tagName === 'AUDIO') {
+                node.removeAttribute('autoplay');
+                node.setAttribute('muted', '');
+                node.setAttribute('controls', '');
+                node.setAttribute('preload', 'none');
             }
         });
         configuredPurifiers.add(purifier);

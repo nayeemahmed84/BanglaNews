@@ -104,7 +104,7 @@ export async function saveSummaryToDb({
     return true;
 }
 
-export const FULL_SUMMARY_KEY_PREFIX = 'full::';
+export const FULL_SUMMARY_KEY_PREFIX = 'full_v2::';
 
 export function getFullSummaryCacheKey(articleId: string): string {
     return `${FULL_SUMMARY_KEY_PREFIX}${articleId}`;

@@ -441,11 +441,16 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
     const formatTextToParagraphs = (text: string): string[] => formatPlainTextForReadability(text);
 
-    // Prepare news object with full image for ShareCard
-    const newsWithImage = {
-        ...news,
-        image: displayImage
-    };
+    // Prepare news object with full image & scraped content for ShareCard (memoized so ShareCard effects stay stable)
+    const newsWithImage = useMemo(
+        () => ({
+            ...news,
+            image: displayImage,
+            content: displayContent || news.content,
+            contentHtml: fullContentHtml || news.contentHtml
+        }),
+        [news, displayImage, displayContent, fullContentHtml]
+    );
 
     const descriptionStyle = { fontSize: fontSize + 'px', lineHeight: 1.9 };
     const displayContentHtml = fullContentHtml || news.contentHtml || null;

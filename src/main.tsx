@@ -11,9 +11,11 @@ import { PWAInstallPrompt } from './components/PWAInstallPrompt';
 import { useServiceWorker } from './hooks/useServiceWorker';
 import { initSentry } from './services/sentry';
 import { initPerformanceMonitoring } from './services/performance';
+import { installMediaPlaybackGuard } from './utils/mediaPlaybackGuard';
 
 initSentry();
 initPerformanceMonitoring();
+installMediaPlaybackGuard();
 
 function RootShell() {
   useServiceWorker();

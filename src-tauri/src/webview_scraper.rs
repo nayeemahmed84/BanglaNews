@@ -61,6 +61,106 @@ impl ChunkCollector {
     }
 }
 
+const MEDIA_SILENCE_INIT_SCRIPT: &str = r#"(function() {
+    try {
+        function silenceMedia(el) {
+            if (!el) return;
+            try {
+                el.autoplay = false;
+                el.muted = true;
+                el.defaultMuted = true;
+                el.volume = 0;
+                if (typeof el.removeAttribute === 'function') {
+                    el.removeAttribute('autoplay');
+                }
+                if (typeof el.pause === 'function') {
+                    el.pause();
+                }
+            } catch (_) {}
+        }
+
+        if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype) {
+            HTMLMediaElement.prototype.play = function() {
+                silenceMedia(this);
+                return Promise.resolve();
+            };
+        }
+
+        function createSilentAudioContext(BaseCtx) {
+            if (typeof BaseCtx !== 'function') return BaseCtx;
+            return function SilentAudioContext() {
+                var ctx = new BaseCtx();
+                try { ctx.suspend(); } catch (_) {}
+                try { ctx.resume = function() { return Promise.resolve(); }; } catch (_) {}
+                return ctx;
+            };
+        }
+
+        if (typeof window !== 'undefined') {
+            if (typeof window.Audio === 'function') {
+                window.Audio = function() {
+                    var el = document.createElement('audio');
+                    silenceMedia(el);
+                    return el;
+                };
+            }
+            if (typeof window.AudioContext === 'function') {
+                window.AudioContext = createSilentAudioContext(window.AudioContext);
+            }
+            if (typeof window.webkitAudioContext === 'function') {
+                window.webkitAudioContext = createSilentAudioContext(window.webkitAudioContext);
+            }
+        }
+
+        function neutralizeIframe(iframe) {
+            if (!iframe || typeof iframe.getAttribute !== 'function') return;
+            try {
+                var src = iframe.getAttribute('src');
+                if (!src) return;
+                if (/[?&]autoplay=1\b/i.test(src) || /[?&]mute=0\b/i.test(src)) {
+                    var updated = src
+                        .replace(/([?&])autoplay=1\b/gi, '$1autoplay=0')
+                        .replace(/([?&])mute=0\b/gi, '$1mute=1');
+                    if (updated !== src) {
+                        iframe.setAttribute('src', updated);
+                    }
+                }
+            } catch (_) {}
+        }
+
+        function scanNode(root) {
+            if (!root || typeof root.querySelectorAll !== 'function') return;
+            var media = root.querySelectorAll('video, audio');
+            for (var i = 0; i < media.length; i++) silenceMedia(media[i]);
+            var frames = root.querySelectorAll('iframe');
+            for (var j = 0; j < frames.length; j++) neutralizeIframe(frames[j]);
+        }
+
+        document.addEventListener('play', function(e) { silenceMedia(e.target); }, true);
+        document.addEventListener('playing', function(e) { silenceMedia(e.target); }, true);
+        document.addEventListener('loadedmetadata', function(e) { silenceMedia(e.target); }, true);
+        document.addEventListener('DOMContentLoaded', function() { scanNode(document); }, true);
+
+        if (typeof MutationObserver !== 'undefined') {
+            var observer = new MutationObserver(function(mutations) {
+                for (var i = 0; i < mutations.length; i++) {
+                    var added = mutations[i].addedNodes;
+                    if (!added) continue;
+                    for (var j = 0; j < added.length; j++) {
+                        var node = added[j];
+                        if (!node || node.nodeType !== 1) continue;
+                        var tag = (node.tagName || '').toUpperCase();
+                        if (tag === 'VIDEO' || tag === 'AUDIO') silenceMedia(node);
+                        else if (tag === 'IFRAME') neutralizeIframe(node);
+                        else scanNode(node);
+                    }
+                }
+            });
+            observer.observe(document.documentElement || document, { childList: true, subtree: true });
+        }
+    } catch (_) {}
+})();"#;
+
 /// Renders a JS-heavy news URL in a hidden off-screen Tauri WebView and returns
 /// the settled `document.documentElement.outerHTML` so client-side SPAs can be
 /// extracted cleanly without shipping a separate headless browser.
@@ -136,6 +236,7 @@ pub async fn scrape_rendered_html(
         .skip_taskbar(true)
         .focused(false)
         .inner_size(1280.0, 900.0)
+        .initialization_script_for_all_frames(MEDIA_SILENCE_INIT_SCRIPT)
         .on_document_title_changed(move |_window, title| {
             if let Some(payload) = title.strip_prefix(&prefix_for_title) {
                 if let Ok(chunk) = serde_json::from_str::<TitleChunk>(payload) {

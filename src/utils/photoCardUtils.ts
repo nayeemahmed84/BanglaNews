@@ -89,9 +89,14 @@ export function parseHeadlineSegments(rawTitle: unknown, enabled: boolean = true
 
 /**
  * Computes balanced headline font size (in px for a 540px-wide canvas)
- * based on character count, template, and aspect ratio.
+ * based on character count, template, aspect ratio, and whether a summary block is shown.
  */
-export function getHeadlineFontSize(title: unknown, templateId: string, ratioId: string): number {
+export function getHeadlineFontSize(
+    title: unknown,
+    templateId: string,
+    ratioId: string,
+    hasSummary: boolean = false
+): number {
     const length = String(title || '').trim().length;
     let baseSize: number;
 
@@ -115,7 +120,29 @@ export function getHeadlineFontSize(title: unknown, templateId: string, ratioId:
         baseSize += 4;
     }
 
-    return Math.max(18, Math.min(44, baseSize));
+    if (hasSummary) {
+        if (ratioId === 'square') baseSize -= 3;
+        else if (ratioId === 'portrait' || ratioId === 'landscape') baseSize -= 2;
+        else baseSize -= 1;
+    }
+
+    return Math.max(17, Math.min(44, baseSize));
+}
+
+/**
+ * Computes balanced summary deck font size for photo cards across templates and ratios.
+ */
+export function getSummaryFontSize(templateId: string, ratioId: string): number {
+    let size = 13.5;
+    if (ratioId === 'portrait' || ratioId === 'landscape') {
+        size = 14.5;
+    } else if (ratioId === 'story') {
+        size = 15.5;
+    }
+    if (templateId === 'quote-card') {
+        size += 0.5;
+    }
+    return size;
 }
 
 export function escapeCssUrl(url: unknown): string {

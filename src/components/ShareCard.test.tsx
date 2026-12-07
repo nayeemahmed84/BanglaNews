@@ -5,6 +5,7 @@ import { setupTestDatabase, teardownTestDatabase } from '../services/database/te
 import {
     parseHeadlineSegments,
     getHeadlineFontSize,
+    getSummaryFontSize,
     resolveImageToDataUrl
 } from '../utils/photoCardUtils';
 
@@ -79,13 +80,18 @@ describe('parseHeadlineSegments', () => {
 });
 
 describe('getHeadlineFontSize', () => {
-    it('scales font size down for longer headlines and up for portrait/story', () => {
+    it('scales font size down for longer headlines, down slightly with summary, and up for portrait/story', () => {
         const shortSquare = getHeadlineFontSize('সংক্ষিপ্ত শিরোনাম', 'tv-dark', 'square');
+        const shortSquareWithSummary = getHeadlineFontSize('সংক্ষিপ্ত শিরোনাম', 'tv-dark', 'square', true);
         const longSquare = getHeadlineFontSize('ক'.repeat(130), 'tv-dark', 'square');
         const shortStory = getHeadlineFontSize('সংক্ষিপ্ত শিরোনাম', 'tv-dark', 'story');
 
         expect(shortSquare).toBeGreaterThan(longSquare);
+        expect(shortSquare).toBeGreaterThan(shortSquareWithSummary);
         expect(shortStory).toBeGreaterThan(shortSquare);
+        expect(getSummaryFontSize('editorial-light', 'story')).toBeGreaterThan(
+            getSummaryFontSize('editorial-light', 'square')
+        );
     });
 });
 
@@ -192,6 +198,45 @@ describe('ShareCard Studio', () => {
         expect(fetchSpy).toHaveBeenCalledTimes(2);
     });
 
+    it('renders AI-summarized article lines below the headline, toggles them, and passes them to canvas export', async () => {
+        const articleWithContent = {
+            ...sampleNews,
+            id: 'news-summary-card-1',
+            content:
+                'আবহাওয়া অধিদপ্তর জানিয়েছে, বঙ্গোপসাগরে সৃষ্ট লঘুচাপের প্রভাবে ঢাকাসহ দেশের আটটি বিভাগে আগামী ৪৮ ঘণ্টায় ভারী থেকে অতি ভারী বৃষ্টিপাত হতে পারে। এই সময়ে নদীবন্দরগুলোকে ২ নম্বর সতর্ক সংকেত দেখাতে বলা হয়েছে এবং নিচু এলাকায় জলাবদ্ধতার আশঙ্কা করা হচ্ছে। জরুরি প্রয়োজন ছাড়া নাগরিকদের বাইরে বের না হওয়ার পরামর্শ দিয়েছে দুর্যোগ ব্যবস্থাপনা মন্ত্রণালয়।'
+        };
+
+        const { container, getByRole } = render(
+            <ShareCard news={articleWithContent} onClose={() => {}} />
+        );
+
+        // Switch to Editorial Light (matches user screenshot layout)
+        fireEvent.click(getByRole('radio', { name: /সম্পাদকীয়/ }));
+
+        await waitFor(() => {
+            const summaryEl = container.querySelector('.pc-editorial-body .pc-summary');
+            expect(summaryEl).not.toBeNull();
+            expect(summaryEl?.textContent?.trim().length).toBeGreaterThan(20);
+        });
+
+        const summaryText = container.querySelector('.pc-editorial-body .pc-summary')?.textContent || '';
+
+        // Export should pass summary + showSummary=true to Canvas 2D renderer
+        fireEvent.click(getByRole('button', { name: /ডাউনলোড/ }));
+        await waitFor(() => {
+            expect(mockRenderPhotoCardToCanvas).toHaveBeenCalledTimes(1);
+        });
+        const [options] = mockRenderPhotoCardToCanvas.mock.calls[0] as [
+            { summary?: string; showSummary?: boolean }
+        ];
+        expect(options.showSummary).toBe(true);
+        expect(options.summary).toBe(summaryText);
+
+        // Toggling সারাংশ off hides the summary from the photo card
+        fireEvent.click(getByRole('button', { name: /সারাংশ/ }));
+        expect(container.querySelector('.pc-summary')).toBeNull();
+    });
+
     it('remembers Photo Card Studio template, ratio, focal point, and toggles across reopen', async () => {
         await setupTestDatabase();
         try {
@@ -201,6 +246,7 @@ describe('ShareCard Studio', () => {
             fireEvent.click(first.getByRole('radio', { name: /৪:৫ পোর্ট্রেট/ }));
             fireEvent.click(first.getByRole('radio', { name: /নিচে/ }));
             fireEvent.click(first.getByRole('button', { name: /হাইলাইট/ }));
+            fireEvent.click(first.getByRole('button', { name: /সারাংশ/ }));
             fireEvent.click(first.getByRole('button', { name: /ফুটার বার্তা/ }));
 
             await waitFor(() => {
@@ -216,6 +262,7 @@ describe('ShareCard Studio', () => {
                 expect(second.container.querySelector('.pc-ratio-portrait')).not.toBeNull();
                 expect(second.getByRole('radio', { name: /নিচে/ }).getAttribute('aria-checked')).toBe('true');
                 expect(second.getByRole('button', { name: /হাইলাইট/ }).getAttribute('aria-pressed')).toBe('false');
+                expect(second.getByRole('button', { name: /সারাংশ/ }).getAttribute('aria-pressed')).toBe('false');
                 expect(second.getByRole('button', { name: /ফুটার বার্তা/ }).getAttribute('aria-pressed')).toBe('false');
                 expect(second.getByRole('button', { name: /ক্যাটাগরি/ }).getAttribute('aria-pressed')).toBe('true');
             });
