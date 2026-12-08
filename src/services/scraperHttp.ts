@@ -32,6 +32,7 @@ export interface FetchResilientMetaResult {
     notModified: boolean;
     etag: string | null;
     lastModified: string | null;
+    finalUrl?: string | null;
 }
 
 // Optional user-configured CORS proxy URL (e.g. a free Cloudflare Worker) for browser mode
@@ -373,12 +374,15 @@ const fetchDirectTauri = async (
             });
             lastResponse = response;
 
+            const resolvedFinalUrl = isHttpUrl(response.url) ? response.url : url;
+
             if (response.status === 304) {
                 return {
                     text: null,
                     notModified: true,
                     etag: response.headers?.get?.('etag') || etag || null,
                     lastModified: response.headers?.get?.('last-modified') || lastModified || null,
+                    finalUrl: resolvedFinalUrl,
                 };
             }
 
@@ -390,6 +394,7 @@ const fetchDirectTauri = async (
                         notModified: false,
                         etag: response.headers?.get?.('etag') || null,
                         lastModified: response.headers?.get?.('last-modified') || null,
+                        finalUrl: resolvedFinalUrl,
                     };
                 }
                 // Blocked/invalid content on first attempt -> retry with rotated UA
@@ -525,7 +530,7 @@ export const fetchResilientTextWithMeta = async (
     url: string | null | undefined,
     options: FetchResilientOptions = {}
 ): Promise<FetchResilientMetaResult> => {
-    const empty: FetchResilientMetaResult = { text: null, notModified: false, etag: null, lastModified: null };
+    const empty: FetchResilientMetaResult = { text: null, notModified: false, etag: null, lastModified: null, finalUrl: null };
     if (!url) return empty;
     const {
         signal,
@@ -614,6 +619,25 @@ export const fetchResilientText = async (
     return res.text;
 };
 
+const isHttpUrl = (raw: string | null | undefined): raw is string => {
+    if (!raw || typeof raw !== 'string') return false;
+    try {
+        const parsed = new URL(raw.trim());
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+        return false;
+    }
+};
+
+const getNormalizedOrigin = (raw: string | null | undefined): string | null => {
+    if (!isHttpUrl(raw)) return null;
+    try {
+        return new URL(raw).origin.toLowerCase();
+    } catch {
+        return null;
+    }
+};
+
 // Resolve relative, protocol-relative, or root-relative URLs safely against a base URL
 export const resolveUrl = (candidate: string | null | undefined, baseUrl?: string | null): string | null => {
     if (!candidate || typeof candidate !== 'string') return null;
@@ -629,6 +653,69 @@ export const resolveUrl = (candidate: string | null | undefined, baseUrl?: strin
     } catch {
         return null;
     }
+};
+
+/**
+ * Determine the effective base URL for resolving relative links/images inside an HTML document.
+ * Handles cross-host/subdomain redirects (e.g. www.thedailystar.net/bangla -> bangla.thedailystar.net)
+ * both when HTTP `finalUrl` is available (direct Tauri fetch) and when fetched through a CORS proxy
+ * (via `<base href>`, `<link rel="canonical">`, or `<meta property="og:url">`).
+ */
+export const resolveDocumentBaseUrl = (
+    doc: Document | null | undefined,
+    fallbackUrl?: string | null,
+    finalUrl?: string | null
+): string | null => {
+    const safeFinal = isHttpUrl(finalUrl) ? finalUrl.trim() : null;
+    const safeFallback = isHttpUrl(fallbackUrl) ? fallbackUrl.trim() : null;
+    const httpBase = safeFinal || safeFallback;
+
+    if (!doc) return httpBase;
+
+    // 1. Explicit HTML <base href="..."> takes precedence per HTML specification
+    const baseHref = doc.querySelector('base[href]')?.getAttribute('href')?.trim();
+    if (baseHref) {
+        const resolvedBase = resolveUrl(baseHref, httpBase);
+        if (isHttpUrl(resolvedBase)) {
+            return resolvedBase;
+        }
+    }
+
+    // 2. If HTTP fetch followed a redirect to a different origin, trust finalUrl
+    if (safeFinal && safeFallback && getNormalizedOrigin(safeFinal) !== getNormalizedOrigin(safeFallback)) {
+        return safeFinal;
+    }
+
+    // 3. Check <link rel="canonical"> for canonical host/URL (essential when fetched via CORS proxies)
+    const canonicalHref = doc.querySelector('link[rel="canonical"]')?.getAttribute('href')?.trim();
+    if (canonicalHref) {
+        const resolvedCanonical = resolveUrl(canonicalHref, httpBase);
+        if (isHttpUrl(resolvedCanonical)) {
+            if (!httpBase || getNormalizedOrigin(resolvedCanonical) !== getNormalizedOrigin(httpBase)) {
+                return resolvedCanonical;
+            }
+        }
+    }
+
+    // 4. Fallback to <meta property="og:url"> when it reveals a different origin (e.g. subdomain redirect)
+    const ogUrl = (
+        doc.querySelector('meta[property="og:url"]')?.getAttribute('content') ||
+        doc.querySelector('meta[name="og:url"]')?.getAttribute('content')
+    )?.trim();
+    if (ogUrl) {
+        const resolvedOg = resolveUrl(ogUrl, httpBase);
+        if (isHttpUrl(resolvedOg)) {
+            const ogOrigin = getNormalizedOrigin(resolvedOg);
+            if (!httpBase) {
+                return resolvedOg;
+            }
+            if (ogOrigin && ogOrigin !== getNormalizedOrigin(httpBase)) {
+                return `${ogOrigin}/`;
+            }
+        }
+    }
+
+    return httpBase;
 };
 
 // Pick the highest-resolution valid URL from a srcset attribute

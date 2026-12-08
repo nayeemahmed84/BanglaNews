@@ -7,8 +7,10 @@ import {
     generateSourceId,
     findDuplicateSource,
     normalizeSourceUrl,
+    parseFeedXml,
     parseHomepageHtml,
     cleanExtractedHeadline,
+    DEFAULT_SOURCES,
     POPULAR_BANGLA_SOURCES
 } from './newsService';
 import type { NewsArticle, NewsSource } from '../types';
@@ -567,5 +569,127 @@ describe('parseHomepageHtml cleanup & filtering', () => {
         });
 
         expect(result.items.map((a) => a.id)).toEqual(['five-days']);
+    });
+});
+
+describe('cross-host/subdomain redirect URL resolution', () => {
+    it('resolves relative homepage links and images against <link rel="canonical"> when source homepage redirects to a subdomain', () => {
+        const html = `
+            <!doctype html>
+            <html>
+                <head>
+                    <link rel="canonical" href="https://bangla.thedailystar.net/" />
+                    <meta property="og:url" content="https://bangla.thedailystar.net/node/27" />
+                </head>
+                <body>
+                    <article>
+                        <img src="/sites/default/files/food-waste.jpg" />
+                        <h2>
+                            <a href="/business/news-3988466">বাড়তি রান্না, প্লেটে উচ্ছিষ্ট: জনপ্রতি বছরে ৮৩ কেজি খাবার অপচয়</a>
+                        </h2>
+                    </article>
+                </body>
+            </html>
+        `;
+
+        const items = parseHomepageHtml(html, {
+            id: 'daily-star',
+            name: 'ডেইলি স্টার বাংলা',
+            homepage: 'https://www.thedailystar.net/bangla',
+            color: '#0891b2',
+        });
+
+        expect(items).toHaveLength(1);
+        expect(items[0].link).toBe('https://bangla.thedailystar.net/business/news-3988466');
+        expect(items[0].image).toBe('https://bangla.thedailystar.net/sites/default/files/food-waste.jpg');
+    });
+
+    it('resolves relative homepage links against finalUrl when HTTP fetch follows a cross-host redirect', () => {
+        const html = `
+            <!doctype html>
+            <html>
+                <body>
+                    <article>
+                        <h2>
+                            <a href="/economy/news-12345">নতুন অর্থনৈতিক নীতিমালা ঘোষণা করা হয়েছে আজ সকালে</a>
+                        </h2>
+                    </article>
+                </body>
+            </html>
+        `;
+
+        const items = parseHomepageHtml(
+            html,
+            {
+                id: 'bonikbarta',
+                name: 'বণিক বার্তা',
+                homepage: 'https://bonikbarta.net',
+                color: '#1e3a8a',
+            },
+            { finalUrl: 'https://www.bonikbarta.com/' }
+        );
+
+        expect(items).toHaveLength(1);
+        expect(items[0].link).toBe('https://www.bonikbarta.com/economy/news-12345');
+    });
+
+    it('falls back to og:url origin when canonical is absent and source redirected across subdomains', () => {
+        const html = `
+            <!doctype html>
+            <html>
+                <head>
+                    <meta property="og:url" content="https://bangla.example.com/node/27" />
+                </head>
+                <body>
+                    <article>
+                        <h2>
+                            <a href="/business/news-999">সাবডোমেইন রিডাইরেক্টে সঠিক আর্টিকেল লিংক তৈরি হওয়া উচিত</a>
+                        </h2>
+                    </article>
+                </body>
+            </html>
+        `;
+
+        const items = parseHomepageHtml(html, {
+            id: 'example-bn',
+            name: 'Example Bangla',
+            homepage: 'https://www.example.com/bangla',
+            color: '#0891b2',
+        });
+
+        expect(items).toHaveLength(1);
+        expect(items[0].link).toBe('https://bangla.example.com/business/news-999');
+    });
+
+    it('resolves relative feed links against xml:base and channel link', () => {
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0" xml:base="https://bangla.thedailystar.net/">
+                <channel>
+                    <title>The Daily Star</title>
+                    <link>https://bangla.thedailystar.net/</link>
+                    <item>
+                        <title>বাড়তি রান্না, প্লেটে উচ্ছিষ্ট: জনপ্রতি বছরে ৮৩ কেজি খাবার অপচয়</title>
+                        <link>/business/news-3988466</link>
+                        <description>খাবার অপচয় রোধে সচেতনতা বাড়ানোর আহ্বান জানানো হয়েছে।</description>
+                    </item>
+                </channel>
+            </rss>`;
+
+        const items = parseFeedXml(xml, {
+            id: 'daily-star',
+            name: 'ডেইলি স্টার বাংলা',
+            homepage: 'https://www.thedailystar.net/bangla',
+            url: 'https://www.thedailystar.net/bangla/feed',
+            color: '#0891b2',
+        }, { allowOld: true });
+
+        expect(items).toHaveLength(1);
+        expect(items[0].link).toBe('https://bangla.thedailystar.net/business/news-3988466');
+    });
+
+    it('uses canonical bangla.thedailystar.net URL in DEFAULT_SOURCES', () => {
+        const dailyStar = DEFAULT_SOURCES.find((s) => s.id === 'daily-star');
+        expect(dailyStar?.homepage).toBe('https://bangla.thedailystar.net');
+        expect(dailyStar?.url).toBe('https://bangla.thedailystar.net/rss.xml');
     });
 });

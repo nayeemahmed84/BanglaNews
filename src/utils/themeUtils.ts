@@ -1,4 +1,34 @@
-import type { AppSettings } from '../types';
+import type { AppSettings, NewsSource } from '../types';
+
+const LEGACY_SOURCE_URL_MIGRATIONS: Record<string, string> = {
+    'https://www.thedailystar.net/bangla': 'https://bangla.thedailystar.net',
+    'https://www.thedailystar.net/bangla/': 'https://bangla.thedailystar.net',
+    'https://www.thedailystar.net/bangla/feed': 'https://bangla.thedailystar.net/rss.xml',
+    'https://www.thedailystar.net/bangla/feed/': 'https://bangla.thedailystar.net/rss.xml',
+    'https://bonikbarta.net': 'https://www.bonikbarta.com',
+    'https://bonikbarta.net/': 'https://www.bonikbarta.com',
+    'https://bonikbarta.net/feed': 'https://www.bonikbarta.com/feed',
+    'https://bonikbarta.net/feed/': 'https://www.bonikbarta.com/feed',
+};
+
+const migrateLegacySourceUrls = (sources: NewsSource[]): NewsSource[] =>
+    sources.map((src) => {
+        if (!src || typeof src !== 'object') return src;
+        const nextUrl = typeof src.url === 'string'
+            ? (LEGACY_SOURCE_URL_MIGRATIONS[src.url.trim().toLowerCase()] ?? src.url)
+            : src.url;
+        const nextHomepage = typeof src.homepage === 'string'
+            ? (LEGACY_SOURCE_URL_MIGRATIONS[src.homepage.trim().toLowerCase()] ?? src.homepage)
+            : src.homepage;
+        if (nextUrl === src.url && nextHomepage === src.homepage) {
+            return src;
+        }
+        return {
+            ...src,
+            url: nextUrl,
+            homepage: nextHomepage,
+        };
+    });
 
 export type ThemeMode = 'light' | 'dark';
 
@@ -45,6 +75,8 @@ export const normalizeSettings = <T extends AppSettings>(
 
     if (!merged.sources || !Array.isArray(merged.sources)) {
         merged.sources = defaultSettings.sources;
+    } else {
+        merged.sources = migrateLegacySourceUrls(merged.sources);
     }
 
     const hasValidSettingsTheme = Boolean(isValidTheme(parsedObj.theme));

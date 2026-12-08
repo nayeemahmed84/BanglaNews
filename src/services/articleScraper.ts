@@ -12,6 +12,7 @@ import {
     fetchResilientText,
     isValidHtmlPayload,
     resolveUrl,
+    resolveDocumentBaseUrl,
     extractBestImgSrc,
     isLikelyJunkImageUrl,
     normalizeDomUrlsAndImages,
@@ -155,6 +156,7 @@ const HOSTNAME_SELECTORS: Record<string, string[]> = {
     'newagebd.net': ['.post-content', '.article-content', '.news-details'],
     'thefinancialexpress.com.bd': ['.article-content', '.post-content', 'article'],
     'bonikbarta.net': ['.news-details', '.article-content', '.details-body'],
+    'bonikbarta.com': ['.news-details', '.article-content', '.details-body'],
     'mzamin.com': ['.details-text', '.news-details', '.article-content'],
     'dailyinqilab.com': ['.description', '.news-details', '.article-content'],
     'dailynayadiganta.com': ['.news-content', '.news-details', '.article-content'],
@@ -1858,30 +1860,31 @@ export const extractArticleFromHtml = async (
 
     const parser = new DOMParser();
     const metaDoc = parser.parseFromString(html, 'text/html');
-    const meta = extractPageMetadata(metaDoc, url);
+    const effectiveUrl = resolveDocumentBaseUrl(metaDoc, url) || url;
+    const meta = extractPageMetadata(metaDoc, effectiveUrl);
     const referenceTitle = expectedTitle || meta.title || null;
 
     const candidates: ExtractedCandidate[] = [];
 
-    const readabilityResult = await extractReadabilityArticle(html, url, referenceTitle);
+    const readabilityResult = await extractReadabilityArticle(html, effectiveUrl, referenceTitle);
     if (readabilityResult) candidates.push(readabilityResult);
 
-    const domResult = extractDomSelectorArticle(html, url, sourceId, referenceTitle);
+    const domResult = extractDomSelectorArticle(html, effectiveUrl, sourceId, referenceTitle);
     if (domResult) candidates.push(domResult);
 
-    const microdataResult = extractMicrodataArticle(metaDoc, url);
+    const microdataResult = extractMicrodataArticle(metaDoc, effectiveUrl);
     if (microdataResult) candidates.push(microdataResult);
 
-    const jsonLdResult = extractJsonLdArticleBody(html, url, referenceTitle);
+    const jsonLdResult = extractJsonLdArticleBody(html, effectiveUrl, referenceTitle);
     if (jsonLdResult) candidates.push(jsonLdResult);
 
-    const embeddedJsonResult = extractEmbeddedJsonArticle(metaDoc, url, referenceTitle);
+    const embeddedJsonResult = extractEmbeddedJsonArticle(metaDoc, effectiveUrl, referenceTitle);
     if (embeddedJsonResult) candidates.push(embeddedJsonResult);
 
-    const nuxtRemixResult = extractNuxtOrRemixArticle(metaDoc, url);
+    const nuxtRemixResult = extractNuxtOrRemixArticle(metaDoc, effectiveUrl);
     if (nuxtRemixResult) candidates.push(nuxtRemixResult);
 
-    const heuristicResult = extractHeuristicArticle(html, url, referenceTitle);
+    const heuristicResult = extractHeuristicArticle(html, effectiveUrl, referenceTitle);
     if (heuristicResult) candidates.push(heuristicResult);
 
     if (candidates.length === 0) {

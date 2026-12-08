@@ -10,7 +10,7 @@ import { migrateLegacyUserDataOnce } from '../services/database/legacyUserDataMi
 import { getSettings, saveSettings } from '../services/database/repositories/preferencesRepository.js';
 
 const BASE_DEFAULTS = {
-    sources: [{ id: 's1', name: 'Source 1', url: 'https://example.com/rss', color: '#000000' }],
+    sources: [{ id: 's1', name: 'Source 1', url: 'https://example.com/rss', homepage: 'https://example.com', color: '#000000' }],
     enabledSources: ['s1'],
     theme: 'light',
     fontSize: 16,
@@ -70,5 +70,34 @@ describe('Single source of truth for theme state (SQLite-backed)', () => {
         expect(merged.fontSize).toBe(20);
         expect(merged.sources).toEqual(BASE_DEFAULTS.sources);
         expect(APP_SETTINGS_KEY).toBe('app_settings');
+    });
+
+    it('migrates legacy redirected source URLs in saved settings', () => {
+        const merged = normalizeSettings(
+            {
+                sources: [
+                    {
+                        id: 'daily-star',
+                        name: 'ডেইলি স্টার বাংলা',
+                        url: 'https://www.thedailystar.net/bangla/feed',
+                        homepage: 'https://www.thedailystar.net/bangla',
+                        color: '#0891b2',
+                    },
+                    {
+                        id: 'bonikbarta',
+                        name: 'বণিক বার্তা',
+                        url: 'https://bonikbarta.net/feed',
+                        homepage: 'https://bonikbarta.net',
+                        color: '#1e3a8a',
+                    },
+                ],
+            },
+            BASE_DEFAULTS
+        );
+
+        expect(merged.sources[0].homepage).toBe('https://bangla.thedailystar.net');
+        expect(merged.sources[0].url).toBe('https://bangla.thedailystar.net/rss.xml');
+        expect(merged.sources[1].homepage).toBe('https://www.bonikbarta.com');
+        expect(merged.sources[1].url).toBe('https://www.bonikbarta.com/feed');
     });
 });

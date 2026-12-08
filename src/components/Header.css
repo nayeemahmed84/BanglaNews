@@ -4,8 +4,11 @@
     background-image: var(--glass-refraction);
     backdrop-filter: var(--glass-blur-heavy);
     -webkit-backdrop-filter: var(--glass-blur-heavy);
-    border-bottom: 1px solid var(--glass-border-subtle);
-    box-shadow: 0 4px 24px -8px rgba(15, 23, 42, 0.08), inset 0 -1px 0 rgba(255, 255, 255, 0.55);
+    border-bottom: 1px solid var(--glass-hairline);
+    box-shadow:
+        0 1px 0 rgba(255, 255, 255, 0.55),
+        0 8px 28px -12px rgba(15, 23, 42, 0.1),
+        inset 0 -1px 0 rgba(255, 255, 255, 0.6);
     position: sticky;
     top: 0;
     z-index: 1000;
@@ -14,7 +17,10 @@
 
 [data-theme='dark'] .header {
     background: var(--glass-bg-chrome);
-    box-shadow: 0 8px 28px -8px rgba(0, 0, 0, 0.5), inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+    box-shadow:
+        0 1px 0 rgba(255, 255, 255, 0.04),
+        0 10px 32px -12px rgba(0, 0, 0, 0.58),
+        inset 0 -1px 0 rgba(255, 255, 255, 0.09);
 }
 
 .header-content {
@@ -95,19 +101,26 @@
 
 .search-bar input:hover {
     background: var(--glass-bg-elevated);
-    border-color: rgba(var(--primary-rgb), 0.25);
+    border-color: var(--glass-border-hover);
 }
 
 .search-bar input:focus {
     outline: none;
     background: var(--glass-bg-strong);
-    border-color: rgba(var(--primary-rgb), 0.65);
-    box-shadow: 0 0 0 4px rgba(var(--primary-rgb), 0.14), 0 8px 20px -6px rgba(var(--primary-rgb), 0.18), var(--glass-specular);
+    border-color: rgba(var(--primary-rgb), 0.5);
+    box-shadow:
+        0 0 0 3px rgba(var(--primary-rgb), 0.12),
+        0 10px 24px -10px rgba(15, 23, 42, 0.16),
+        var(--glass-specular-strong);
 }
 
 [data-theme='dark'] .search-bar input:focus {
-    background: rgba(22, 33, 56, 0.88);
-    box-shadow: 0 0 0 4px rgba(var(--primary-rgb), 0.26), 0 8px 24px -6px rgba(0, 0, 0, 0.55), var(--glass-specular);
+    background: rgba(20, 30, 52, 0.88);
+    border-color: rgba(var(--primary-rgb), 0.55);
+    box-shadow:
+        0 0 0 3px rgba(var(--primary-rgb), 0.2),
+        0 10px 28px -10px rgba(0, 0, 0, 0.6),
+        var(--glass-specular-strong);
 }
 
 .header-actions {

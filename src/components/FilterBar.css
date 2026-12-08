@@ -2,8 +2,10 @@
     background: var(--glass-bg-chrome);
     backdrop-filter: var(--glass-blur);
     -webkit-backdrop-filter: var(--glass-blur);
-    border-bottom: 1px solid var(--glass-border-subtle);
-    box-shadow: 0 4px 20px -10px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+    border-bottom: 1px solid var(--glass-hairline);
+    box-shadow:
+        0 6px 22px -12px rgba(15, 23, 42, 0.08),
+        inset 0 1px 0 rgba(255, 255, 255, 0.65);
     position: sticky;
     top: var(--header-height);
     /* After header */
@@ -13,7 +15,9 @@
 }
 
 [data-theme='dark'] .filter-bar {
-    box-shadow: 0 6px 24px -10px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    box-shadow:
+        0 8px 26px -12px rgba(0, 0, 0, 0.5),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 .filter-content {
@@ -42,6 +46,8 @@
     padding: 7px 16px;
     border-radius: var(--radius-pill);
     background: var(--glass-bg-subtle);
+    backdrop-filter: var(--glass-blur-pill);
+    -webkit-backdrop-filter: var(--glass-blur-pill);
     color: var(--text-muted);
     font-size: 0.88rem;
     font-weight: 500;
@@ -54,16 +60,24 @@
 
 .filter-btn:hover {
     background: var(--glass-bg-elevated);
-    border-color: rgba(var(--primary-rgb), 0.28);
+    border-color: var(--glass-border-hover);
     color: var(--text-main);
     transform: translateY(-1px);
+    box-shadow: 0 6px 16px -8px rgba(15, 23, 42, 0.14), var(--glass-specular-strong);
+}
+
+.filter-btn:active {
+    transform: translateY(0) scale(0.97);
 }
 
 .filter-btn.active {
-    background: linear-gradient(135deg, #ff3b43 0%, var(--primary) 60%, #c8141c 100%);
+    background: linear-gradient(180deg, #f4333b 0%, var(--primary) 55%, #cf151d 100%);
     color: white;
-    border-color: rgba(255, 255, 255, 0.3);
-    box-shadow: 0 6px 18px -4px rgba(var(--primary-rgb), 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+    border-color: rgba(255, 255, 255, 0.34);
+    box-shadow:
+        0 6px 18px -5px rgba(var(--primary-rgb), 0.48),
+        inset 0 1px 0.5px rgba(255, 255, 255, 0.48),
+        inset 0 -1px 0 rgba(0, 0, 0, 0.16);
     font-weight: 600;
 }
 

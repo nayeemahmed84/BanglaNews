@@ -20,6 +20,7 @@ import {
   createAbortError,
   isAbortError,
   resolveUrl,
+  resolveDocumentBaseUrl,
   extractBestImgSrc,
   isLikelyJunkImageUrl
 } from './scraperHttp';
@@ -161,8 +162,8 @@ export const DEFAULT_SOURCES: NewsSource[] = [
   {
     name: 'ডেইলি স্টার বাংলা',
     id: 'daily-star',
-    url: 'https://www.thedailystar.net/bangla/feed',
-    homepage: 'https://www.thedailystar.net/bangla',
+    url: 'https://bangla.thedailystar.net/rss.xml',
+    homepage: 'https://bangla.thedailystar.net',
     color: '#0891b2'
   },
   {
@@ -241,8 +242,8 @@ export const POPULAR_BANGLA_SOURCES: NewsSource[] = [
   {
     name: 'বণিক বার্তা',
     id: 'bonikbarta',
-    url: 'https://bonikbarta.net/feed',
-    homepage: 'https://bonikbarta.net',
+    url: 'https://www.bonikbarta.com/feed',
+    homepage: 'https://www.bonikbarta.com',
     color: '#1e3a8a'
   },
   {
@@ -488,8 +489,8 @@ const fetchFeedText = (url: string, options: FeedFetchOptions = {}): Promise<str
     fetchImpl: options.fetchImpl,
   });
 
-const fetchPageHtml = (url: string, options: FeedFetchOptions = {}): Promise<string | null> =>
-  fetchResilientText(url, {
+const fetchPageHtmlWithMeta = (url: string, options: FeedFetchOptions = {}) =>
+  fetchResilientTextWithMeta(url, {
     signal: options.signal,
     timeoutMs: options.timeoutMs || REQUEST_TIMEOUT_MS,
     accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -593,8 +594,11 @@ export const discoverSource = async (
     // 2. Fetch page HTML for link-tag discovery & homepage scraping
     reportStage('ওয়েবসাইট সংযোগ যাচাই করা হচ্ছে...');
     let html: string | null = null;
+    let fetchedFinalUrl: string | null = null;
     try {
-      html = await fetchPageHtml(url, options);
+      const pageRes = await fetchPageHtmlWithMeta(url, options);
+      html = pageRes.text;
+      fetchedFinalUrl = pageRes.finalUrl ?? null;
     } catch (htmlErr) {
       if (isAbortError(htmlErr) || signal?.aborted) throw createAbortError();
       html = null;
@@ -638,8 +642,15 @@ export const discoverSource = async (
     // 4. Parse HTML metadata and collect all candidate RSS/Atom <link> tags
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
-    const name = extractCleanSiteName(doc, hostname);
-    const tempSource: NewsSource = { id: baseId, name, url: null, homepage: url, color: defaultColor };
+    const effectiveHomepage = resolveDocumentBaseUrl(doc, url, fetchedFinalUrl) || url;
+    let effectiveParsedUrl = parsedUrl;
+    try {
+      effectiveParsedUrl = new URL(effectiveHomepage);
+    } catch {
+      effectiveParsedUrl = parsedUrl;
+    }
+    const name = extractCleanSiteName(doc, effectiveParsedUrl.hostname);
+    const tempSource: NewsSource = { id: baseId, name, url: null, homepage: effectiveHomepage, color: defaultColor };
 
     reportStage('RSS ফিড খোঁজা হচ্ছে...');
     const linkEls = Array.from(
@@ -652,7 +663,7 @@ export const discoverSource = async (
     const linkCandidates: Array<{ url: string; title: string }> = [];
     for (const el of linkEls) {
       const rawHref = el.getAttribute('href');
-      const resolved = resolveUrl(rawHref, url);
+      const resolved = resolveUrl(rawHref, effectiveHomepage);
       const title = (el.getAttribute('title') || '').trim();
       if (!resolved || seenCandidates.has(resolved) || isJunkFeedLink(resolved, title)) continue;
       seenCandidates.add(resolved);
@@ -679,8 +690,8 @@ export const discoverSource = async (
     // 5. If no valid <link> feeds found, probe section-relative + common origin feed paths
     if (validFeeds.length === 0) {
       reportStage('সাধারণ RSS পাথ পরীক্ষা করা হচ্ছে...');
-      const origin = parsedUrl.origin;
-      const trimmedPath = parsedUrl.pathname.replace(/\/+$/, '');
+      const origin = effectiveParsedUrl.origin;
+      const trimmedPath = effectiveParsedUrl.pathname.replace(/\/+$/, '');
       const candidateUrls: string[] = [];
 
       if (trimmedPath && trimmedPath !== '/') {
@@ -731,7 +742,7 @@ export const discoverSource = async (
         name,
         id: baseId,
         url: primary.url,
-        homepage: url,
+        homepage: effectiveHomepage,
         color: defaultColor,
         fetchMode: 'rss',
         articleCount: primary.itemCount,
@@ -747,7 +758,7 @@ export const discoverSource = async (
 
     // 6. No standard RSS feed: try WordPress REST API & Google News Sitemap before homepage scraping
     reportStage('WordPress API ও নিউজ সাইটম্যাপ পরীক্ষা করা হচ্ছে...');
-    const wpDiscovered = await fetchWordPressFeed(parsedUrl.origin, tempSource, {
+    const wpDiscovered = await fetchWordPressFeed(effectiveParsedUrl.origin, tempSource, {
       ...options,
       timeoutMs: options.probeTimeoutMs || 5000,
     });
@@ -756,7 +767,7 @@ export const discoverSource = async (
         name,
         id: baseId,
         url: wpDiscovered.apiUrl,
-        homepage: url,
+        homepage: effectiveHomepage,
         color: defaultColor,
         fetchMode: 'rss',
         articleCount: wpDiscovered.items.length,
@@ -772,7 +783,7 @@ export const discoverSource = async (
       };
     }
 
-    const sitemapDiscovered = await fetchNewsSitemapFeed(parsedUrl.origin, tempSource, {
+    const sitemapDiscovered = await fetchNewsSitemapFeed(effectiveParsedUrl.origin, tempSource, {
       ...options,
       timeoutMs: options.probeTimeoutMs || 5000,
     });
@@ -781,7 +792,7 @@ export const discoverSource = async (
         name,
         id: baseId,
         url: sitemapDiscovered.sitemapUrl,
-        homepage: url,
+        homepage: effectiveHomepage,
         color: defaultColor,
         fetchMode: 'rss',
         articleCount: sitemapDiscovered.items.length,
@@ -799,13 +810,13 @@ export const discoverSource = async (
 
     // 7. Verify homepage scraping yields headlines
     reportStage('ওয়েবপেজ থেকে খবর পরীক্ষা করা হচ্ছে...');
-    const homeItems = parseHomepageHtml(html, tempSource);
+    const homeItems = parseHomepageHtml(html, tempSource, { finalUrl: fetchedFinalUrl });
     if (homeItems.length > 0) {
       return {
         name,
         id: baseId,
         url: null,
-        homepage: url,
+        homepage: effectiveHomepage,
         color: defaultColor,
         fetchMode: 'scrape',
         articleCount: homeItems.length,
@@ -822,7 +833,7 @@ export const discoverSource = async (
         name,
         id: baseId,
         url: null,
-        homepage: url,
+        homepage: effectiveHomepage,
         color: defaultColor,
         fetchMode: 'google-news',
         articleCount: googleItems.length,
@@ -1134,7 +1145,7 @@ const extractLinkFromFeedItem = (item: Element, baseUrl?: string | null): string
 export const parseFeedXml = (
   rawText: string | null | undefined,
   source: SourceLike,
-  options: { allowOld?: boolean; maxAgeDays?: number } = {}
+  options: { allowOld?: boolean; maxAgeDays?: number; finalUrl?: string | null } = {}
 ): NewsArticle[] => {
   if (!rawText || (!rawText.includes('<item') && !rawText.includes('<entry'))) {
     return [];
@@ -1160,7 +1171,26 @@ export const parseFeedXml = (
   }
   if (items.length === 0) return [];
 
-  const baseUrl = source.homepage || source.url;
+  const fallbackBase = options.finalUrl || source.homepage || source.url;
+  const rootXmlBase = doc.documentElement?.getAttribute('xml:base')?.trim();
+  const channelEl = doc.querySelector('channel') || doc.querySelector('feed');
+  let channelLink: string | null = null;
+  if (channelEl) {
+    const channelLinkNodes = Array.from(channelEl.children || []).filter(
+      (el) => (el.localName || el.tagName || '').toLowerCase() === 'link'
+    );
+    for (const linkEl of channelLinkNodes) {
+      const rel = (linkEl.getAttribute('rel') || '').toLowerCase();
+      const href = linkEl.getAttribute('href');
+      const candidate = (href && (!rel || rel === 'alternate')) ? href : (linkEl.textContent || '').trim();
+      const resolved = resolveUrl(candidate, fallbackBase);
+      if (resolved && !looksLikeFeedUrl(resolved)) {
+        channelLink = resolved;
+        break;
+      }
+    }
+  }
+  const baseUrl = resolveUrl(rootXmlBase, fallbackBase) || channelLink || fallbackBase;
   const newsItems: NewsArticle[] = [];
 
   for (const item of items) {
@@ -1214,10 +1244,10 @@ export const parseFeedXml = (
 const extractStructuredHomepageItems = (
   doc: Document,
   source: SourceLike,
-  options: { allowOld?: boolean; maxAgeDays?: number } = {}
+  options: { allowOld?: boolean; maxAgeDays?: number; baseUrl?: string | null } = {}
 ): NewsArticle[] => {
   const items: NewsArticle[] = [];
-  const baseUrl = source.homepage;
+  const baseUrl = options.baseUrl || source.homepage;
 
   const pushCandidate = (
     rawTitle: unknown,
@@ -1433,13 +1463,13 @@ const stripAnchorNoiseNodes = (root: Element): void => {
 export const parseHomepageHtml = (
   html: string | null | undefined,
   source: SourceLike | null | undefined,
-  options: { allowOld?: boolean; maxAgeDays?: number } = {}
+  options: { allowOld?: boolean; maxAgeDays?: number; finalUrl?: string | null } = {}
 ): NewsArticle[] => {
   if (!html || !source?.homepage) return [];
 
   const parser = new DOMParser();
   const doc = parser.parseFromString(html, 'text/html');
-  const baseUrl = source.homepage;
+  const baseUrl = resolveDocumentBaseUrl(doc, source.homepage, options.finalUrl) || source.homepage;
   const newsItems: NewsArticle[] = [];
   const seenLinks = new Set<string>();
 
@@ -1458,7 +1488,7 @@ export const parseHomepageHtml = (
   };
 
   // 1. Structured homepage data (JSON-LD & __NEXT_DATA__)
-  for (const item of extractStructuredHomepageItems(doc, source, options)) {
+  for (const item of extractStructuredHomepageItems(doc, source, { ...options, baseUrl })) {
     addItem(item);
   }
 
@@ -1597,10 +1627,10 @@ const scrapeHomepage = async (source: SourceLike, options: FeedFetchOptions = {}
   console.log(`Trying homepage scraping for ${source.name}: ${source.homepage}`);
 
   try {
-    const html = await fetchPageHtml(source.homepage, options);
-    if (!html) return [];
+    const pageRes = await fetchPageHtmlWithMeta(source.homepage, options);
+    if (!pageRes.text) return [];
 
-    const newsItems = parseHomepageHtml(html, source, options);
+    const newsItems = parseHomepageHtml(pageRes.text, source, { ...options, finalUrl: pageRes.finalUrl });
     console.log(`✓ Scraped homepage for ${source.name}: ${newsItems.length} items`);
     return newsItems;
   } catch (err) {
@@ -1671,7 +1701,7 @@ const fetchFromRSS = async (source: SourceLike, options: FeedFetchOptions = {}):
     } else if (/<urlset\b/i.test(trimmed)) {
       newsItems = parseNewsSitemapXml(trimmed, safeSource, options);
     } else if (trimmed.includes('<item') || trimmed.includes('<entry')) {
-      newsItems = parseFeedXml(trimmed, source, options);
+      newsItems = parseFeedXml(trimmed, source, { ...options, finalUrl: res.finalUrl });
     }
 
     if (newsItems.length === 0) {

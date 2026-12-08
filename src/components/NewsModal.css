@@ -4,9 +4,9 @@
     left: 0;
     right: 0;
     bottom: 0;
-    background: rgba(7, 11, 20, 0.56);
-    backdrop-filter: blur(14px) saturate(140%);
-    -webkit-backdrop-filter: blur(14px) saturate(140%);
+    background: radial-gradient(circle at 50% 40%, rgba(7, 11, 20, 0.44) 0%, rgba(7, 11, 20, 0.68) 100%);
+    backdrop-filter: blur(18px) saturate(150%);
+    -webkit-backdrop-filter: blur(18px) saturate(150%);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -82,19 +82,20 @@
     max-height: 90vh;
     overflow-y: auto;
     position: relative;
-    animation: slideUp 0.32s var(--ease-liquid);
+    isolation: isolate;
+    animation: slideUp 0.3s var(--ease-liquid);
     box-shadow: var(--glass-shadow-modal);
 }
 
 @keyframes slideUp {
     from {
         opacity: 0;
-        transform: translateY(20px);
+        transform: translateY(14px) scale(0.975);
     }
 
     to {
         opacity: 1;
-        transform: translateY(0);
+        transform: translateY(0) scale(1);
     }
 }
 
@@ -102,20 +103,26 @@
     position: absolute;
     top: 16px;
     right: 16px;
-    width: 40px;
-    height: 40px;
+    width: 38px;
+    height: 38px;
     border-radius: 50%;
     background: rgba(15, 23, 42, 0.48);
     backdrop-filter: var(--glass-blur-pill);
     -webkit-backdrop-filter: var(--glass-blur-pill);
     border: 1px solid rgba(255, 255, 255, 0.28);
-    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+    box-shadow:
+        0 6px 18px rgba(0, 0, 0, 0.28),
+        inset 0 1px 0.5px rgba(255, 255, 255, 0.38);
     color: white;
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 10;
     transition: all 0.22s var(--ease-liquid);
+}
+
+.modal-close:active {
+    transform: scale(0.93);
 }
 
 .modal-close:hover {

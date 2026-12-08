@@ -104,7 +104,14 @@
 
 .auto-refresh-btn:hover {
   transform: translateY(-1px);
-  border-color: rgba(var(--primary-rgb), 0.3);
+  background: var(--glass-bg-elevated);
+  border-color: var(--glass-border-hover);
+  box-shadow: var(--glass-shadow-hover);
+}
+
+.auto-refresh-btn:active,
+.refresh-btn:active:not(:disabled) {
+  transform: translateY(0) scale(0.97);
 }
 
 .refresh-btn {
@@ -131,9 +138,10 @@
 
 .refresh-btn:hover:not(:disabled) {
   background: var(--glass-bg-elevated);
-  border-color: rgba(var(--primary-rgb), 0.35);
+  border-color: var(--glass-border-hover);
   color: var(--primary);
   transform: translateY(-1px);
+  box-shadow: var(--glass-shadow-hover);
 }
 
 .refresh-btn:disabled {
@@ -174,13 +182,6 @@
 .refresh-btn.is-loading * {
   position: relative;
   z-index: 2;
-}
-
-[data-theme='dark'] .refresh-btn.is-loading::after {
-  background: linear-gradient(90deg,
-      transparent,
-      rgba(255, 255, 255, 0.2),
-      transparent);
 }
 
 [data-theme='dark'] .refresh-btn.is-loading::after {

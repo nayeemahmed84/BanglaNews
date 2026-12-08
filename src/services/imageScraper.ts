@@ -15,6 +15,7 @@ import {
     fetchResilientText,
     isValidHtmlPayload,
     resolveUrl,
+    resolveDocumentBaseUrl,
     extractBestImgSrc,
     isLikelyJunkImageUrl,
     pickBestSrcsetUrl,
@@ -218,6 +219,7 @@ export const extractImageFromHtml = (html: string | null | undefined, baseUrl: s
     if (!html) return null;
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
+    const effectiveBaseUrl = resolveDocumentBaseUrl(doc, baseUrl) || baseUrl;
 
     // 1. Meta & link tags
     const metaSelectors = [
@@ -234,14 +236,14 @@ export const extractImageFromHtml = (html: string | null | undefined, baseUrl: s
     for (const selector of metaSelectors) {
         const el = doc.querySelector(selector);
         const raw = el?.getAttribute('content') || el?.getAttribute('href');
-        const resolved = resolveUrl(raw, baseUrl);
+        const resolved = resolveUrl(raw, effectiveBaseUrl);
         if (resolved && !isLikelyJunkImageUrl(resolved)) {
             return resolved;
         }
     }
 
     // 2. JSON-LD image
-    const jsonLdImg = extractJsonLdImage(doc, baseUrl);
+    const jsonLdImg = extractJsonLdImage(doc, effectiveBaseUrl);
     if (jsonLdImg) return jsonLdImg;
 
     // 3. Common featured & article image selectors (with lazy-load & srcset support)
@@ -267,7 +269,7 @@ export const extractImageFromHtml = (html: string | null | undefined, baseUrl: s
 
     for (const selector of domSelectors) {
         const el = doc.querySelector(selector);
-        const src = extractBestImgSrc(el, baseUrl);
+        const src = extractBestImgSrc(el, effectiveBaseUrl);
         if (src) return src;
     }
 
@@ -276,7 +278,7 @@ export const extractImageFromHtml = (html: string | null | undefined, baseUrl: s
     if (pictureSource) {
         const best = pickBestSrcsetUrl(
             pictureSource.getAttribute('data-srcset') || pictureSource.getAttribute('srcset'),
-            baseUrl
+            effectiveBaseUrl
         );
         if (best && !isLikelyJunkImageUrl(best)) {
             return best;
