@@ -4,6 +4,7 @@ import {
   getSummaryFontSize,
   parseHeadlineSegments,
 } from './photoCardUtils';
+import { createQrMatrix, drawQrBadgeOnCanvas, getQrBadgeHeight } from './qrCodeUtils';
 
 export interface PhotoCardRenderOptions {
   template: string;
@@ -25,6 +26,8 @@ export interface PhotoCardRenderOptions {
   showCategory: boolean;
   showCta: boolean;
   ctaText: string;
+  articleUrl?: string | null;
+  showQr?: boolean;
 }
 
 const FONT_FAMILY =
@@ -135,9 +138,10 @@ function layoutHeadlineLines(
   ctx: CanvasRenderingContext2D,
   title: string,
   highlightEnabled: boolean,
-  maxWidth: number,
+  maxWidth: number | ((lineIndex: number) => number),
   maxLines: number
 ): StyledWord[][] {
+  const getMaxWidth = typeof maxWidth === 'function' ? maxWidth : () => maxWidth;
   const segments = parseHeadlineSegments(title, highlightEnabled);
   const words: StyledWord[] = [];
   for (const seg of segments) {
@@ -155,8 +159,9 @@ function layoutHeadlineLines(
     const isSpace = /^\s+$/.test(word.text);
     if (isSpace && currentLine.length === 0) continue;
 
+    const lineMaxW = getMaxWidth(lines.length);
     const w = ctx.measureText(word.text).width;
-    if (currentLine.length > 0 && currentWidth + w > maxWidth && !isSpace) {
+    if (currentLine.length > 0 && currentWidth + w > lineMaxW && !isSpace) {
       lines.push(currentLine);
       if (lines.length >= maxLines) {
         return lines;
@@ -205,9 +210,10 @@ function drawHeadlineLines(
 function layoutPlainTextLines(
   ctx: CanvasRenderingContext2D,
   text: string,
-  maxWidth: number,
+  maxWidth: number | ((lineIndex: number) => number),
   maxLines: number
 ): string[] {
+  const getMaxWidth = typeof maxWidth === 'function' ? maxWidth : () => maxWidth;
   const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
   if (!cleaned || maxLines <= 0) return [];
 
@@ -219,7 +225,8 @@ function layoutPlainTextLines(
   for (let i = 0; i < words.length; i++) {
     const word = words[i];
     const candidate = current ? `${current} ${word}` : word;
-    if (current && ctx.measureText(candidate).width > maxWidth) {
+    const lineMaxW = getMaxWidth(lines.length);
+    if (current && ctx.measureText(candidate).width > lineMaxW) {
       lines.push(current);
       if (lines.length >= maxLines) {
         truncated = true;
@@ -236,8 +243,9 @@ function layoutPlainTextLines(
   }
 
   if (truncated && lines.length > 0) {
+    const lastLineMaxW = getMaxWidth(lines.length - 1);
     let last = lines[lines.length - 1].replace(/[,;:\-–—\s]+$/, '');
-    while (last.length > 1 && ctx.measureText(`${last}…`).width > maxWidth) {
+    while (last.length > 1 && ctx.measureText(`${last}…`).width > lastLineMaxW) {
       const lastSpace = last.lastIndexOf(' ');
       last = lastSpace > 0 ? last.slice(0, lastSpace) : last.slice(0, -1);
       last = last.replace(/[,;:\-–—\s]+$/, '');
@@ -321,10 +329,14 @@ export async function renderPhotoCardToCanvas(
     showCategory,
     showCta,
     ctaText,
+    articleUrl = null,
+    showQr = false,
   } = options;
 
   const trimmedSummary = showSummary ? String(summary || '').trim() : '';
   const hasSummary = trimmedSummary.length > 0;
+  const qrMatrix = showQr && articleUrl ? createQrMatrix(articleUrl) : null;
+  const hasQr = Boolean(qrMatrix);
 
   const scale = ratio.exportScale || 3;
   const W = ratio.width;
@@ -402,8 +414,19 @@ export async function renderPhotoCardToCanvas(
       ctx.fillText(fallback, mediaX + (mediaW - fw) / 2, mediaY + mediaH / 2);
     }
 
-    // Body
-    const footerY = H - 44;
+    // Body + floating QR straddling the bottom-right corner of the photo
+    const showEditorialFooter = !hasQr || showCta;
+    const footerY = showEditorialFooter ? H - 44 : H - 16;
+    const editorialQrSize = ratio.id === 'landscape' || ratio.id === 'story' ? 98 : 90;
+    const editorialQrHeight = qrMatrix
+      ? getQrBadgeHeight(ctx, editorialQrSize, source, FONT_FAMILY)
+      : 0;
+    const editorialQrX = mediaX + mediaW - editorialQrSize - 12;
+    const editorialQrY = mediaY + mediaH - Math.round(editorialQrHeight * 0.52);
+    const editorialQrBottomY = editorialQrY + editorialQrHeight;
+    const editorialFullW = W - 56;
+    const editorialNarrowW = editorialFullW - (editorialQrSize + 24);
+
     let cursorY = mediaY + mediaH + 18;
     if (showCategory && category) {
       ctx.fillStyle = accent;
@@ -415,13 +438,23 @@ export async function renderPhotoCardToCanvas(
       cursorY += 24;
     }
 
+    const headlineStartY = cursorY;
     ctx.font = `700 ${headlineFontSize}px ${FONT_FAMILY}`;
-    const lines = layoutHeadlineLines(ctx, title, highlightEnabled, W - 56, hasSummary ? 3 : 4);
+    const lines = layoutHeadlineLines(
+      ctx,
+      title,
+      highlightEnabled,
+      (lineIdx) =>
+        hasQr && headlineStartY + lineIdx * headlineLineHeight < editorialQrBottomY + 8
+          ? editorialNarrowW
+          : editorialFullW,
+      hasSummary ? 3 : 4
+    );
     const afterHeadlineY = drawHeadlineLines(
       ctx,
       lines,
       28,
-      cursorY,
+      headlineStartY,
       headlineLineHeight,
       '#0f172a',
       accent
@@ -429,32 +462,70 @@ export async function renderPhotoCardToCanvas(
 
     if (hasSummary) {
       const summaryStartY = afterHeadlineY + 8;
-      const availableH = footerY - 16 - summaryStartY;
+      const availableH = footerY - 12 - summaryStartY;
       const maxFitLines = Math.floor(availableH / summaryLineHeight);
-      const maxLines = Math.min(ratio.id === 'story' ? 4 : 3, Math.max(0, maxFitLines));
+      const maxLines = Math.min(ratio.id === 'story' ? 6 : 5, Math.max(0, maxFitLines));
       if (maxLines > 0) {
         ctx.font = `500 ${summaryFontSize}px ${FONT_FAMILY}`;
-        const summaryLines = layoutPlainTextLines(ctx, trimmedSummary, W - 56, maxLines);
+        const summaryLines = layoutPlainTextLines(
+          ctx,
+          trimmedSummary,
+          (lineIdx) =>
+            hasQr && summaryStartY + lineIdx * summaryLineHeight < editorialQrBottomY + 6
+              ? editorialNarrowW
+              : editorialFullW,
+          maxLines
+        );
         drawPlainTextLines(ctx, summaryLines, 28, summaryStartY, summaryLineHeight, '#334155');
       }
     }
 
-    // Footer divider & text
-    ctx.strokeStyle = '#e2e8f0';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(28, footerY - 8);
-    ctx.lineTo(W - 28, footerY - 8);
-    ctx.stroke();
+    if (qrMatrix) {
+      // Crisp cream halo separating the floating QR card from the photo edge
+      const cardRadius = Math.max(8, Math.round(editorialQrSize * 0.11));
+      ctx.fillStyle = '#faf9f6';
+      drawRoundedRect(
+        ctx,
+        editorialQrX - 3,
+        editorialQrY - 3,
+        editorialQrSize + 6,
+        editorialQrHeight + 6,
+        cardRadius + 3
+      );
+      ctx.fill();
 
-    ctx.fillStyle = '#475569';
-    ctx.font = `600 12px ${FONT_FAMILY}`;
-    ctx.textBaseline = 'middle';
-    const leftFooter = source ? `সংবাদ সূত্র: ${source}` : 'বাংলা সংবাদ সংগ্রাহক';
-    ctx.fillText(leftFooter, 28, footerY + 10);
-    if (showCta) {
-      const ctaW = ctx.measureText(ctaText).width;
-      ctx.fillText(ctaText, W - 28 - ctaW, footerY + 10);
+      drawQrBadgeOnCanvas(ctx, {
+        matrix: qrMatrix,
+        x: editorialQrX,
+        y: editorialQrY,
+        size: editorialQrSize,
+        sourceName: source,
+        accentColor: accent,
+        theme: 'light',
+        fontFamily: FONT_FAMILY,
+      });
+    }
+
+    // Footer divider & text (omitted when QR replaces source and CTA is off)
+    if (showEditorialFooter) {
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(28, footerY - 8);
+      ctx.lineTo(W - 28, footerY - 8);
+      ctx.stroke();
+
+      ctx.fillStyle = '#475569';
+      ctx.font = `600 12px ${FONT_FAMILY}`;
+      ctx.textBaseline = 'middle';
+      if (!hasQr) {
+        const leftFooter = source ? `সংবাদ সূত্র: ${source}` : 'বাংলা সংবাদ সংগ্রাহক';
+        ctx.fillText(leftFooter, 28, footerY + 10);
+      }
+      if (showCta) {
+        const ctaW = ctx.measureText(ctaText).width;
+        ctx.fillText(ctaText, hasQr ? 28 : W - 28 - ctaW, footerY + 10);
+      }
     }
     return canvas;
   }
@@ -509,11 +580,29 @@ export async function renderPhotoCardToCanvas(
     ctx.fillStyle = accent;
     ctx.fillRect(mediaX, mediaY + mediaH - 5, mediaW, 5);
 
-    // Body
+    // Body + floating QR straddling the bottom-right corner of the photo
     const footerY = H - 46;
+    const breakingQrSize = ratio.id === 'landscape' || ratio.id === 'story' ? 98 : 90;
+    const breakingQrHeight = qrMatrix
+      ? getQrBadgeHeight(ctx, breakingQrSize, source, FONT_FAMILY)
+      : 0;
+    const breakingQrX = mediaX + mediaW - breakingQrSize - 12;
+    const breakingQrY = mediaY + mediaH - Math.round(breakingQrHeight * 0.52);
+    const breakingQrBottomY = breakingQrY + breakingQrHeight;
+    const breakingFullW = W - 48;
+    const breakingNarrowW = breakingFullW - (breakingQrSize + 24);
     const bodyY = mediaY + mediaH + 18;
     ctx.font = `700 ${headlineFontSize}px ${FONT_FAMILY}`;
-    const lines = layoutHeadlineLines(ctx, title, highlightEnabled, W - 48, hasSummary ? 3 : 4);
+    const lines = layoutHeadlineLines(
+      ctx,
+      title,
+      highlightEnabled,
+      (lineIdx) =>
+        hasQr && bodyY + lineIdx * headlineLineHeight < breakingQrBottomY + 8
+          ? breakingNarrowW
+          : breakingFullW,
+      hasSummary ? 3 : 4
+    );
     let bodyCursorY = drawHeadlineLines(
       ctx,
       lines,
@@ -529,11 +618,19 @@ export async function renderPhotoCardToCanvas(
       const ctaReserve = showCta ? 26 : 0;
       const availableH = footerY - 12 - ctaReserve - summaryStartY;
       const maxFitLines = Math.floor(availableH / summaryLineHeight);
-      const targetMax = ratio.id === 'portrait' || ratio.id === 'story' ? 3 : 2;
+      const targetMax = ratio.id === 'portrait' || ratio.id === 'story' ? 4 : 3;
       const maxLines = Math.min(targetMax, Math.max(0, maxFitLines));
       if (maxLines > 0) {
         ctx.font = `400 ${summaryFontSize}px ${FONT_FAMILY}`;
-        const summaryLines = layoutPlainTextLines(ctx, trimmedSummary, W - 48, maxLines);
+        const summaryLines = layoutPlainTextLines(
+          ctx,
+          trimmedSummary,
+          (lineIdx) =>
+            hasQr && summaryStartY + lineIdx * summaryLineHeight < breakingQrBottomY + 6
+              ? breakingNarrowW
+              : breakingFullW,
+          maxLines
+        );
         bodyCursorY = drawPlainTextLines(
           ctx,
           summaryLines,
@@ -552,9 +649,34 @@ export async function renderPhotoCardToCanvas(
       ctx.fillText(ctaText, 24, Math.min(bodyCursorY + 8, H - 72));
     }
 
+    if (qrMatrix) {
+      const cardRadius = Math.max(8, Math.round(breakingQrSize * 0.11));
+      ctx.fillStyle = '#0b1120';
+      drawRoundedRect(
+        ctx,
+        breakingQrX - 3,
+        breakingQrY - 3,
+        breakingQrSize + 6,
+        breakingQrHeight + 6,
+        cardRadius + 3
+      );
+      ctx.fill();
+
+      drawQrBadgeOnCanvas(ctx, {
+        matrix: qrMatrix,
+        x: breakingQrX,
+        y: breakingQrY,
+        size: breakingQrSize,
+        sourceName: source,
+        accentColor: accent,
+        theme: 'dark',
+        fontFamily: FONT_FAMILY,
+      });
+    }
+
     // Footer
     drawBrandMark(ctx, iconImg, 24, footerY, 'light');
-    if (source) {
+    if (source && !hasQr) {
       ctx.fillStyle = '#cbd5e1';
       ctx.font = `600 13px ${FONT_FAMILY}`;
       ctx.textBaseline = 'middle';
@@ -607,12 +729,14 @@ export async function renderPhotoCardToCanvas(
     let summaryLines: string[] = [];
     if (hasSummary) {
       ctx.font = `400 ${summaryFontSize}px ${FONT_FAMILY}`;
-      summaryLines = layoutPlainTextLines(ctx, trimmedSummary, W - 96, 3);
+      summaryLines = layoutPlainTextLines(ctx, trimmedSummary, W - 96, 4);
     }
 
     const summaryBlockH = summaryLines.length > 0 ? 12 + summaryLines.length * summaryLineHeight : 0;
     const totalTextH = lines.length * headlineLineHeight + summaryBlockH;
-    const startY = Math.max(100, (H - totalTextH) / 2 - 12);
+    const quoteQrSize = ratio.id === 'landscape' || ratio.id === 'story' ? 92 : 84;
+    const quoteQrHeight = qrMatrix ? getQrBadgeHeight(ctx, quoteQrSize, source, FONT_FAMILY) : 0;
+    const startY = Math.max(88, (H - totalTextH) / 2 - (hasQr ? 38 : 12));
 
     ctx.fillStyle = accent;
     ctx.font = `700 54px Georgia, serif`;
@@ -647,7 +771,7 @@ export async function renderPhotoCardToCanvas(
     ctx.fillStyle = accent;
     ctx.fillRect(W / 2 - 32, endY + 14, 64, 3);
 
-    if (source) {
+    if (source && !hasQr) {
       ctx.fillStyle = '#e2e8f0';
       ctx.font = `600 15px ${FONT_FAMILY}`;
       ctx.textBaseline = 'top';
@@ -656,14 +780,38 @@ export async function renderPhotoCardToCanvas(
     }
 
     // Footer
-    const footerY = H - 58;
-    drawBrandMark(ctx, iconImg, 40, footerY, 'light');
-    if (showCta) {
-      ctx.fillStyle = '#94a3b8';
-      ctx.font = `500 12px ${FONT_FAMILY}`;
-      ctx.textBaseline = 'middle';
-      const ctaW = ctx.measureText(ctaText).width;
-      ctx.fillText(ctaText, W - 40 - ctaW, footerY + 12);
+    if (qrMatrix) {
+      const qrY = H - 32 - quoteQrHeight;
+      const brandY = showCta
+        ? qrY + Math.max(6, (quoteQrHeight - 46) / 2)
+        : qrY + (quoteQrHeight - 24) / 2;
+      drawBrandMark(ctx, iconImg, 40, brandY, 'light');
+      if (showCta) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = `500 12px ${FONT_FAMILY}`;
+        ctx.textBaseline = 'top';
+        ctx.fillText(ctaText, 40, brandY + 30);
+      }
+      drawQrBadgeOnCanvas(ctx, {
+        matrix: qrMatrix,
+        x: W - 38 - quoteQrSize,
+        y: qrY,
+        size: quoteQrSize,
+        sourceName: source,
+        accentColor: accent,
+        theme: 'dark',
+        fontFamily: FONT_FAMILY,
+      });
+    } else {
+      const footerY = H - 58;
+      drawBrandMark(ctx, iconImg, 40, footerY, 'light');
+      if (showCta) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = `500 12px ${FONT_FAMILY}`;
+        ctx.textBaseline = 'middle';
+        const ctaW = ctx.measureText(ctaText).width;
+        ctx.fillText(ctaText, W - 40 - ctaW, footerY + 12);
+      }
     }
     return canvas;
   }
@@ -711,14 +859,18 @@ export async function renderPhotoCardToCanvas(
   ctx.fillText(formattedDate, W - 24 - dateW, 36);
 
   // Bottom headline + optional summary block
+  const tvQrSize = ratio.id === 'landscape' || ratio.id === 'story' ? 100 : 92;
+  const tvQrHeight = qrMatrix ? getQrBadgeHeight(ctx, tvQrSize, source, FONT_FAMILY) : 0;
+  const tvTextW = W - 64 - (hasQr ? tvQrSize + 14 : 0);
+
   ctx.font = `700 ${headlineFontSize}px ${FONT_FAMILY}`;
-  const lines = layoutHeadlineLines(ctx, title, highlightEnabled, W - 64, hasSummary ? 3 : 4);
+  const lines = layoutHeadlineLines(ctx, title, highlightEnabled, tvTextW, hasSummary ? 3 : 4);
 
   let tvSummaryLines: string[] = [];
   if (hasSummary) {
     ctx.font = `400 ${summaryFontSize}px ${FONT_FAMILY}`;
-    const maxTvSummaryLines = ratio.id === 'portrait' || ratio.id === 'story' ? 3 : 2;
-    tvSummaryLines = layoutPlainTextLines(ctx, trimmedSummary, W - 64, maxTvSummaryLines);
+    const maxTvSummaryLines = ratio.id === 'portrait' || ratio.id === 'story' ? 4 : 3;
+    tvSummaryLines = layoutPlainTextLines(ctx, trimmedSummary, tvTextW, maxTvSummaryLines);
   }
 
   const tvSummaryH = tvSummaryLines.length > 0 ? 8 + tvSummaryLines.length * summaryLineHeight : 0;
@@ -760,10 +912,23 @@ export async function renderPhotoCardToCanvas(
     ctx.fillText(ctaText, 40, afterHeadlineY + 6);
   }
 
+  if (qrMatrix) {
+    drawQrBadgeOnCanvas(ctx, {
+      matrix: qrMatrix,
+      x: W - 24 - tvQrSize,
+      y: H - 68 - tvQrHeight,
+      size: tvQrSize,
+      sourceName: source,
+      accentColor: accent,
+      theme: 'dark',
+      fontFamily: FONT_FAMILY,
+    });
+  }
+
   // Footer
   const footerY = H - 46;
   drawBrandMark(ctx, iconImg, 24, footerY, 'light');
-  if (source) {
+  if (source && !hasQr) {
     ctx.fillStyle = '#e2e8f0';
     ctx.font = `600 13px ${FONT_FAMILY}`;
     ctx.textBaseline = 'middle';

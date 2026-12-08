@@ -17,8 +17,17 @@ import {
     Upload,
     RotateCcw,
     ZoomIn,
-    Move
+    Move,
+    QrCode
 } from 'lucide-react';
+import {
+    createQrMatrix,
+    isFinderModule,
+    isInCenterCutout,
+    isModuleDark,
+    QR_CENTER_LABEL,
+    type QrMatrixData
+} from '../utils/qrCodeUtils';
 import {
     CARICATURE_STYLES,
     generateCaricatureDataUrl,
@@ -36,6 +45,7 @@ import {
     setPreference,
     PREFERENCE_KEYS
 } from '../services/database/repositories/preferencesRepository';
+import { getArticleById } from '../services/database/repositories/articlesRepository';
 import {
     PHOTO_CARD_TEMPLATES,
     ASPECT_RATIOS,
@@ -50,6 +60,7 @@ import type { NewsArticle } from '../types';
 import './ShareCard.css';
 
 const DEFAULT_CTA_TEXT = 'বিস্তারিত পড়ুন বাংলার খবর অ্যাপে';
+const PHOTO_CARD_SUMMARY_OPTS = { maxChars: 380, maxSentences: 5 };
 
 interface RatioSpec {
     id: string;
@@ -67,6 +78,7 @@ interface PhotoCardPrefs {
     showCategory: boolean;
     showSummary: boolean;
     showCta: boolean;
+    showQr: boolean;
 }
 
 interface PhotoCardSurfaceProps {
@@ -89,6 +101,146 @@ interface PhotoCardSurfaceProps {
     showCategory: boolean;
     showCta: boolean;
     ctaText: string;
+    qrMatrix: QrMatrixData | null;
+}
+
+interface PhotoCardQrBadgeProps {
+    matrix: QrMatrixData;
+    size: number;
+    sourceName?: string;
+    accentColor: string;
+    theme: 'dark' | 'light';
+    className?: string;
+}
+
+function PhotoCardQrBadge({ matrix, size, sourceName, accentColor, theme, className = '' }: PhotoCardQrBadgeProps) {
+    const { moduleRects, finderOrigins, cutoutStyle } = useMemo(() => {
+        const rects: Array<{ x: number; y: number }> = [];
+        for (let row = 0; row < matrix.size; row++) {
+            for (let col = 0; col < matrix.size; col++) {
+                if (isFinderModule(row, col, matrix.size)) continue;
+                if (isInCenterCutout(matrix, row, col)) continue;
+                if (isModuleDark(matrix, row, col)) {
+                    rects.push({ x: col, y: row });
+                }
+            }
+        }
+        const finders: Array<{ x: number; y: number }> = [
+            { x: 0, y: 0 },
+            { x: matrix.size - 7, y: 0 },
+            { x: 0, y: matrix.size - 7 }
+        ];
+        const widthPct = ((matrix.clearEndCol - matrix.clearStartCol + 1) / matrix.size) * 100;
+        const heightPct = ((matrix.clearEndRow - matrix.clearStartRow + 1) / matrix.size) * 100;
+        return {
+            moduleRects: rects,
+            finderOrigins: finders,
+            cutoutStyle: {
+                width: `${Math.max(24, widthPct - 2)}%`,
+                height: `${Math.max(18, heightPct - 2)}%`
+            }
+        };
+    }, [matrix]);
+
+    const quietPadding = Math.max(6, Math.round(size * 0.075));
+    const cardRadius = Math.max(8, Math.round(size * 0.11));
+    const trimmedSource = String(sourceName || '').trim();
+    const captionFontSize = size >= 98 ? 9.5 : 8.5;
+
+    return (
+        <div
+            className={`pc-qr-badge pc-qr-badge--${theme}${className ? ` ${className}` : ''}`}
+            data-pc-qr="true"
+            style={{
+                width: `${size}px`,
+                borderRadius: `${cardRadius}px`
+            }}
+            aria-label={trimmedSource ? `সংবাদ সূত্র: ${trimmedSource}` : 'সংবাদ সূত্রের কিউআর কোড'}
+        >
+            <div
+                className="pc-qr-matrix-box"
+                style={{
+                    width: `${size}px`,
+                    height: `${size}px`,
+                    padding: `${quietPadding}px`
+                }}
+            >
+                <div className="pc-qr-svg-wrap">
+                    <svg
+                        viewBox={`0 0 ${matrix.size} ${matrix.size}`}
+                        width="100%"
+                        height="100%"
+                        shapeRendering="geometricPrecision"
+                        aria-hidden="true"
+                    >
+                        {finderOrigins.map((f, idx) => (
+                            <g key={idx}>
+                                <rect
+                                    x={f.x}
+                                    y={f.y}
+                                    width={7}
+                                    height={7}
+                                    rx={1.4}
+                                    ry={1.4}
+                                    fill="#0f172a"
+                                />
+                                <rect
+                                    x={f.x + 1}
+                                    y={f.y + 1}
+                                    width={5}
+                                    height={5}
+                                    rx={0.9}
+                                    ry={0.9}
+                                    fill="#ffffff"
+                                />
+                                <rect
+                                    x={f.x + 2}
+                                    y={f.y + 2}
+                                    width={3}
+                                    height={3}
+                                    rx={0.65}
+                                    ry={0.65}
+                                    fill="#0f172a"
+                                />
+                            </g>
+                        ))}
+                        {moduleRects.map((m, idx) => (
+                            <rect
+                                key={idx}
+                                x={m.x}
+                                y={m.y}
+                                width={1.04}
+                                height={1.04}
+                                rx={0.28}
+                                ry={0.28}
+                                fill="#0f172a"
+                            />
+                        ))}
+                    </svg>
+                    <span
+                        className="pc-qr-center-pill"
+                        style={{
+                            ...cutoutStyle,
+                            borderColor: accentColor
+                        }}
+                    >
+                        {QR_CENTER_LABEL}
+                    </span>
+                </div>
+            </div>
+            {trimmedSource && (
+                <div
+                    className="pc-qr-source-caption"
+                    style={{ fontSize: `${captionFontSize}px` }}
+                >
+                    <span className="pc-qr-source-prefix" style={{ color: accentColor }}>
+                        {QR_CENTER_LABEL}
+                    </span>{' '}
+                    <span className="pc-qr-source-name">{trimmedSource}</span>
+                </div>
+            )}
+        </div>
+    );
 }
 
 function PhotoCardSurface({
@@ -110,7 +262,8 @@ function PhotoCardSurface({
     highlightEnabled,
     showCategory,
     showCta,
-    ctaText
+    ctaText,
+    qrMatrix
 }: PhotoCardSurfaceProps) {
     const trimmedSummary = showSummary ? (summary || '').trim() : '';
     const hasSummary = trimmedSummary.length > 0;
@@ -182,6 +335,11 @@ function PhotoCardSurface({
         ) : null;
 
     const summaryModifier = hasSummary ? ' pc-has-summary' : '';
+    const qrModifier = qrMatrix ? ' pc-has-qr' : '';
+    const isLargeQrRatio = ratio.id === 'landscape' || ratio.id === 'story';
+    const tvQrSize = isLargeQrRatio ? 100 : 92;
+    const bodyQrSize = isLargeQrRatio ? 98 : 90;
+    const quoteQrSize = isLargeQrRatio ? 92 : 84;
 
     const canvasStyle = {
         width: `${ratio.width}px`,
@@ -190,9 +348,10 @@ function PhotoCardSurface({
     } as React.CSSProperties;
 
     if (template === 'editorial-light') {
+        const showEditorialFooter = !qrMatrix || showCta;
         return (
             <div
-                className={`pc-canvas pc-tpl-editorial pc-ratio-${ratio.id}${summaryModifier}`}
+                className={`pc-canvas pc-tpl-editorial pc-ratio-${ratio.id}${summaryModifier}${qrModifier}`}
                 style={canvasStyle}
             >
                 <div className="pc-editorial-top-rule" />
@@ -202,18 +361,40 @@ function PhotoCardSurface({
                 </div>
 
                 <div className="pc-editorial-media-wrap">
-                    {hasUsableImage ? (
-                        <div className="pc-photo-box pc-photo-clip">
-                            <div className="pc-photo-layer" data-pc-photo="true" style={photoStyle} />
-                        </div>
-                    ) : (
-                        <div className="pc-photo-fallback pc-photo-fallback--light">
-                            <span>{source || 'বাংলার খবর'}</span>
-                        </div>
+                    <div className="pc-media-clip-frame pc-editorial-media-frame">
+                        {hasUsableImage ? (
+                            <div className="pc-photo-box pc-photo-clip">
+                                <div className="pc-photo-layer" data-pc-photo="true" style={photoStyle} />
+                            </div>
+                        ) : (
+                            <div className="pc-photo-fallback pc-photo-fallback--light">
+                                <span>{source || 'বাংলার খবর'}</span>
+                            </div>
+                        )}
+                    </div>
+                    {qrMatrix && (
+                        <PhotoCardQrBadge
+                            matrix={qrMatrix}
+                            size={bodyQrSize}
+                            sourceName={source}
+                            accentColor={safeAccent}
+                            theme="light"
+                            className="pc-qr-badge--overlap pc-qr-badge--overlap-light"
+                        />
                     )}
                 </div>
 
                 <div className="pc-editorial-body">
+                    {qrMatrix && (
+                        <div
+                            className="pc-qr-float-spacer"
+                            style={{
+                                width: `${bodyQrSize + 20}px`,
+                                height: `${Math.round(bodyQrSize * 0.56)}px`
+                            }}
+                            aria-hidden="true"
+                        />
+                    )}
                     {showCategory && category && (
                         <div className="pc-editorial-kicker">
                             <span className="pc-kicker-bar" />
@@ -224,12 +405,16 @@ function PhotoCardSurface({
                     {renderSummary()}
                 </div>
 
-                <div className="pc-editorial-footer">
-                    <span className="pc-editorial-cta">
-                        {source ? `সংবাদ সূত্র: ${source}` : 'বাংলা সংবাদ সংগ্রাহক'}
-                    </span>
-                    {showCta && <span className="pc-editorial-cta">{ctaText}</span>}
-                </div>
+                {showEditorialFooter && (
+                    <div className="pc-editorial-footer">
+                        {!qrMatrix && (
+                            <span className="pc-editorial-cta">
+                                {source ? `সংবাদ সূত্র: ${source}` : 'বাংলা সংবাদ সংগ্রাহক'}
+                            </span>
+                        )}
+                        {showCta && <span className="pc-editorial-cta">{ctaText}</span>}
+                    </div>
+                )}
             </div>
         );
     }
@@ -237,7 +422,7 @@ function PhotoCardSurface({
     if (template === 'breaking-band') {
         return (
             <div
-                className={`pc-canvas pc-tpl-breaking pc-ratio-${ratio.id}${summaryModifier}`}
+                className={`pc-canvas pc-tpl-breaking pc-ratio-${ratio.id}${summaryModifier}${qrModifier}`}
                 style={canvasStyle}
             >
                 <div className="pc-breaking-corner-stripes" aria-hidden="true" />
@@ -250,19 +435,41 @@ function PhotoCardSurface({
                 </div>
 
                 <div className="pc-breaking-media-wrap">
-                    {hasUsableImage ? (
-                        <div className="pc-photo-box pc-photo-clip">
-                            <div className="pc-photo-layer" data-pc-photo="true" style={photoStyle} />
-                        </div>
-                    ) : (
-                        <div className="pc-photo-fallback pc-photo-fallback--dark">
-                            <span>{source || 'বাংলার খবর'}</span>
-                        </div>
+                    <div className="pc-media-clip-frame pc-breaking-media-frame">
+                        {hasUsableImage ? (
+                            <div className="pc-photo-box pc-photo-clip">
+                                <div className="pc-photo-layer" data-pc-photo="true" style={photoStyle} />
+                            </div>
+                        ) : (
+                            <div className="pc-photo-fallback pc-photo-fallback--dark">
+                                <span>{source || 'বাংলার খবর'}</span>
+                            </div>
+                        )}
+                        <div className="pc-breaking-photo-accent" />
+                    </div>
+                    {qrMatrix && (
+                        <PhotoCardQrBadge
+                            matrix={qrMatrix}
+                            size={bodyQrSize}
+                            sourceName={source}
+                            accentColor={safeAccent}
+                            theme="dark"
+                            className="pc-qr-badge--overlap pc-qr-badge--overlap-dark"
+                        />
                     )}
-                    <div className="pc-breaking-photo-accent" />
                 </div>
 
                 <div className="pc-breaking-body">
+                    {qrMatrix && (
+                        <div
+                            className="pc-qr-float-spacer"
+                            style={{
+                                width: `${bodyQrSize + 20}px`,
+                                height: `${Math.round(bodyQrSize * 0.56)}px`
+                            }}
+                            aria-hidden="true"
+                        />
+                    )}
                     {renderHeadline()}
                     {renderSummary()}
                     {showCta && <p className="pc-breaking-cta">{ctaText}</p>}
@@ -270,7 +477,7 @@ function PhotoCardSurface({
 
                 <div className="pc-breaking-footer">
                     {renderBrandMark('light')}
-                    {source && (
+                    {source && !qrMatrix && (
                         <span className="pc-breaking-source">সূত্র: {source}</span>
                     )}
                 </div>
@@ -281,7 +488,7 @@ function PhotoCardSurface({
     if (template === 'quote-card') {
         return (
             <div
-                className={`pc-canvas pc-tpl-quote pc-ratio-${ratio.id}${summaryModifier}`}
+                className={`pc-canvas pc-tpl-quote pc-ratio-${ratio.id}${summaryModifier}${qrModifier}`}
                 style={canvasStyle}
             >
                 {hasUsableImage && (
@@ -305,7 +512,7 @@ function PhotoCardSurface({
                         {renderHeadline()}
                         {renderSummary()}
                         <div className="pc-quote-divider" />
-                        {source && (
+                        {source && !qrMatrix && (
                             <div className="pc-quote-attribution">
                                 <span
                                     className="pc-source-dot"
@@ -317,8 +524,26 @@ function PhotoCardSurface({
                     </div>
 
                     <div className="pc-quote-footer">
-                        {renderBrandMark('light')}
-                        {showCta && <span className="pc-quote-cta">{ctaText}</span>}
+                        {qrMatrix ? (
+                            <>
+                                <div className="pc-quote-footer-left">
+                                    {renderBrandMark('light')}
+                                    {showCta && <span className="pc-quote-cta">{ctaText}</span>}
+                                </div>
+                                <PhotoCardQrBadge
+                                    matrix={qrMatrix}
+                                    size={quoteQrSize}
+                                    sourceName={source}
+                                    accentColor={safeAccent}
+                                    theme="dark"
+                                />
+                            </>
+                        ) : (
+                            <>
+                                {renderBrandMark('light')}
+                                {showCta && <span className="pc-quote-cta">{ctaText}</span>}
+                            </>
+                        )}
                     </div>
                 </div>
             </div>
@@ -328,7 +553,7 @@ function PhotoCardSurface({
     // Default: 'tv-dark' (Jamuna TV / Somoy TV Full-Bleed style)
     return (
         <div
-            className={`pc-canvas pc-tpl-tv-dark pc-ratio-${ratio.id}${summaryModifier}`}
+            className={`pc-canvas pc-tpl-tv-dark pc-ratio-${ratio.id}${summaryModifier}${qrModifier}`}
             style={canvasStyle}
         >
             {hasUsableImage ? (
@@ -363,11 +588,20 @@ function PhotoCardSurface({
                         {renderSummary()}
                         {showCta && <p className="pc-tv-cta">{ctaText}</p>}
                     </div>
+                    {qrMatrix && (
+                        <PhotoCardQrBadge
+                            matrix={qrMatrix}
+                            size={tvQrSize}
+                            sourceName={source}
+                            accentColor={safeAccent}
+                            theme="dark"
+                        />
+                    )}
                 </div>
 
                 <div className="pc-tv-footer">
                     {renderBrandMark('light')}
-                    {source && (
+                    {source && !qrMatrix && (
                         <div className="pc-tv-source">
                             <span
                                 className="pc-source-dot"
@@ -388,7 +622,7 @@ interface ShareCardProps {
 }
 
 const ShareCard = ({ news, onClose }: ShareCardProps) => {
-    const { title = '', image, source = '', sourceColor = '#ed1c24', category = '', pubDate } = news || {};
+    const { title = '', image, link = '', source = '', sourceColor = '#ed1c24', category = '', pubDate } = news || {};
 
     const modalRef = useRef<HTMLDivElement>(null);
     const previewStageRef = useRef<HTMLDivElement>(null);
@@ -408,6 +642,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const [showCategory, setShowCategory] = useState(true);
     const [showSummary, setShowSummary] = useState(true);
     const [showCta, setShowCta] = useState(true);
+    const [showQr, setShowQr] = useState(true);
     const [fullSummary, setFullSummary] = useState('');
     const [summaryLoading, setSummaryLoading] = useState(false);
     const [imageBroken, setImageBroken] = useState(false);
@@ -434,7 +669,8 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         highlightEnabled: true,
         showCategory: true,
         showSummary: true,
-        showCta: true
+        showCta: true,
+        showQr: true
     });
 
     const articleKey = String(news?.id || news?.link || '');
@@ -445,10 +681,11 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     // Instant synchronous summary from already-available article text (0ms, never blocks on network/queues)
     const instantSummary = useMemo(() => {
         const prebuilt = typeof news?.summary === 'string' ? news.summary.trim() : '';
-        if (prebuilt.length >= 25) return prebuilt;
         if (inlineBody.trim().length >= 50) {
-            return generateExtractiveSummary(inlineBody, title);
+            const richer = generateExtractiveSummary(inlineBody, title, PHOTO_CARD_SUMMARY_OPTS);
+            if (richer.length > prebuilt.length) return richer;
         }
+        if (prebuilt.length >= 25) return prebuilt;
         return '';
     }, [news?.summary, inlineBody, title]);
 
@@ -488,11 +725,31 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
             }
         }, 8000);
 
+        const tryUpgradeFromCachedArticle = async (fallbackSummary: string): Promise<string> => {
+            if (currentNews.id) {
+                try {
+                    const cachedArt = await getArticleById(currentNews.id);
+                    const cachedBody = cachedArt?.contentHtml || cachedArt?.content || '';
+                    if (cachedBody.trim().length >= 120) {
+                        const extended = generateExtractiveSummary(cachedBody, title, PHOTO_CARD_SUMMARY_OPTS);
+                        if (extended.length > fallbackSummary.length) {
+                            return extended;
+                        }
+                    }
+                } catch {
+                    // Non-fatal: fall back to standard summary
+                }
+            }
+            return fallbackSummary;
+        };
+
         setSummaryLoading(true);
         requestFullArticleSummary(currentNews, { signal: controller.signal, priority: true })
-            .then((summary) => {
-                if (!cancelled && summary) {
-                    setFullSummary(summary);
+            .then(async (summary) => {
+                if (cancelled) return;
+                const upgraded = await tryUpgradeFromCachedArticle(summary || '');
+                if (!cancelled && upgraded) {
+                    setFullSummary(upgraded);
                 }
             })
             .catch(() => {})
@@ -551,6 +808,10 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                 if (typeof saved.showCta === 'boolean') {
                     next.showCta = saved.showCta;
                     setShowCta(saved.showCta);
+                }
+                if (typeof saved.showQr === 'boolean') {
+                    next.showQr = saved.showQr;
+                    setShowQr(saved.showQr);
                 }
                 latestPrefsRef.current = next;
             } catch {
@@ -619,6 +880,17 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
             return next;
         });
     }, [persistPhotoCardPrefs]);
+
+    const handleToggleQr = useCallback(() => {
+        setShowQr((prev) => {
+            const next = !prev;
+            persistPhotoCardPrefs({ showQr: next });
+            return next;
+        });
+    }, [persistPhotoCardPrefs]);
+
+    const articleQrMatrix = useMemo(() => createQrMatrix(link), [link]);
+    const activeQrMatrix = showQr ? articleQrMatrix : null;
 
     const [previewScale, setPreviewScale] = useState(0.65);
     const [exportingAction, setExportingAction] = useState<'download' | 'copy' | 'share' | null>(null);
@@ -992,7 +1264,9 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                 highlightEnabled,
                 showCategory,
                 showCta,
-                ctaText: DEFAULT_CTA_TEXT
+                ctaText: DEFAULT_CTA_TEXT,
+                articleUrl: link,
+                showQr
             }),
             timeoutPromise
         ]);
@@ -1028,10 +1302,12 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         photoZoom,
         showCategory,
         showCta,
+        showQr,
         showSummary,
         source,
         sourceColor,
-        template
+        template,
+        link
     ]);
 
     const saveBlobToDisk = useCallback(async (blob: Blob) => {
@@ -1158,7 +1434,8 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         highlightEnabled,
         showCategory,
         showCta,
-        ctaText: DEFAULT_CTA_TEXT
+        ctaText: DEFAULT_CTA_TEXT,
+        qrMatrix: activeQrMatrix
     };
 
     const scaledWidth = Math.round(activeRatio.width * previewScale);
@@ -1400,6 +1677,18 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                 >
                                     <span>ফুটার বার্তা</span>
                                 </button>
+                                {articleQrMatrix && (
+                                    <button
+                                        type="button"
+                                        aria-pressed={showQr}
+                                        className={`sc-chip-toggle ${showQr ? 'active' : ''}`}
+                                        onClick={handleToggleQr}
+                                        title="মূল সংবাদের লিংকের কিউআর কোড দেখান"
+                                    >
+                                        <QrCode size={14} />
+                                        <span>কিউআর কোড</span>
+                                    </button>
+                                )}
                                 {hasUsableImage && (
                                     <button
                                         type="button"

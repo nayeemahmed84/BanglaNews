@@ -404,4 +404,60 @@ describe('ShareCard Studio', () => {
         expect(options.photoPanX).toBeGreaterThan(0);
         expect(options.photoPanY).toBeGreaterThan(0);
     });
+
+    it('renders a source-link QR code with original source name, hides duplicate footer source, and toggles cleanly', async () => {
+        const linkedNews = {
+            ...sampleNews,
+            source: 'জাগো নিউজ ২৪',
+            link: 'https://www.jagonews24.com/national/news/123456?utm_source=rss'
+        };
+
+        const { container, getByRole } = render(
+            <ShareCard news={linkedNews} onClose={() => {}} />
+        );
+
+        // QR badge is rendered by default with "সূত্র:" and original source name, and duplicate footer source is hidden
+        const qrBadge = container.querySelector('[data-pc-qr="true"]');
+        expect(qrBadge).not.toBeNull();
+        expect(qrBadge?.textContent).toContain('সূত্র:');
+        expect(qrBadge?.textContent).toContain('জাগো নিউজ ২৪');
+        expect(qrBadge?.querySelector('svg')).not.toBeNull();
+        expect(container.querySelector('.pc-tv-source')).toBeNull();
+
+        // Editorial Light: hides duplicate "সংবাদ সূত্র:" text, and hides footer bar entirely when CTA is off
+        fireEvent.click(getByRole('radio', { name: /সম্পাদকীয়/ }));
+        expect(container.querySelector('.pc-tpl-editorial [data-pc-qr="true"]')).not.toBeNull();
+        expect(container.querySelector('.pc-editorial-footer')?.textContent).not.toContain('সংবাদ সূত্র:');
+        fireEvent.click(getByRole('button', { name: /ফুটার বার্তা/ }));
+        expect(container.querySelector('.pc-editorial-footer')).toBeNull();
+
+        // Breaking Band & Quote Card hide duplicate source labels when QR is active
+        fireEvent.click(getByRole('radio', { name: /ব্রেকিং/ }));
+        expect(container.querySelector('.pc-tpl-breaking [data-pc-qr="true"]')).not.toBeNull();
+        expect(container.querySelector('.pc-breaking-source')).toBeNull();
+
+        fireEvent.click(getByRole('radio', { name: /উক্তি কার্ড/ }));
+        expect(container.querySelector('.pc-tpl-quote [data-pc-qr="true"]')).not.toBeNull();
+        expect(container.querySelector('.pc-quote-attribution')).toBeNull();
+
+        // Export passes articleUrl + showQr=true to Canvas 2D renderer
+        fireEvent.click(getByRole('button', { name: /ডাউনলোড/ }));
+        await waitFor(() => {
+            expect(mockRenderPhotoCardToCanvas).toHaveBeenCalledTimes(1);
+        });
+        const [options] = mockRenderPhotoCardToCanvas.mock.calls[0] as [
+            { articleUrl?: string; showQr?: boolean; source?: string }
+        ];
+        expect(options.articleUrl).toBe(linkedNews.link);
+        expect(options.showQr).toBe(true);
+        expect(options.source).toBe('জাগো নিউজ ২৪');
+
+        // Toggling কিউআর কোড off hides QR badge and restores source attribution
+        const qrToggle = getByRole('button', { name: /কিউআর কোড/ });
+        expect(qrToggle.getAttribute('aria-pressed')).toBe('true');
+        fireEvent.click(qrToggle);
+        expect(qrToggle.getAttribute('aria-pressed')).toBe('false');
+        expect(container.querySelector('[data-pc-qr="true"]')).toBeNull();
+        expect(container.querySelector('.pc-quote-attribution')?.textContent).toContain('জাগো নিউজ ২৪');
+    });
 });
