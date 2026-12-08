@@ -199,7 +199,7 @@ export function getQrBadgeHeight(
   ctx: CanvasRenderingContext2D,
   size: number,
   sourceName?: string,
-  fontFamily = "'Hind Siliguri', 'Noto Sans Bengali', 'Inter', system-ui, sans-serif"
+  fontFamily = "'Noto Sans Bengali', 'Inter', system-ui, sans-serif"
 ): number {
   const trimmedSource = String(sourceName || '').trim();
   if (!trimmedSource) return size;
@@ -233,7 +233,7 @@ export function drawQrBadgeOnCanvas(
     sourceName = '',
     accentColor = '#dc2626',
     theme = 'dark',
-    fontFamily = "'Hind Siliguri', 'Noto Sans Bengali', 'Inter', system-ui, sans-serif",
+    fontFamily = "'Noto Sans Bengali', 'Inter', system-ui, sans-serif",
     label = QR_CENTER_LABEL,
   } = options;
 

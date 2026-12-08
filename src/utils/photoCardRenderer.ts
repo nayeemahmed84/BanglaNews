@@ -31,7 +31,7 @@ export interface PhotoCardRenderOptions {
 }
 
 const FONT_FAMILY =
-  "'Hind Siliguri', 'Noto Sans Bengali', 'Inter', system-ui, -apple-system, sans-serif";
+  "'Noto Sans Bengali', 'Inter', system-ui, -apple-system, sans-serif";
 
 function focalIdToYRatio(focalId: string): number {
   if (focalId === 'top') return 0.18;

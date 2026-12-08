@@ -505,7 +505,7 @@
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
-    font-family: 'Hind Siliguri', 'Noto Sans Bengali', 'Inter', sans-serif;
+    font-family: 'Noto Sans Bengali', 'Inter', sans-serif;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
 }
@@ -882,7 +882,7 @@
 }
 
 .pc-tpl-editorial .pc-headline {
-    font-family: 'Noto Serif Bengali', 'Hind Siliguri', serif;
+    font-family: 'Noto Serif Bengali', 'Noto Sans Bengali', serif;
     color: #0f172a;
     line-height: 1.4;
 }
@@ -1165,7 +1165,7 @@
 }
 
 .pc-tpl-quote .pc-headline {
-    font-family: 'Noto Serif Bengali', 'Hind Siliguri', serif;
+    font-family: 'Noto Serif Bengali', 'Noto Sans Bengali', serif;
     color: #f8fafc;
     line-height: 1.44;
 }
