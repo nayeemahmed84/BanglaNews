@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, fireEvent, cleanup } from '@testing-library/react';
+import { render, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import NewsModal from './NewsModal';
 import * as sanitizeModule from '../utils/sanitizeHtml';
 import { setupTestDatabase, teardownTestDatabase } from '../services/database/testHelpers.js';
+import { clearLearnedBoilerplateCache } from '../services/database/repositories/boilerplateRepository';
 
 vi.mock('../services/articleScraper', async (importOriginal) => {
     const actual = await importOriginal<typeof import('../services/articleScraper')>();
@@ -28,6 +29,7 @@ vi.mock('./RelatedNews', () => ({
 
 beforeEach(async () => {
     await setupTestDatabase();
+    clearLearnedBoilerplateCache();
 });
 
 afterEach(async () => {
@@ -99,5 +101,65 @@ describe('NewsModal HTML sanitization', () => {
         expect(container.innerHTML).not.toContain('onerror');
         expect(container.querySelector('[role="alert"]')).not.toBeNull();
         expect(container.textContent).toContain('নিরাপদ প্লেইন টেক্সট কন্টেন্ট।');
+    });
+});
+
+describe('NewsModal highlight right-click cleaner context menu', () => {
+    it('adds highlighted text to cleaner database, removes it live, and supports Undo', async () => {
+        const articleNews = {
+            ...baseNews,
+            id: 'cleaner-ctx-1',
+            sourceId: 'prothomalo',
+            title: 'রাজধানীতে মেট্রোরেল',
+            content: 'রাজধানীতে মেট্রোরেল চালু হয়েছে। JUNK_TOKEN যাত্রীরা খুশি।',
+            contentHtml: '<p>রাজধানীতে মেট্রোরেল চালু হয়েছে। JUNK_TOKEN যাত্রীরা খুশি।</p>',
+            revisions: [],
+        };
+
+        const { container, getByRole, queryByRole, getByText } = render(
+            <NewsModal
+                news={articleNews}
+                onClose={() => {}}
+                isBookmarked={false}
+                onToggleBookmark={() => {}}
+            />
+        );
+
+        const bodyEl = container.querySelector('.modal-article-body') as HTMLElement;
+        expect(bodyEl).not.toBeNull();
+        expect(bodyEl.textContent).toContain('JUNK_TOKEN');
+
+        // Mock window.getSelection() as if the user highlighted "JUNK_TOKEN" inside the article body
+        const mockRemoveAllRanges = vi.fn();
+        vi.spyOn(window, 'getSelection').mockReturnValue({
+            toString: () => 'JUNK_TOKEN',
+            anchorNode: bodyEl.firstChild,
+            rangeCount: 1,
+            removeAllRanges: mockRemoveAllRanges,
+        } as unknown as Selection);
+
+        fireEvent.contextMenu(bodyEl, { clientX: 120, clientY: 160 });
+
+        const menu = getByRole('menu');
+        expect(menu).not.toBeNull();
+        expect(menu.textContent).toContain('JUNK_TOKEN');
+
+        // Click "Add to cleaner database (for this source)"
+        fireEvent.click(getByText('ক্লিনার ডাটাবেজে যোগ করুন'));
+
+        await waitFor(() => {
+            expect(queryByRole('menu')).toBeNull();
+            expect(bodyEl.textContent).not.toContain('JUNK_TOKEN');
+        });
+        expect(bodyEl.textContent).toContain('রাজধানীতে মেট্রোরেল চালু হয়েছে।');
+        expect(mockRemoveAllRanges).toHaveBeenCalled();
+
+        // Undo toast should appear and restore the text when clicked
+        const undoBtn = getByText('বাতিল');
+        fireEvent.click(undoBtn);
+
+        await waitFor(() => {
+            expect(bodyEl.textContent).toContain('JUNK_TOKEN');
+        });
     });
 });

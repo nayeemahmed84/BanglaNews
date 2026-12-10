@@ -31,6 +31,7 @@ import {
     normalizeMediaUrlForLearning,
     stripLearnedSelectorsFromRoot,
     stripLearnedMediaFromRoot,
+    stripUserNoisePatternsFromRoot,
     createEmptyCleanerObservation,
     formatArticleHtmlForReadability,
     type CleanerObservation,
@@ -45,7 +46,12 @@ import {
     normalizeHostname,
     recordDomainScraperOutcome,
 } from './database/repositories/scraperProfileRepository';
-import { scrapeRenderedHtml, isTauriDesktop } from './webviewScraper';
+import {
+    scrapeRenderedHtml,
+    verifyAndScrapeHtml,
+    isTauriDesktop,
+    isHostVerifiedInWebview,
+} from './webviewScraper';
 import { logger } from './logger';
 import { isNonArticleMediaUrl } from '../utils/mediaArticleFilter';
 import { isGoogleNewsArticleUrl, resolveGoogleNewsUrl } from './googleNewsResolver';
@@ -1323,6 +1329,7 @@ export const cleanArticleDom = (html: string, options: CleanArticleDomOptions = 
     const learnedMediaUrls = learnedProfile?.learnedMediaUrls ?? null;
     const learnedPrefixes = learnedProfile?.learnedPrefixes ?? null;
     const learnedSuffixes = learnedProfile?.learnedSuffixes ?? null;
+    const userNoisePatterns = learnedProfile?.userNoisePatterns ?? null;
 
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
@@ -1354,9 +1361,10 @@ export const cleanArticleDom = (html: string, options: CleanArticleDomOptions = 
         });
     }
 
-    // 0. Apply self-learned per-source unusual DOM selectors & recurring banner/promo images
+    // 0. Apply self-learned per-source unusual DOM selectors, recurring banner/promo images & user-added noise rules
     stripLearnedSelectorsFromRoot(root, learnedSelectors);
     stripLearnedMediaFromRoot(root, learnedMediaUrls);
+    stripUserNoisePatternsFromRoot(root, userNoisePatterns);
 
     // 1. Remove Google News / social follow / app-download promo links & banners
     Array.from(root.querySelectorAll('a[href]')).forEach((a) => {
@@ -2063,8 +2071,8 @@ export const scrapeArticle = async (
             let primary: ExtractArticleResult | null = null;
             let usedWebview = false;
 
-            // Fast-path: if adaptive profile learned this domain needs Tauri WebView rendering, try it first on desktop
-            if (!fetcher && domainProfile?.requiresWebview && isTauriDesktop() && !signal?.aborted) {
+            // Fast-path: if adaptive profile learned this domain needs Tauri WebView rendering (or user verified it), try it first on desktop
+            if (!fetcher && (domainProfile?.requiresWebview || isHostVerifiedInWebview(url)) && isTauriDesktop() && !signal?.aborted) {
                 const webviewHtml = await (renderedFetcher || scrapeRenderedHtml)(url, signal);
                 if (webviewHtml && !signal?.aborted) {
                     const renderedExtracted = await extractArticleFromHtml(webviewHtml, url, sourceId, extractOpts);
@@ -2211,4 +2219,67 @@ export const scrapeArticle = async (
         inFlightScrapes.set(cacheKey, work);
     }
     return work;
+};
+
+export interface VerifiedArticleScrapeResult {
+    article: ScrapedArticleResult | null;
+    cancelled: boolean;
+    error: string | null;
+}
+
+/**
+ * Opens an interactive Tauri verification WebView for a Cloudflare-protected article URL,
+ * waits for the user to pass the check, then extracts the full article from the rendered HTML.
+ */
+export const scrapeArticleWithVerification = async (
+    rawUrl: string,
+    sourceId: string | null = null,
+    options: Pick<ScrapeArticleOptions, 'signal' | 'expectedTitle'> = {}
+): Promise<VerifiedArticleScrapeResult> => {
+    const { signal, expectedTitle = '' } = options;
+    if (!rawUrl || signal?.aborted) {
+        return { article: null, cancelled: false, error: 'অবৈধ আর্টিকেল লিংক।' };
+    }
+
+    let url = rawUrl;
+    if (isGoogleNewsArticleUrl(url)) {
+        const resolved = await resolveGoogleNewsUrl(url, { signal }).catch(() => null);
+        if (resolved) url = resolved;
+    }
+
+    const verified = await verifyAndScrapeHtml(url, signal);
+    if (!verified.html) {
+        return {
+            article: null,
+            cancelled: verified.cancelled,
+            error: verified.error,
+        };
+    }
+
+    const effectiveSourceId = sourceId || normalizeHostname(url) || null;
+    const learnedProfile = effectiveSourceId
+        ? await getLearnedCleanerProfile(effectiveSourceId).catch(() => null)
+        : null;
+
+    const extracted = await extractArticleFromHtml(verified.html, url, sourceId, {
+        expectedTitle,
+        learnedProfile,
+        recordFingerprints: Boolean(effectiveSourceId),
+    });
+
+    const best = extracted?.best ?? null;
+    if (best && best.content.length >= 100) {
+        recordDomainScraperOutcome(url, {
+            success: true,
+            strategy: best.strategy,
+            usedWebview: true,
+        }).catch(() => {});
+        return { article: best, cancelled: false, error: null };
+    }
+
+    return {
+        article: null,
+        cancelled: false,
+        error: 'যাচাইকরণ সম্পন্ন হয়েছে, কিন্তু এই পেজ থেকে মূল সংবাদ বের করা যায়নি।',
+    };
 };

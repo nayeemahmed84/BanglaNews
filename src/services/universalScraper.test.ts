@@ -14,8 +14,12 @@ import {
     getCustomProxyUrl,
     fetchResilientTextWithMeta,
     resetProxyHealth,
+    isChallengeHtml,
+    markHostChallengeDetected,
+    wasHostChallengeDetected,
+    clearHostChallengeDetected,
 } from './scraperHttp';
-import { scrapeRenderedHtml, isTauriDesktop } from './webviewScraper';
+import { scrapeRenderedHtml, verifyAndScrapeHtml, isTauriDesktop } from './webviewScraper';
 import { setupTestDatabase, teardownTestDatabase } from './database/testHelpers';
 import {
     getDomainScraperProfile,
@@ -179,6 +183,29 @@ describe('Browser Safety, Custom Proxy, ETag 304 & Adaptive Domain Memory', () =
         expect(isTauriDesktop()).toBe(false);
         const html = await scrapeRenderedHtml('https://example.com/article');
         expect(html).toBeNull();
+
+        const verified = await verifyAndScrapeHtml('https://example.com/article');
+        expect(verified.html).toBeNull();
+        expect(verified.cancelled).toBe(false);
+        expect(verified.error).toBeTruthy();
+    });
+
+    it('detects Cloudflare challenge HTML and tracks challenged hostnames', () => {
+        const cfHtml = `<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><div id="challenge-running">Checking your browser before accessing...</div><script src="/cdn-cgi/challenge-platform/h/b/orchestrate"></script></body></html>`;
+        const normalHtml = `<!DOCTYPE html><html><head><title>সংবাদ</title></head><body><article><h1>ঢাকায় বৃষ্টি</h1><p>আজ সকাল থেকে রাজধানী ঢাকায় বৃষ্টি হচ্ছে।</p></article></body></html>`;
+
+        expect(isChallengeHtml(cfHtml)).toBe(true);
+        expect(isChallengeHtml(normalHtml)).toBe(false);
+
+        const targetUrl = 'https://www.cf-protected-news.example/article/123';
+        clearHostChallengeDetected(targetUrl);
+        expect(wasHostChallengeDetected(targetUrl)).toBe(false);
+
+        markHostChallengeDetected(targetUrl);
+        expect(wasHostChallengeDetected('https://cf-protected-news.example/other')).toBe(true);
+
+        clearHostChallengeDetected(targetUrl);
+        expect(wasHostChallengeDetected(targetUrl)).toBe(false);
     });
 
     it('uses custom proxy URL and handles HTTP 304 Not Modified cleanly', async () => {

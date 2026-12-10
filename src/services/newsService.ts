@@ -17,6 +17,7 @@ import {
   fetchResilientTextWithMeta,
   isValidFeedPayload,
   isValidHtmlPayload,
+  wasHostChallengeDetected,
   createAbortError,
   isAbortError,
   resolveUrl,
@@ -25,9 +26,16 @@ import {
   isLikelyJunkImageUrl
 } from './scraperHttp';
 import {
+  getDomainScraperProfile,
   getFeedHttpCache,
   saveFeedHttpCache,
 } from './database/repositories/scraperProfileRepository';
+import {
+  isTauriDesktop,
+  isHostVerifiedInWebview,
+  scrapeRenderedHtml,
+  verifyAndScrapeHtml,
+} from './webviewScraper';
 import {
   parseJsonFeed,
   parseWordPressPostsJson,
@@ -53,6 +61,7 @@ export interface FeedFetchOptions {
 
 export interface DiscoverSourceOptions extends FeedFetchOptions {
   onStage?: (stageText: string) => void;
+  preloadedHtml?: string;
 }
 
 export interface SourceDiagnosticResult {
@@ -61,6 +70,7 @@ export interface SourceDiagnosticResult {
   fetchMode: 'rss' | 'scrape' | 'google-news' | null;
   sampleHeadlines: string[];
   error: string | null;
+  challengeRequired?: boolean;
 }
 
 export interface SourceFetchStatus {
@@ -593,15 +603,25 @@ export const discoverSource = async (
 
     // 2. Fetch page HTML for link-tag discovery & homepage scraping
     reportStage('ওয়েবসাইট সংযোগ যাচাই করা হচ্ছে...');
-    let html: string | null = null;
+    let html: string | null = options.preloadedHtml || null;
     let fetchedFinalUrl: string | null = null;
-    try {
-      const pageRes = await fetchPageHtmlWithMeta(url, options);
-      html = pageRes.text;
-      fetchedFinalUrl = pageRes.finalUrl ?? null;
-    } catch (htmlErr) {
-      if (isAbortError(htmlErr) || signal?.aborted) throw createAbortError();
-      html = null;
+    if (!html) {
+      try {
+        const pageRes = await fetchPageHtmlWithMeta(url, options);
+        html = pageRes.text;
+        fetchedFinalUrl = pageRes.finalUrl ?? null;
+      } catch (htmlErr) {
+        if (isAbortError(htmlErr) || signal?.aborted) throw createAbortError();
+        html = null;
+      }
+    }
+
+    // 2b. On Tauri desktop, if this host is already verified or needs WebView, try hidden WebView
+    if (!html && !options.fetchImpl && isTauriDesktop() && !signal?.aborted) {
+      const profile = await getDomainScraperProfile(url).catch(() => null);
+      if (profile?.requiresWebview || isHostVerifiedInWebview(url)) {
+        html = await scrapeRenderedHtml(url, signal).catch(() => null);
+      }
     }
 
     // 3. If HTML fetch failed (could be an unlabeled direct feed URL OR Cloudflare-blocked site)
@@ -911,6 +931,7 @@ export const testSource = async (
       fetchMode: null,
       sampleHeadlines: [],
       error: 'কোনো খবর পাওয়া যায়নি',
+      challengeRequired: wasHostChallengeDetected(source.homepage || source.url),
     };
   } catch (err) {
     if (isAbortError(err) || signal?.aborted) throw createAbortError();
@@ -920,8 +941,81 @@ export const testSource = async (
       fetchMode: null,
       sampleHeadlines: [],
       error: err instanceof Error ? err.message : 'পরীক্ষা ব্যর্থ হয়েছে',
+      challengeRequired: wasHostChallengeDetected(source.homepage || source.url),
     };
   }
+};
+
+/**
+ * Opens an interactive Tauri verification window for a Cloudflare-protected site,
+ * then runs source discovery using the verified HTML.
+ */
+export const discoverSourceWithVerification = async (
+  initialUrl: string,
+  options: DiscoverSourceOptions = {}
+): Promise<NewsSource> => {
+  const { signal, onStage } = options;
+  const url = normalizeSourceUrl(initialUrl);
+  if (!url) {
+    throw new Error('সঠিক ওয়েবসাইট বা RSS ফিডের লিংক দিন।');
+  }
+
+  if (typeof onStage === 'function') {
+    onStage('যাচাইকরণ উইন্ডো খোলা হয়েছে — Cloudflare যাচাই সম্পন্ন করুন...');
+  }
+
+  const verified = await verifyAndScrapeHtml(url, signal);
+  if (!verified.html) {
+    throw new Error(verified.error || 'যাচাইকরণ সম্পন্ন হয়নি।');
+  }
+
+  return discoverSource(url, {
+    ...options,
+    preloadedHtml: verified.html,
+  });
+};
+
+/**
+ * Opens an interactive Tauri verification window for an existing Cloudflare-protected source,
+ * persists the WebView session cookies, and immediately tests/parses headlines from it.
+ */
+export const verifyAndTestSource = async (
+  source: SourceLike | null | undefined,
+  options: FeedFetchOptions = {}
+): Promise<SourceDiagnosticResult> => {
+  if (!source) {
+    return { ok: false, count: 0, fetchMode: null, sampleHeadlines: [], error: 'অবৈধ সংবাদ উৎস' };
+  }
+  const targetUrl = source.homepage || source.url;
+  if (!targetUrl) {
+    return { ok: false, count: 0, fetchMode: null, sampleHeadlines: [], error: 'উৎসের কোনো লিংক নেই' };
+  }
+
+  const verified = await verifyAndScrapeHtml(targetUrl, options.signal);
+  if (!verified.html) {
+    return {
+      ok: false,
+      count: 0,
+      fetchMode: null,
+      sampleHeadlines: [],
+      error: verified.error || 'যাচাইকরণ সম্পন্ন হয়নি।',
+      challengeRequired: true,
+    };
+  }
+
+  const homeItems = parseHomepageHtml(verified.html, source, options);
+  if (homeItems.length > 0) {
+    return {
+      ok: true,
+      count: homeItems.length,
+      fetchMode: 'scrape',
+      sampleHeadlines: homeItems.slice(0, 3).map((item) => item.title),
+      error: null,
+      challengeRequired: false,
+    };
+  }
+
+  return testSource(source, options);
 };
 
 const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
@@ -1627,10 +1721,33 @@ const scrapeHomepage = async (source: SourceLike, options: FeedFetchOptions = {}
   console.log(`Trying homepage scraping for ${source.name}: ${source.homepage}`);
 
   try {
-    const pageRes = await fetchPageHtmlWithMeta(source.homepage, options);
-    if (!pageRes.text) return [];
+    const canUseWebview = !options.fetchImpl && isTauriDesktop();
+    let html: string | null = null;
+    let finalUrl: string | null = null;
+    let triedWebview = false;
 
-    const newsItems = parseHomepageHtml(pageRes.text, source, { ...options, finalUrl: pageRes.finalUrl });
+    // Fast-path: if this domain was verified or learned to require Tauri WebView, use it first
+    if (canUseWebview) {
+      const profile = await getDomainScraperProfile(source.homepage).catch(() => null);
+      if (profile?.requiresWebview || isHostVerifiedInWebview(source.homepage)) {
+        triedWebview = true;
+        html = await scrapeRenderedHtml(source.homepage, options.signal).catch(() => null);
+      }
+    }
+
+    if (!html) {
+      const pageRes = await fetchPageHtmlWithMeta(source.homepage, options);
+      html = pageRes.text;
+      finalUrl = pageRes.finalUrl ?? null;
+    }
+
+    if (!html && canUseWebview && !triedWebview && !options.signal?.aborted) {
+      html = await scrapeRenderedHtml(source.homepage, options.signal).catch(() => null);
+    }
+
+    if (!html) return [];
+
+    const newsItems = parseHomepageHtml(html, source, { ...options, finalUrl });
     console.log(`✓ Scraped homepage for ${source.name}: ${newsItems.length} items`);
     return newsItems;
   } catch (err) {

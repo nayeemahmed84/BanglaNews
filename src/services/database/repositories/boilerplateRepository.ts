@@ -12,12 +12,26 @@ export const SUSPECT_BOILERPLATE_THRESHOLD = 2;
 export const SELECTOR_LEARNING_THRESHOLD = 2;
 export const MEDIA_LEARNING_THRESHOLD = 3;
 export const INLINE_PATTERN_THRESHOLD = 3;
+export const USER_PATTERN_THRESHOLD = 1;
+export const GLOBAL_CLEANER_SOURCE_ID = '*';
 
 const MAX_FINGERPRINTS_PER_SOURCE = 500;
 const MAX_PATTERNS_PER_TYPE = 250;
 const MAX_RECENT_ARTICLE_IDS = 8;
 
-type CleanerPatternType = 'selector' | 'media_url' | 'inline_prefix' | 'inline_suffix' | 'suspect_hash';
+type CleanerPatternType =
+    | 'selector'
+    | 'media_url'
+    | 'inline_prefix'
+    | 'inline_suffix'
+    | 'suspect_hash'
+    | 'user_text';
+
+export interface UserCleanerPattern {
+    sourceId: string;
+    patternValue: string;
+    updatedAt: number;
+}
 
 interface FingerprintRow {
     block_hash: string;
@@ -123,25 +137,35 @@ export async function getLearnedBoilerplateHashes(
 export async function getLearnedCleanerProfile(
     sourceId: string | null | undefined
 ): Promise<LearnedCleanerProfile> {
-    if (!sourceId) return createEmptyLearnedProfile();
-    const src = String(sourceId);
-    const cached = profileCache.get(src);
+    const src = sourceId ? String(sourceId) : null;
+    const cacheKey = src || GLOBAL_CLEANER_SOURCE_ID;
+    const cached = profileCache.get(cacheKey);
     if (cached) {
         return cached;
     }
 
     const profile = createEmptyLearnedProfile();
     try {
-        const hashes = await getLearnedBoilerplateHashes(src, DEFAULT_BOILERPLATE_THRESHOLD);
-        for (const h of hashes) profile.learnedHashes.add(h);
+        if (src) {
+            const hashes = await getLearnedBoilerplateHashes(src, DEFAULT_BOILERPLATE_THRESHOLD);
+            for (const h of hashes) profile.learnedHashes.add(h);
+        }
 
         const db = await getDatabase();
-        const rows = await db.select<PatternRow>(
-            `SELECT pattern_type, pattern_value, seen_count
-             FROM source_cleaner_patterns
-             WHERE source_id = ? AND seen_count >= ?`,
-            [src, SUSPECT_BOILERPLATE_THRESHOLD]
-        );
+        const rows = src
+            ? await db.select<PatternRow>(
+                  `SELECT pattern_type, pattern_value, seen_count
+                   FROM source_cleaner_patterns
+                   WHERE (source_id = ? AND seen_count >= ?)
+                      OR (source_id IN (?, ?) AND pattern_type = 'user_text' AND seen_count >= ?)`,
+                  [src, SUSPECT_BOILERPLATE_THRESHOLD, src, GLOBAL_CLEANER_SOURCE_ID, USER_PATTERN_THRESHOLD]
+              )
+            : await db.select<PatternRow>(
+                  `SELECT pattern_type, pattern_value, seen_count
+                   FROM source_cleaner_patterns
+                   WHERE source_id = ? AND pattern_type = 'user_text' AND seen_count >= ?`,
+                  [GLOBAL_CLEANER_SOURCE_ID, USER_PATTERN_THRESHOLD]
+              );
 
         for (const row of rows) {
             const count = Number(row.seen_count) || 0;
@@ -172,13 +196,122 @@ export async function getLearnedCleanerProfile(
                         profile.learnedSuffixes.add(row.pattern_value);
                     }
                     break;
+                case 'user_text':
+                    if (count >= USER_PATTERN_THRESHOLD) {
+                        profile.userNoisePatterns.add(row.pattern_value);
+                    }
+                    break;
             }
         }
 
-        profileCache.set(src, profile);
+        profileCache.set(cacheKey, profile);
         return profile;
     } catch {
         return profile;
+    }
+}
+
+/**
+ * Adds a user-highlighted noise word, letter, HTML entity, or phrase directly to
+ * the cleaner database (`source_cleaner_patterns` with `pattern_type = 'user_text'`).
+ * Active immediately (`seen_count >= 1`) for the target source or globally (`'*'`).
+ */
+export async function addUserCleanerPattern(
+    sourceId: string | null | undefined,
+    rawText: string,
+    options: { global?: boolean } = {}
+): Promise<{ ok: boolean; normalized: string; targetSourceId: string }> {
+    const normalized = normalizeBanglaText(rawText);
+    if (!normalized || normalized.length > 500) {
+        return { ok: false, normalized: '', targetSourceId: '' };
+    }
+
+    const targetSourceId =
+        options.global || !sourceId ? GLOBAL_CLEANER_SOURCE_ID : String(sourceId);
+    const now = Date.now();
+
+    try {
+        const db = await getDatabase();
+        await db.execute(
+            `INSERT INTO source_cleaner_patterns
+                (source_id, pattern_type, pattern_value, sample_text, seen_count, recent_article_ids, updated_at)
+             VALUES (?, 'user_text', ?, ?, 100, 'user', ?)
+             ON CONFLICT(source_id, pattern_type, pattern_value) DO UPDATE SET
+                seen_count = MAX(source_cleaner_patterns.seen_count, 100),
+                updated_at = excluded.updated_at`,
+            [targetSourceId, normalized, normalized.slice(0, 140), now]
+        );
+
+        if (targetSourceId === GLOBAL_CLEANER_SOURCE_ID) {
+            clearLearnedBoilerplateCache();
+        } else {
+            invalidateSourceCaches(targetSourceId);
+        }
+        return { ok: true, normalized, targetSourceId };
+    } catch {
+        return { ok: false, normalized, targetSourceId };
+    }
+}
+
+/**
+ * Removes a user-added cleaner pattern (used for Undo or pattern management).
+ */
+export async function removeUserCleanerPattern(
+    sourceId: string | null | undefined,
+    patternValue: string
+): Promise<boolean> {
+    const normalized = normalizeBanglaText(patternValue);
+    const targetSourceId = sourceId ? String(sourceId) : GLOBAL_CLEANER_SOURCE_ID;
+    if (!normalized) return false;
+
+    try {
+        const db = await getDatabase();
+        await db.execute(
+            `DELETE FROM source_cleaner_patterns
+             WHERE source_id = ? AND pattern_type = 'user_text' AND pattern_value = ?`,
+            [targetSourceId, normalized]
+        );
+
+        if (targetSourceId === GLOBAL_CLEANER_SOURCE_ID) {
+            clearLearnedBoilerplateCache();
+        } else {
+            invalidateSourceCaches(targetSourceId);
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Lists all user-added cleaner patterns, optionally scoped to a specific source (+ global).
+ */
+export async function listUserCleanerPatterns(
+    sourceId?: string | null
+): Promise<UserCleanerPattern[]> {
+    try {
+        const db = await getDatabase();
+        const rows = sourceId
+            ? await db.select<{ source_id: string; pattern_value: string; updated_at: number }>(
+                  `SELECT source_id, pattern_value, updated_at
+                   FROM source_cleaner_patterns
+                   WHERE pattern_type = 'user_text' AND source_id IN (?, ?)
+                   ORDER BY updated_at DESC`,
+                  [String(sourceId), GLOBAL_CLEANER_SOURCE_ID]
+              )
+            : await db.select<{ source_id: string; pattern_value: string; updated_at: number }>(
+                  `SELECT source_id, pattern_value, updated_at
+                   FROM source_cleaner_patterns
+                   WHERE pattern_type = 'user_text'
+                   ORDER BY updated_at DESC`
+              );
+        return rows.map((r) => ({
+            sourceId: r.source_id,
+            patternValue: r.pattern_value,
+            updatedAt: Number(r.updated_at) || 0,
+        }));
+    } catch {
+        return [];
     }
 }
 

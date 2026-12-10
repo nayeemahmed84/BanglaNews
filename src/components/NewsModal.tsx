@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useMemo, useRef, lazy } from 'react';
-import { X, ExternalLink, Clock, Link2, Check, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff } from 'lucide-react';
-import { scrapeArticle, cleanArticleDom, isFooterOrBoilerplate, isBodyRelevantToTitle } from '../services/articleScraper';
+import { X, ExternalLink, Clock, Link2, Check, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff, ShieldCheck, Copy, Eraser, Globe, Undo2 } from 'lucide-react';
+import { scrapeArticle, scrapeArticleWithVerification, cleanArticleDom, isFooterOrBoilerplate, isBodyRelevantToTitle } from '../services/articleScraper';
+import { wasHostChallengeDetected } from '../services/scraperHttp';
+import { isTauriDesktop } from '../services/webviewScraper';
 import {
     formatArticleHtmlForReadability,
     formatPlainTextForReadability,
@@ -10,6 +12,9 @@ import {
 import {
     getLearnedCleanerProfile,
     recordCleanerObservations,
+    addUserCleanerPattern,
+    removeUserCleanerPattern,
+    GLOBAL_CLEANER_SOURCE_ID,
 } from '../services/database/repositories/boilerplateRepository';
 import { normalizeHostname } from '../services/database/repositories/scraperProfileRepository';
 import { summarizeAndCacheFullArticle } from '../utils/textAnalysis';
@@ -89,11 +94,26 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         }
     };
     const [scraped, setScraped] = useState(false);
+    const [needsVerification, setNeedsVerification] = useState(false);
+    const [verifying, setVerifying] = useState(false);
+    const [verifyError, setVerifyError] = useState<string | null>(null);
     const [showShareCard, setShowShareCard] = useState(false);
     const [savedOffline, setSavedOffline] = useState(false);
     const [showRevisions, setShowRevisions] = useState(false);
     const [linkCopied, setLinkCopied] = useState(false);
     const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const [contextMenu, setContextMenu] = useState<{
+        x: number;
+        y: number;
+        selectedText: string;
+    } | null>(null);
+    const [cleanerToast, setCleanerToast] = useState<{
+        text: string;
+        targetSourceId: string;
+        isGlobal: boolean;
+    } | null>(null);
+    const cleanerToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
     // Check offline status on mount
     useEffect(() => {
@@ -148,6 +168,10 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
 
     const { title, link, pubDate, image, source, sourceColor, category, content, sourceId, sentiment } = news;
+    const effectiveSourceId = useMemo(
+        () => sourceId || normalizeHostname(link) || null,
+        [sourceId, link]
+    );
 
     const sentimentEmojis: Record<string, string> = {
         positive: '😊',
@@ -172,13 +196,16 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         setFullImage(null);
         setScrapedPubDate(null);
         setScraped(false);
+        setNeedsVerification(false);
+        setVerifying(false);
+        setVerifyError(null);
         setLoading(false);
         setShowShareCard(false);
         setLinkCopied(false);
+        setContextMenu(null);
         const modalContent = document.querySelector('.modal-content');
         if (modalContent) modalContent.scrollTop = 0;
 
-        const effectiveSourceId = sourceId || normalizeHostname(link) || null;
         const articleLearningKey = link || news.id || null;
 
         const hasRelevantInlineHtml = Boolean(
@@ -193,28 +220,36 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
             let cancelled = false;
             setScraped(true);
             summarizeAndCacheFullArticle(news, news.contentHtml).catch(() => {});
-            if (effectiveSourceId) {
-                getLearnedCleanerProfile(effectiveSourceId)
-                    .then((profile) => {
-                        if (cancelled) return;
-                        setLearnedProfile(profile);
-                        if (articleLearningKey) {
-                            const observations = createEmptyCleanerObservation();
-                            cleanArticleDom(news.contentHtml!, {
-                                title,
-                                learnedProfile: profile,
-                                observations,
-                            });
-                            recordCleanerObservations(effectiveSourceId, articleLearningKey, observations).catch(() => {});
-                        }
-                    })
-                    .catch(() => {});
-            }
+            getLearnedCleanerProfile(effectiveSourceId)
+                .then((profile) => {
+                    if (cancelled) return;
+                    setLearnedProfile(profile);
+                    if (effectiveSourceId && articleLearningKey) {
+                        const observations = createEmptyCleanerObservation();
+                        cleanArticleDom(news.contentHtml!, {
+                            title,
+                            learnedProfile: profile,
+                            observations,
+                        });
+                        recordCleanerObservations(effectiveSourceId, articleLearningKey, observations).catch(() => {});
+                    }
+                })
+                .catch(() => {});
             return () => {
                 cancelled = true;
             };
         }
-        if (!link) return;
+        if (!link) {
+            let cancelled = false;
+            getLearnedCleanerProfile(effectiveSourceId)
+                .then((profile) => {
+                    if (!cancelled) setLearnedProfile(profile);
+                })
+                .catch(() => {});
+            return () => {
+                cancelled = true;
+            };
+        }
 
         let cancelled = false;
         const controller = new AbortController();
@@ -222,10 +257,8 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         const loadFullArticle = async () => {
             setLoading(true);
             try {
-                // Load self-learned per-source cleaner profile (0ms when cached)
-                const profile = effectiveSourceId
-                    ? await getLearnedCleanerProfile(effectiveSourceId).catch(() => null)
-                    : null;
+                // Load self-learned per-source + global user cleaner profile (0ms when cached)
+                const profile = await getLearnedCleanerProfile(effectiveSourceId).catch(() => null);
                 if (!cancelled && profile) {
                     setLearnedProfile(profile);
                 }
@@ -323,10 +356,16 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                     if (result.content || result.contentHtml) {
                         summarizeAndCacheFullArticle(news, result.content || result.contentHtml).catch(() => {});
                     }
+                    setNeedsVerification(false);
+                } else if (isTauriDesktop() && link && wasHostChallengeDetected(link)) {
+                    setNeedsVerification(true);
                 }
             } catch (err) {
                 if (!cancelled && (err as { name?: string } | null)?.name !== 'AbortError') {
                     console.error('Failed to scrape article:', err);
+                    if (isTauriDesktop() && link && wasHostChallengeDetected(link)) {
+                        setNeedsVerification(true);
+                    }
                 }
             } finally {
                 if (!cancelled) {
@@ -344,6 +383,63 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         };
     }, [link, news.id, news.contentHtml, sourceId, content]);
 
+    const handleVerifyAndLoad = async () => {
+        if (!link || verifying) return;
+        setVerifying(true);
+        setVerifyError(null);
+        try {
+            const res = await scrapeArticleWithVerification(link, sourceId, {
+                expectedTitle: title,
+            });
+            if (res.article) {
+                const result = res.article;
+                let sanitizedHtml: string | null = null;
+                if (result.contentHtml) {
+                    const sanitized = sanitizeArticleHtmlResult(result.contentHtml);
+                    sanitizedHtml = sanitized.ok ? sanitized.html : null;
+                    setFullContentHtml(result.contentHtml);
+                    setFullContent(result.content || content);
+                } else if (result.content) {
+                    setFullContent(result.content);
+                }
+
+                const resultImages = (result as { images?: Array<{ src?: string }> }).images;
+                const foundImage =
+                    resultImages && resultImages.length > 0 && resultImages[0]?.src
+                        ? resultImages[0].src
+                        : result.image || null;
+                if (foundImage) {
+                    setFullImage(foundImage);
+                }
+                if (result.publishedTime) {
+                    setScrapedPubDate(result.publishedTime);
+                }
+
+                if (news.id && (sanitizedHtml || result.content || result.publishedTime)) {
+                    updateArticleFullContent(news.id, {
+                        content: result.content || content,
+                        contentHtml: sanitizedHtml,
+                        image: foundImage,
+                        pubDate: result.publishedTime ?? null,
+                    }).catch(() => {});
+                }
+                if (result.content || result.contentHtml) {
+                    summarizeAndCacheFullArticle(news, result.content || result.contentHtml).catch(() => {});
+                }
+                setNeedsVerification(false);
+                setVerifyError(null);
+            } else if (res.error) {
+                setVerifyError(res.error);
+            }
+        } catch (err) {
+            if ((err as { name?: string } | null)?.name !== 'AbortError') {
+                setVerifyError('যাচাইকরণ ব্যর্থ হয়েছে। আবার চেষ্টা করুন।');
+            }
+        } finally {
+            setVerifying(false);
+        }
+    };
+
     const handleBackdropClick = (e: React.MouseEvent<HTMLDivElement>) => {
         if (e.target === e.currentTarget) {
             onClose();
@@ -353,8 +449,151 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     useEffect(() => {
         return () => {
             if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+            if (cleanerToastTimerRef.current) clearTimeout(cleanerToastTimerRef.current);
         };
     }, []);
+
+    // Dismiss custom highlight context menu on outside click, Escape, scroll, or resize
+    useEffect(() => {
+        if (!contextMenu) return;
+
+        const handlePointerDown = (event: MouseEvent) => {
+            if (contextMenuRef.current && contextMenuRef.current.contains(event.target as Node)) {
+                return;
+            }
+            setContextMenu(null);
+        };
+
+        const handleKeyDown = (event: KeyboardEvent) => {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                setContextMenu(null);
+            }
+        };
+
+        const handleDismiss = () => setContextMenu(null);
+        const modalEl = modalContentRef.current;
+
+        document.addEventListener('mousedown', handlePointerDown);
+        document.addEventListener('keydown', handleKeyDown, true);
+        window.addEventListener('resize', handleDismiss);
+        modalEl?.addEventListener('scroll', handleDismiss, { passive: true });
+
+        return () => {
+            document.removeEventListener('mousedown', handlePointerDown);
+            document.removeEventListener('keydown', handleKeyDown, true);
+            window.removeEventListener('resize', handleDismiss);
+            modalEl?.removeEventListener('scroll', handleDismiss);
+        };
+    }, [contextMenu]);
+
+    const handleArticleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+        const selection = window.getSelection();
+        const rawSelected = selection ? selection.toString().trim() : '';
+        if (!rawSelected || rawSelected.length > 500) {
+            setContextMenu(null);
+            return;
+        }
+        if (
+            articleBodyRef.current &&
+            selection &&
+            selection.anchorNode &&
+            !articleBodyRef.current.contains(selection.anchorNode)
+        ) {
+            setContextMenu(null);
+            return;
+        }
+
+        e.preventDefault();
+        e.stopPropagation();
+
+        const menuWidth = 290;
+        const menuHeight = 200;
+        const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
+        const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuHeight - 8));
+        setContextMenu({ x, y, selectedText: rawSelected });
+    };
+
+    const handleCopySelectedText = async () => {
+        if (!contextMenu?.selectedText) return;
+        const textToCopy = contextMenu.selectedText;
+        setContextMenu(null);
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await navigator.clipboard.writeText(textToCopy);
+                return;
+            }
+        } catch {
+            // Fall through to execCommand fallback
+        }
+        try {
+            const textarea = document.createElement('textarea');
+            textarea.value = textToCopy;
+            textarea.setAttribute('readonly', '');
+            textarea.style.position = 'fixed';
+            textarea.style.opacity = '0';
+            document.body.appendChild(textarea);
+            textarea.select();
+            document.execCommand('copy');
+            document.body.removeChild(textarea);
+        } catch {
+            // Ignore clipboard errors
+        }
+    };
+
+    const handleAddToCleanerDatabase = async (global: boolean) => {
+        if (!contextMenu?.selectedText) return;
+        const selectedText = contextMenu.selectedText;
+        setContextMenu(null);
+        window.getSelection()?.removeAllRanges();
+
+        const res = await addUserCleanerPattern(effectiveSourceId, selectedText, { global });
+        if (!res.ok) return;
+
+        const refreshed = await getLearnedCleanerProfile(effectiveSourceId).catch(() => null);
+        if (refreshed) {
+            setLearnedProfile({
+                learnedHashes: new Set(refreshed.learnedHashes),
+                learnedSelectors: new Set(refreshed.learnedSelectors),
+                learnedMediaUrls: new Set(refreshed.learnedMediaUrls),
+                learnedPrefixes: new Set(refreshed.learnedPrefixes),
+                learnedSuffixes: new Set(refreshed.learnedSuffixes),
+                userNoisePatterns: new Set(refreshed.userNoisePatterns),
+            });
+        }
+
+        setCleanerToast({
+            text: res.normalized,
+            targetSourceId: res.targetSourceId,
+            isGlobal: res.targetSourceId === GLOBAL_CLEANER_SOURCE_ID,
+        });
+        if (cleanerToastTimerRef.current) clearTimeout(cleanerToastTimerRef.current);
+        cleanerToastTimerRef.current = setTimeout(() => setCleanerToast(null), 6500);
+    };
+
+    const handleUndoCleanerPattern = async () => {
+        if (!cleanerToast) return;
+        const { targetSourceId, text } = cleanerToast;
+        setCleanerToast(null);
+        if (cleanerToastTimerRef.current) {
+            clearTimeout(cleanerToastTimerRef.current);
+            cleanerToastTimerRef.current = null;
+        }
+
+        await removeUserCleanerPattern(targetSourceId, text);
+        const refreshed = await getLearnedCleanerProfile(effectiveSourceId).catch(() => null);
+        if (refreshed) {
+            setLearnedProfile({
+                learnedHashes: new Set(refreshed.learnedHashes),
+                learnedSelectors: new Set(refreshed.learnedSelectors),
+                learnedMediaUrls: new Set(refreshed.learnedMediaUrls),
+                learnedPrefixes: new Set(refreshed.learnedPrefixes),
+                learnedSuffixes: new Set(refreshed.learnedSuffixes),
+                userNoisePatterns: new Set(refreshed.userNoisePatterns),
+            });
+        }
+    };
 
     const handleCopyLink = async () => {
         if (!link) return;
@@ -463,7 +702,11 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         onSessionComplete: onEngagementSession,
     });
 
-    const formatTextToParagraphs = (text: string): string[] => formatPlainTextForReadability(text);
+    const formatTextToParagraphs = (text: string): string[] =>
+        formatPlainTextForReadability(text, {
+            learnedHashes: learnedProfile?.learnedHashes ?? null,
+            userNoisePatterns: learnedProfile?.userNoisePatterns ?? null,
+        });
 
     // Prepare news object with full image & scraped content for ShareCard (memoized so ShareCard effects stay stable)
     const newsWithImage = useMemo(
@@ -640,6 +883,51 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
                         <h2 className="modal-title">{title}</h2>
 
+                        {!loading &&
+                            isTauriDesktop() &&
+                            link &&
+                            !fullContentHtml &&
+                            (needsVerification || (scraped && (displayContent || '').trim().length < 280)) && (
+                                <div className="modal-verify-banner" role="status">
+                                    <div className="modal-verify-info">
+                                        <ShieldCheck size={20} className="modal-verify-icon" />
+                                        <div>
+                                            <strong>
+                                                {needsVerification
+                                                    ? 'Cloudflare যাচাইকরণ প্রয়োজন'
+                                                    : 'সম্পূর্ণ সংবাদ লোড হয়নি'}
+                                            </strong>
+                                            <p>
+                                                {verifying
+                                                    ? 'যাচাইকরণ উইন্ডো খোলা হয়েছে — যাচাই সম্পন্ন হলে খবর স্বয়ংক্রিয়ভাবে লোড হবে...'
+                                                    : needsVerification
+                                                      ? 'এই সাইটটি মানব যাচাইকরণ (Verify you are human) চাইছে। যাচাই করলে এই সাইটের পরবর্তী খবরগুলোও স্বয়ংক্রিয়ভাবে লোড হবে।'
+                                                      : 'সাইটটি সরাসরি কন্টেন্ট আটকে দিয়ে থাকতে পারে। যাচাই করে সম্পূর্ণ খবর লোড করতে পারেন।'}
+                                            </p>
+                                            {verifyError && <p className="modal-verify-error">{verifyError}</p>}
+                                        </div>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        className="modal-verify-btn"
+                                        onClick={handleVerifyAndLoad}
+                                        disabled={verifying}
+                                    >
+                                        {verifying ? (
+                                            <>
+                                                <Loader size={15} className="spin" />
+                                                <span>অপেক্ষা করা হচ্ছে...</span>
+                                            </>
+                                        ) : (
+                                            <>
+                                                <ShieldCheck size={15} />
+                                                <span>যাচাই করে লোড করুন</span>
+                                            </>
+                                        )}
+                                    </button>
+                                </div>
+                            )}
+
                         {loading ? (
                             <div className="modal-loading">
                                 <Loader size={24} className="spin" />
@@ -649,7 +937,12 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                             <div className="modal-description" style={descriptionStyle}>
                                 {/* Article Content */}
                                 {!showRevisions ? (
-                                    <div ref={articleBodyRef} className="modal-article-body" style={{ fontSize: `${fontSize}px` }}>
+                                    <div
+                                        ref={articleBodyRef}
+                                        className="modal-article-body"
+                                        style={{ fontSize: `${fontSize}px` }}
+                                        onContextMenu={handleArticleContextMenu}
+                                    >
                                         {displayContentHtml ? (
                                             sanitizedMainResult.ok && sanitizedMainResult.html ? (
                                                 <div dangerouslySetInnerHTML={{ __html: sanitizedMainResult.html }} />
@@ -778,6 +1071,82 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                     </div>
                 </div>
             </div>
+
+            {contextMenu && (
+                <div
+                    ref={contextMenuRef}
+                    className="cleaner-context-menu"
+                    role="menu"
+                    aria-label="টেক্সট ক্লিনার মেনু"
+                    style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+                >
+                    <div className="cleaner-context-preview" title={contextMenu.selectedText}>
+                        “{contextMenu.selectedText.length > 36
+                            ? `${contextMenu.selectedText.slice(0, 36)}…`
+                            : contextMenu.selectedText}”
+                    </div>
+
+                    <button
+                        type="button"
+                        role="menuitem"
+                        className="cleaner-context-item"
+                        onClick={handleCopySelectedText}
+                    >
+                        <Copy size={15} />
+                        <span>কপি করুন</span>
+                    </button>
+
+                    <div className="cleaner-context-divider" role="separator" />
+
+                    {effectiveSourceId && (
+                        <button
+                            type="button"
+                            role="menuitem"
+                            className="cleaner-context-item cleaner-context-item-accent"
+                            onClick={() => handleAddToCleanerDatabase(false)}
+                        >
+                            <Eraser size={15} />
+                            <div className="cleaner-context-item-text">
+                                <span>ক্লিনার ডাটাবেজে যোগ করুন</span>
+                                <small>{source || effectiveSourceId}-এর জন্য</small>
+                            </div>
+                        </button>
+                    )}
+
+                    <button
+                        type="button"
+                        role="menuitem"
+                        className="cleaner-context-item cleaner-context-item-accent"
+                        onClick={() => handleAddToCleanerDatabase(true)}
+                    >
+                        <Globe size={15} />
+                        <div className="cleaner-context-item-text">
+                            <span>সব উৎসের ক্লিনারে যোগ করুন</span>
+                            <small>সকল পত্রিকার জন্য প্রযোজ্য</small>
+                        </div>
+                    </button>
+                </div>
+            )}
+
+            {cleanerToast && (
+                <div className="cleaner-toast" role="status" aria-live="polite">
+                    <Eraser size={16} className="cleaner-toast-icon" />
+                    <span className="cleaner-toast-message">
+                        ক্লিনার ডাটাবেজে যোগ হয়েছে ({cleanerToast.isGlobal ? 'সব উৎস' : source || cleanerToast.targetSourceId}):{' '}
+                        <strong>
+                            “{cleanerToast.text.length > 28 ? `${cleanerToast.text.slice(0, 28)}…` : cleanerToast.text}”
+                        </strong>
+                    </span>
+                    <button
+                        type="button"
+                        className="cleaner-toast-undo"
+                        onClick={handleUndoCleanerPattern}
+                    >
+                        <Undo2 size={14} />
+                        <span>বাতিল</span>
+                    </button>
+                </div>
+            )}
 
             {showShareCard && (
                 <LazyFeatureBoundary onClose={() => setShowShareCard(false)} loadingLabel="ফটো কার্ড লোড হচ্ছে...">

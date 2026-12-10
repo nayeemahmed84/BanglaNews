@@ -1461,3 +1461,66 @@
     border-color: #60a5fa;
     color: #60a5fa;
 }
+
+
+/* Cloudflare Interactive Verification Controls in Settings */
+.discovery-error-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+}
+
+.discovery-error-text {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+}
+
+.verify-source-inline-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.38rem 0.7rem;
+    border: none;
+    border-radius: 6px;
+    background: #d97706;
+    color: #fff;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s ease, opacity 0.15s ease;
+}
+
+.verify-source-inline-btn:hover:not(:disabled) {
+    background: #b45309;
+}
+
+.verify-source-inline-btn:disabled {
+    opacity: 0.65;
+    cursor: not-allowed;
+}
+
+.verify-source-inline-btn.compact {
+    padding: 0.25rem 0.55rem;
+    font-size: 0.74rem;
+}
+
+.source-test-fail-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+.icon-btn.verify-btn {
+    color: #d97706;
+}
+
+.icon-btn.verify-btn:hover:not(:disabled) {
+    background: rgba(217, 119, 6, 0.12);
+    color: #b45309;
+}

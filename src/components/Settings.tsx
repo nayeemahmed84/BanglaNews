@@ -19,17 +19,21 @@ import {
     CheckCircle2,
     FileCode2,
     Newspaper,
-    RefreshCw
+    RefreshCw,
+    ShieldCheck
 } from 'lucide-react';
 import {
     discoverSource,
+    discoverSourceWithVerification,
     testSource,
+    verifyAndTestSource,
     findDuplicateSource,
     normalizeSourceUrl,
     DEFAULT_SOURCES,
     POPULAR_BANGLA_SOURCES,
     SOURCE_COLOR_PALETTE
 } from '../services/newsService';
+import { isTauriDesktop } from '../services/webviewScraper';
 import { exportSourcesToOpml, parseOpmlSources } from '../utils/opmlUtils';
 import { exportLogs } from '../utils/exportLogs';
 import { LanguageSwitcher } from './LanguageSwitcher';
@@ -99,6 +103,7 @@ interface LiveTestResult {
     fetchMode?: string | null;
     sampleHeadlines?: string[];
     error?: string | null;
+    challengeRequired?: boolean;
 }
 
 const findDuplicate = findDuplicateSource as (
@@ -213,6 +218,7 @@ const Settings = ({
 
     // Per-source Live Test State
     const [testingSourceIds, setTestingSourceIds] = useState<Set<string>>(() => new Set());
+    const [verifyingSourceIds, setVerifyingSourceIds] = useState<Set<string>>(() => new Set());
     const [liveTestResults, setLiveTestResults] = useState<Record<string, LiveTestResult>>({});
 
     // Curated Directory State
@@ -371,6 +377,61 @@ const Settings = ({
                 setDiscoveryError('যাচাই প্রক্রিয়া বাতিল করা হয়েছে।');
             } else {
                 setDiscoveryError(errorObj?.message || 'সংবাদ উৎস খুঁজে পাওয়া যায়নি।');
+            }
+        } finally {
+            if (discoveryAbortRef.current === controller) {
+                discoveryAbortRef.current = null;
+                setIsDiscovering(false);
+                setDiscoveryStage('');
+            }
+        }
+    };
+
+    const handleVerifyAndDiscoverSource = async () => {
+        if (!newSourceUrl.trim() || !isTauriDesktop()) return;
+
+        if (discoveryAbortRef.current) {
+            discoveryAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        discoveryAbortRef.current = controller;
+
+        setIsDiscovering(true);
+        setDiscoveryStage('যাচাইকরণ উইন্ডো খোলা হয়েছে — Cloudflare যাচাই সম্পন্ন করুন...');
+        setDiscoveryError(null);
+        setDiscoveredDraft(null);
+
+        try {
+            const result = await discoverSourceWithVerification(newSourceUrl, {
+                signal: controller.signal,
+                onStage: (stage: string) => setDiscoveryStage(stage)
+            });
+
+            if (controller.signal.aborted) return;
+
+            const existing = findDuplicate(currentSources, result);
+            if (existing) {
+                setDiscoveryError(`"${existing.name}" ইতিমধ্যে আপনার তালিকায় যুক্ত আছে।`);
+                return;
+            }
+
+            setDiscoveredDraft({
+                id: result.id,
+                name: result.name,
+                url: result.url || '',
+                homepage: result.homepage || '',
+                color: result.color || SOURCE_COLOR_PALETTE[0],
+                fetchMode: result.fetchMode || (result.url ? 'rss' : 'scrape'),
+                articleCount: result.articleCount || 0,
+                sampleHeadlines: result.sampleHeadlines || [],
+                availableFeeds: result.availableFeeds || []
+            });
+        } catch (err) {
+            const errorObj = err as { name?: string; message?: string } | null;
+            if (errorObj?.name === 'AbortError' || controller.signal.aborted) {
+                setDiscoveryError('যাচাই প্রক্রিয়া বাতিল করা হয়েছে।');
+            } else {
+                setDiscoveryError(errorObj?.message || 'যাচাইকরণের পর সংবাদ উৎস খুঁজে পাওয়া যায়নি।');
             }
         } finally {
             if (discoveryAbortRef.current === controller) {
@@ -592,6 +653,45 @@ const Settings = ({
             }));
         } finally {
             setTestingSourceIds((prev) => {
+                const next = new Set(prev);
+                next.delete(source.id);
+                return next;
+            });
+        }
+    };
+
+    const handleVerifySource = async (source: NewsSource) => {
+        if (!isTauriDesktop()) return;
+        setVerifyingSourceIds((prev) => new Set(prev).add(source.id));
+        try {
+            const result = await verifyAndTestSource(source);
+            setLiveTestResults((prev) => ({
+                ...prev,
+                [source.id]: result
+            }));
+            if (result.ok) {
+                setStatusBanner({
+                    type: 'success',
+                    message: `"${source.name}" যাচাই সম্পন্ন হয়েছে (${result.count}টি খবর) — ফিড আপডেট হচ্ছে...`
+                });
+                if (typeof onSourcesAdded === 'function') {
+                    onSourcesAdded([source]);
+                }
+            }
+        } catch (err) {
+            setLiveTestResults((prev) => ({
+                ...prev,
+                [source.id]: {
+                    ok: false,
+                    count: 0,
+                    fetchMode: null,
+                    sampleHeadlines: [],
+                    error: (err as { message?: string } | null)?.message || 'যাচাইকরণ ব্যর্থ হয়েছে',
+                    challengeRequired: true
+                }
+            }));
+        } finally {
+            setVerifyingSourceIds((prev) => {
                 const next = new Set(prev);
                 next.delete(source.id);
                 return next;
@@ -945,9 +1045,21 @@ const Settings = ({
                                 )}
 
                                 {discoveryError && (
-                                    <div className="error-msg">
-                                        <AlertCircle size={14} />
-                                        <span>{discoveryError}</span>
+                                    <div className="error-msg discovery-error-row">
+                                        <div className="discovery-error-text">
+                                            <AlertCircle size={14} />
+                                            <span>{discoveryError}</span>
+                                        </div>
+                                        {isTauriDesktop() && newSourceUrl.trim() && !isDiscovering && (
+                                            <button
+                                                type="button"
+                                                className="verify-source-inline-btn"
+                                                onClick={handleVerifyAndDiscoverSource}
+                                            >
+                                                <ShieldCheck size={14} />
+                                                <span>Cloudflare যাচাই করে যুক্ত করুন</span>
+                                            </button>
+                                        )}
                                     </div>
                                 )}
 
@@ -1235,6 +1347,7 @@ const Settings = ({
                                     const isEnabled = (settings.enabledSources || []).includes(source.id);
                                     const isEditing = editingSourceId === source.id;
                                     const isTesting = testingSourceIds.has(source.id);
+                                    const isVerifying = verifyingSourceIds.has(source.id);
                                     const liveResult = liveTestResults[source.id];
                                     const refreshStatus = statusBySourceId[source.id];
                                     const effectiveStatus = liveResult || refreshStatus;
@@ -1296,6 +1409,26 @@ const Settings = ({
                                                         {modeMeta.label}
                                                     </span>
 
+                                                    {isTauriDesktop() && (!effectiveStatus?.ok || liveResult?.challengeRequired) && (
+                                                        <button
+                                                            type="button"
+                                                            className="icon-btn verify-btn"
+                                                            disabled={isVerifying || isTesting}
+                                                            onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                handleVerifySource(source);
+                                                            }}
+                                                            title="Cloudflare যাচাই করে লোড করুন"
+                                                            aria-label={`${source.name} যাচাই করুন`}
+                                                        >
+                                                            {isVerifying ? (
+                                                                <span className="infinite-spin">↻</span>
+                                                            ) : (
+                                                                <ShieldCheck size={15} />
+                                                            )}
+                                                        </button>
+                                                    )}
+
                                                     <button
                                                         type="button"
                                                         className="icon-btn test-btn"
@@ -1353,7 +1486,24 @@ const Settings = ({
                                                             ✓ পরীক্ষা সফল: {liveResult.count}টি খবর পাওয়া গেছে ({liveResult.fetchMode === 'rss' ? 'RSS' : liveResult.fetchMode === 'google-news' ? 'Google News' : 'Web'})
                                                         </span>
                                                     ) : (
-                                                        <span>✕ {liveResult.error || 'কোনো খবর পাওয়া যায়নি'}</span>
+                                                        <div className="source-test-fail-row">
+                                                            <span>✕ {liveResult.error || 'কোনো খবর পাওয়া যায়নি'}</span>
+                                                            {isTauriDesktop() && (
+                                                                <button
+                                                                    type="button"
+                                                                    className="verify-source-inline-btn compact"
+                                                                    disabled={isVerifying}
+                                                                    onClick={() => handleVerifySource(source)}
+                                                                >
+                                                                    <ShieldCheck size={13} />
+                                                                    <span>
+                                                                        {isVerifying
+                                                                            ? 'যাচাই হচ্ছে...'
+                                                                            : 'Cloudflare যাচাই করুন'}
+                                                                    </span>
+                                                                </button>
+                                                            )}
+                                                        </div>
                                                     )}
                                                 </div>
                                             )}

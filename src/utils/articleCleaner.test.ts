@@ -7,6 +7,8 @@ import {
     splitIntoSentences,
     formatPlainTextForReadability,
     formatArticleHtmlForReadability,
+    decodeStrayHtmlEntities,
+    stripUserNoiseFromString,
 } from './articleCleaner';
 import { cleanArticleDom, extractArticleFromHtml, scrapeArticle } from '../services/articleScraper';
 import { setupTestDatabase } from '../services/database/testHelpers';
@@ -15,6 +17,9 @@ import {
     getLearnedBoilerplateHashes,
     getLearnedCleanerProfile,
     recordCleanerObservations,
+    addUserCleanerPattern,
+    removeUserCleanerPattern,
+    listUserCleanerPatterns,
     clearLearnedBoilerplateCache,
 } from '../services/database/repositories/boilerplateRepository';
 import { createEmptyCleanerObservation } from './articleCleaner';
@@ -572,5 +577,67 @@ describe('articleCleaner advanced intelligence (prose island, inline surgery, de
         await recordCleanerObservations('fast-portal', 'art-A', { bodyMediaUrls: [banner] });
         profile = await getLearnedCleanerProfile('fast-portal');
         expect(profile.learnedMediaUrls.has(banner)).toBe(false);
+    });
+
+    it('decodes stray double-encoded HTML entities like &rsquo; without decoding < or >', () => {
+        expect(decodeStrayHtmlEntities('এসেছি।&rsquo; তিনি বলেন &mdash; &ldquo;ভালো&rdquo;')).toBe(
+            'এসেছি।’ তিনি বলেন — “ভালো”'
+        );
+        expect(decodeStrayHtmlEntities('It&#39;s &#x2019;ok&nbsp;now')).toBe("It's ’ok now");
+        expect(decodeStrayHtmlEntities('&lt;script&gt;alert(1)&lt;/script&gt;')).toBe(
+            '&lt;script&gt;alert(1)&lt;/script&gt;'
+        );
+
+        const html = '<article><p>আমরা এখানে এসেছি।&amp;rsquo; এরপর তিনি কথা বলেন।</p></article>';
+        const cleaned = cleanArticleDom(html);
+        expect(cleaned).not.toContain('&rsquo;');
+        expect(cleaned).toContain('এসেছি।’');
+    });
+
+    it('persists user-added cleaner patterns (source-specific and global) and applies them with safe word boundaries', async () => {
+        await setupTestDatabase();
+        clearLearnedBoilerplateCache();
+
+        const addedSource = await addUserCleanerPattern('prothomalo', 'এক্সক্লুসিভ-ট্যাগ');
+        expect(addedSource.ok).toBe(true);
+
+        const addedGlobal = await addUserCleanerPattern('prothomalo', 'ad', { global: true });
+        expect(addedGlobal.ok).toBe(true);
+
+        const listed = await listUserCleanerPatterns('prothomalo');
+        expect(listed.map((r) => r.patternValue)).toEqual(
+            expect.arrayContaining(['এক্সক্লুসিভ-ট্যাগ', 'ad'])
+        );
+
+        const prothomProfile = await getLearnedCleanerProfile('prothomalo');
+        expect(prothomProfile.userNoisePatterns.has('এক্সক্লুসিভ-ট্যাগ')).toBe(true);
+        expect(prothomProfile.userNoisePatterns.has('ad')).toBe(true);
+
+        // Other source inherits global pattern but not prothomalo-specific pattern
+        const otherProfile = await getLearnedCleanerProfile('jugantor');
+        expect(otherProfile.userNoisePatterns.has('এক্সক্লুসিভ-ট্যাগ')).toBe(false);
+        expect(otherProfile.userNoisePatterns.has('ad')).toBe(true);
+
+        // Boundary safety: 'ad' must not corrupt 'leader' or 'read'
+        expect(stripUserNoiseFromString('The leader read an ad today.', prothomProfile.userNoisePatterns)).toBe(
+            'The leader read an today.'
+        );
+
+        // Full DOM clean removes both inline and standalone user patterns
+        const html = `
+            <article>
+                <p>এক্সক্লুসিভ-ট্যাগ</p>
+                <p>রাজধানীতে নতুন মেট্রোরেল স্টেশন চালু হয়েছে। এক্সক্লুসিভ-ট্যাগ যাত্রীদের ভোগান্তি কমেছে।</p>
+            </article>
+        `;
+        const cleaned = cleanArticleDom(html, { learnedProfile: prothomProfile });
+        expect(cleaned).toContain('রাজধানীতে নতুন মেট্রোরেল স্টেশন চালু হয়েছে।');
+        expect(cleaned).toContain('যাত্রীদের ভোগান্তি কমেছে।');
+        expect(cleaned).not.toContain('এক্সক্লুসিভ-ট্যাগ');
+
+        // Undo / remove restores it
+        await removeUserCleanerPattern('prothomalo', 'এক্সক্লুসিভ-ট্যাগ');
+        const afterUndo = await getLearnedCleanerProfile('prothomalo');
+        expect(afterUndo.userNoisePatterns.has('এক্সক্লুসিভ-ট্যাগ')).toBe(false);
     });
 });

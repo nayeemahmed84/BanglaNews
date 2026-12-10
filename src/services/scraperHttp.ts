@@ -244,14 +244,67 @@ export const createLinkedController = (
 };
 
 // Detect bot challenges, CAPTCHA gates, proxy error pages, and empty shells
-const BLOCKED_PAGE_PATTERNS = [
-    /<title[^>]*>\s*(just a moment|attention required|access denied|403 forbidden|404 not found|502 bad gateway|503 service|error \d{3})/i,
+const CHALLENGE_PAGE_PATTERNS = [
+    /<title[^>]*>\s*(just a moment|attention required|checking your browser|ddos-guard|verify you are human)/i,
     /cf-browser-verification|challenge-platform|__cf_chl_opt|turnstile\/v0\/api\.js/i,
     /checking your browser before accessing/i,
+    /performing security verification/i,
     /enable javascript and cookies to continue/i,
     /please verify you are a human|captcha-delivery|g-recaptcha/i,
     /ray id:\s*[a-f0-9]+/i,
 ];
+
+const BLOCKED_PAGE_PATTERNS = [
+    /<title[^>]*>\s*(just a moment|attention required|access denied|403 forbidden|404 not found|502 bad gateway|503 service|error \d{3})/i,
+    ...CHALLENGE_PAGE_PATTERNS,
+];
+
+// Track hostnames that recently returned a Cloudflare/bot challenge so the UI
+// can offer a one-click interactive verification window on Tauri desktop.
+const CHALLENGE_HOST_TTL_MS = 10 * 60 * 1000;
+const challengeDetectedHosts = new Map<string, number>();
+
+export const markHostChallengeDetected = (urlOrHost: string | null | undefined, now = Date.now()): void => {
+    if (!urlOrHost) return;
+    const host = urlOrHost.includes('://')
+        ? getHostKey(urlOrHost)
+        : urlOrHost.replace(/^www\./i, '').trim().toLowerCase();
+    if (!host || host === 'unknown') return;
+    challengeDetectedHosts.set(host, now);
+};
+
+export const clearHostChallengeDetected = (urlOrHost: string | null | undefined): void => {
+    if (!urlOrHost) return;
+    const host = urlOrHost.includes('://')
+        ? getHostKey(urlOrHost)
+        : urlOrHost.replace(/^www\./i, '').trim().toLowerCase();
+    if (!host || host === 'unknown') return;
+    challengeDetectedHosts.delete(host);
+};
+
+export const wasHostChallengeDetected = (urlOrHost: string | null | undefined, now = Date.now()): boolean => {
+    if (!urlOrHost) return false;
+    const host = urlOrHost.includes('://')
+        ? getHostKey(urlOrHost)
+        : urlOrHost.replace(/^www\./i, '').trim().toLowerCase();
+    if (!host || host === 'unknown') return false;
+    const ts = challengeDetectedHosts.get(host);
+    if (!ts) return false;
+    if (now - ts > CHALLENGE_HOST_TTL_MS) {
+        challengeDetectedHosts.delete(host);
+        return false;
+    }
+    return true;
+};
+
+export const isChallengeHtml = (text: string | null | undefined): boolean => {
+    if (!text || typeof text !== 'string') return false;
+    const trimmed = text.trim();
+    if (trimmed.length < 40) return false;
+    const headSample = trimmed.slice(0, 6000);
+    const looksLikeChallenge = CHALLENGE_PAGE_PATTERNS.some((pattern) => pattern.test(headSample));
+    return looksLikeChallenge && trimmed.length < 30000;
+};
 
 export const isBlockedOrErrorHtml = (text: string | null | undefined): boolean => {
     if (!text || typeof text !== 'string') return true;
@@ -389,6 +442,7 @@ const fetchDirectTauri = async (
             if (response.ok) {
                 const text = await decodeResponseText(response);
                 if (!validate || validate(text)) {
+                    clearHostChallengeDetected(url);
                     return {
                         text,
                         notModified: false,
@@ -397,9 +451,31 @@ const fetchDirectTauri = async (
                         finalUrl: resolvedFinalUrl,
                     };
                 }
+                if (isChallengeHtml(text)) {
+                    markHostChallengeDetected(url);
+                }
                 // Blocked/invalid content on first attempt -> retry with rotated UA
-            } else if (!RETRYABLE_STATUSES.has(response.status) && response.status !== 403) {
-                return null;
+            } else {
+                const cfMitigated = (response.headers?.get?.('cf-mitigated') || '').toLowerCase();
+                const serverHeader = (response.headers?.get?.('server') || '').toLowerCase();
+                if (
+                    cfMitigated.includes('challenge') ||
+                    ((response.status === 403 || response.status === 503) && serverHeader.includes('cloudflare'))
+                ) {
+                    markHostChallengeDetected(url);
+                } else if (response.status === 403 || response.status === 503) {
+                    try {
+                        const errBody = await decodeResponseText(response);
+                        if (isChallengeHtml(errBody)) {
+                            markHostChallengeDetected(url);
+                        }
+                    } catch {
+                        // ignore body read error
+                    }
+                }
+                if (!RETRYABLE_STATUSES.has(response.status) && response.status !== 403) {
+                    return null;
+                }
             }
         } catch {
             if (signal?.aborted) throw createAbortError();

@@ -64,6 +64,7 @@ pub fn run() {
             updater::check_for_updates,
             updater::apply_update_now,
             webview_scraper::scrape_rendered_html,
+            webview_scraper::verify_and_scrape_html,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

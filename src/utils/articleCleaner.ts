@@ -104,6 +104,7 @@ export interface LearnedCleanerProfile {
     learnedMediaUrls: Set<string>;
     learnedPrefixes: Set<string>;
     learnedSuffixes: Set<string>;
+    userNoisePatterns: Set<string>;
 }
 
 export interface CleanerObservation {
@@ -121,6 +122,7 @@ export const createEmptyLearnedProfile = (): LearnedCleanerProfile => ({
     learnedMediaUrls: new Set(),
     learnedPrefixes: new Set(),
     learnedSuffixes: new Set(),
+    userNoisePatterns: new Set(),
 });
 
 export const createEmptyCleanerObservation = (): CleanerObservation => ({
@@ -329,6 +331,7 @@ export interface ClassifyTextBlockOptions {
     linkRatio?: number;
     learnedHashes?: Set<string> | null;
     dominantScript?: 'bangla' | 'english' | null;
+    userNoisePatterns?: Set<string> | null;
 }
 
 export interface TextBlockClassification {
@@ -1001,8 +1004,210 @@ const CITY_DATELINE_REGEX = new RegExp(
     'i'
 );
 
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+    rsquo: '’',
+    lsquo: '‘',
+    rdquo: '”',
+    ldquo: '“',
+    mdash: '—',
+    ndash: '–',
+    hellip: '…',
+    nbsp: ' ',
+    amp: '&',
+    quot: '"',
+    apos: "'",
+    laquo: '«',
+    raquo: '»',
+    lsaquo: '‹',
+    rsaquo: '›',
+    bull: '•',
+    middot: '·',
+    copy: '©',
+    reg: '®',
+    trade: '™',
+    times: '×',
+    divide: '÷',
+    plusmn: '±',
+    deg: '°',
+    zwj: '',
+    zwnj: '',
+    shy: '',
+};
+
+/**
+ * Safely decodes stray double-encoded HTML entities (e.g. `&rsquo;`, `&nbsp;`, `&#39;`, `&#x2019;`)
+ * that occasionally leak into scraped article text nodes. Intentionally excludes `<` and `>`
+ * so decoded text can never introduce HTML markup.
+ */
+export const decodeStrayHtmlEntities = (rawText: string): string => {
+    if (!rawText?.includes('&')) return rawText;
+    return rawText
+        .replace(/&([a-zA-Z]{2,10});/g, (match, name: string) => {
+            const key = name.toLowerCase();
+            return Object.hasOwn(NAMED_HTML_ENTITIES, key)
+                ? NAMED_HTML_ENTITIES[key]
+                : match;
+        })
+        .replace(/&#(\d{2,7});/g, (match, numStr: string) => {
+            const cp = Number.parseInt(numStr, 10);
+            if (!Number.isFinite(cp) || cp < 32 || cp === 60 || cp === 62 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+                return match;
+            }
+            return cp === 160 ? ' ' : String.fromCodePoint(cp);
+        })
+        .replace(/&#x([0-9a-fA-F]{2,6});/g, (match, hexStr: string) => {
+            const cp = Number.parseInt(hexStr, 16);
+            if (!Number.isFinite(cp) || cp < 32 || cp === 60 || cp === 62 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+                return match;
+            }
+            return cp === 160 ? ' ' : String.fromCodePoint(cp);
+        });
+};
+
+const escapeRegexLiteral = (str: string): string =>
+    str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const buildUserNoiseRegex = (pattern: string): RegExp | null => {
+    const clean = normalizeBanglaText(pattern);
+    if (!clean) return null;
+    const escaped = escapeRegexLiteral(clean).replace(/\s+/g, '\\s+');
+    let prefix = '';
+    let suffix = '';
+
+    if (/^[a-zA-Z0-9]/.test(clean)) {
+        prefix = '(?<![a-zA-Z0-9])';
+    } else if (/^[\u0980-\u09FF]/.test(clean)) {
+        prefix = '(?<![\\u0980-\\u09FF])';
+    }
+
+    if (/[a-zA-Z0-9]$/.test(clean)) {
+        suffix = '(?![a-zA-Z0-9])';
+    } else if (/[\u0980-\u09FF]$/.test(clean)) {
+        suffix = '(?![\\u0980-\\u09FF])';
+    }
+
+    try {
+        return new RegExp(`${prefix}${escaped}${suffix}`, 'gi');
+    } catch {
+        return new RegExp(escaped, 'gi');
+    }
+};
+
+/**
+ * Strips user-defined noise words, letters, entities, or phrases from a plain string.
+ */
+export const stripUserNoiseFromString = (
+    rawText: string,
+    userNoisePatterns: Set<string> | readonly string[] | null | undefined
+): string => {
+    if (!rawText || !userNoisePatterns) return rawText;
+    const list = Array.isArray(userNoisePatterns)
+        ? userNoisePatterns
+        : Array.from(userNoisePatterns);
+    if (list.length === 0) return rawText;
+
+    const sorted = list
+        .map((p) => normalizeBanglaText(p))
+        .filter(Boolean)
+        .sort((a, b) => b.length - a.length);
+
+    let out = rawText;
+    let changed = false;
+    for (const pat of sorted) {
+        const rx = buildUserNoiseRegex(pat);
+        if (!rx) continue;
+        const next = out.replace(rx, '');
+        if (next !== out) {
+            out = next;
+            changed = true;
+        }
+    }
+
+    if (!changed) return rawText;
+    return out
+        .replace(/ {2,}/g, ' ')
+        .replace(/\s+([।,;?!])/g, '$1');
+};
+
+/**
+ * Strips user-added cleaner database patterns from an article DOM root:
+ * 1. Removes whole leaf blocks that match a user pattern verbatim.
+ * 2. Surgically strips inline occurrences from text nodes (with script-aware word boundaries
+ *    for alphanumeric/Bangla tokens so real words are never corrupted).
+ * 3. Cleans up any elements left empty after stripping.
+ */
+export const stripUserNoisePatternsFromRoot = (
+    root: Element | null | undefined,
+    userNoisePatterns: Set<string> | null | undefined
+): void => {
+    if (!root || !userNoisePatterns || userNoisePatterns.size === 0) return;
+
+    const sorted = Array.from(userNoisePatterns)
+        .map((p) => normalizeBanglaText(p))
+        .filter(Boolean)
+        .sort((a, b) => b.length - a.length);
+    if (sorted.length === 0) return;
+
+    const exactLowerSet = new Set(sorted.map((p) => p.toLowerCase()));
+
+    // 1. Whole-block exact match removal
+    const candidates = Array.from(
+        root.querySelectorAll('p, div, li, blockquote, span, figcaption, h1, h2, h3, h4, h5, h6, address, footer, aside')
+    );
+    for (const el of candidates) {
+        if (!root.contains(el)) continue;
+        if (el.querySelector('img, video, audio, table, figure')) continue;
+        const text = normalizeBanglaText(el.textContent);
+        if (text && exactLowerSet.has(text.toLowerCase())) {
+            let parent = el.parentElement;
+            el.remove();
+            while (parent && parent !== root) {
+                if (
+                    !normalizeBanglaText(parent.textContent) &&
+                    !parent.querySelector('img, video, audio, table, figure')
+                ) {
+                    const next = parent.parentElement;
+                    parent.remove();
+                    parent = next;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Inline text-node stripping
+    const doc = root.ownerDocument;
+    if (!doc || typeof doc.createTreeWalker !== 'function') return;
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const textNodes: Text[] = [];
+    let current = walker.nextNode();
+    while (current) {
+        textNodes.push(current as Text);
+        current = walker.nextNode();
+    }
+
+    for (const node of textNodes) {
+        const raw = node.textContent || '';
+        if (!raw.trim()) continue;
+        const cleaned = stripUserNoiseFromString(raw, sorted);
+        if (cleaned !== raw) {
+            node.textContent = cleaned;
+        }
+    }
+
+    // 3. Remove any elements left completely empty
+    Array.from(root.querySelectorAll('p, div, span, strong, b, em, i, li, blockquote')).forEach((el) => {
+        if (!root.contains(el)) return;
+        if (!normalizeBanglaText(el.textContent) && !el.querySelector('img, video, audio, table, figure, br')) {
+            el.remove();
+        }
+    });
+};
+
 /**
  * Polishes common Bangla/English scraped punctuation spacing issues on a single text node:
+ * - Decodes stray double-encoded HTML entities (e.g. `&rsquo;`, `&nbsp;`, `&#39;`)
  * - Removes stray spaces before Bangla dari (।), comma, semicolon, ? and !
  * - Inserts a missing space after Bangla dari (।) when glued to the next letter
  * - Collapses non-breaking spaces / repeated whitespace
@@ -1011,7 +1216,7 @@ export const polishInlinePunctuation = (rawText: string): string => {
     if (!rawText) return rawText;
     const hasLeadingSpace = /^\s/.test(rawText);
     const hasTrailingSpace = /\s$/.test(rawText);
-    let cleaned = rawText
+    let cleaned = decodeStrayHtmlEntities(rawText)
         .replace(/\u00A0/g, ' ')
         // Stray space before Bangla dari, comma, semicolon, question/exclamation mark
         .replace(/\s+([।,;?!])/g, '$1')
@@ -1387,9 +1592,15 @@ export const formatPlainTextForReadability = (
 ): string[] => {
     if (!text) return [];
 
+    const { userNoisePatterns = null } = options;
     const rawBlocks = String(text)
         .split(/\n+/)
-        .map((b) => normalizeBanglaText(b))
+        .map((b) => {
+            const stripped = userNoisePatterns && userNoisePatterns.size > 0
+                ? stripUserNoiseFromString(b, userNoisePatterns)
+                : b;
+            return normalizeBanglaText(decodeStrayHtmlEntities(stripped));
+        })
         .filter(Boolean);
 
     const filteredBlocks = rawBlocks.filter((block, idx) => {
