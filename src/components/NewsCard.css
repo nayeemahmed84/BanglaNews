@@ -326,15 +326,28 @@
 
 .card-summary {
     font-size: 0.85rem;
-    line-height: 1.5;
+    line-height: 1.55;
     color: var(--text-muted);
     margin-top: 0.5rem;
     display: -webkit-box;
-    -webkit-line-clamp: 3;
-    line-clamp: 3;
+    -webkit-line-clamp: 4;
+    line-clamp: 4;
     -webkit-box-orient: vertical;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+.card-summary--ai {
+    color: var(--text-secondary, var(--text-muted));
+}
+
+.card-summary-ai-icon {
+    display: inline-block;
+    vertical-align: -1.5px;
+    margin-right: 5px;
+    color: var(--primary);
+    opacity: 0.82;
+    flex-shrink: 0;
 }
 
 /* Read state: de-emphasize already-read articles (matches .story-cluster.all-read) */

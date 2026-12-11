@@ -909,40 +909,6 @@
     background: rgba(var(--primary-rgb, 59, 130, 246), 0.24);
 }
 
-.modal-ai-notice,
-.modal-translation-banner {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 8px 12px;
-    margin: 0 0 12px;
-    border-radius: 10px;
-    font-size: 0.82rem;
-    background: rgba(var(--primary-rgb, 0, 106, 78), 0.08);
-    border: 1px solid rgba(var(--primary-rgb, 0, 106, 78), 0.25);
-    color: var(--text-main);
-}
-
-.modal-translation-banner span {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-weight: 600;
-    color: var(--primary, #006a4e);
-}
-
-.modal-translation-toggle {
-    border: 1px solid rgba(var(--primary-rgb, 0, 106, 78), 0.35);
-    background: transparent;
-    color: var(--primary, #006a4e);
-    border-radius: 999px;
-    padding: 3px 10px;
-    font-size: 0.76rem;
-    font-weight: 700;
-    cursor: pointer;
-}
-
 .modal-ai-notice-close {
     border: none;
     background: transparent;

@@ -1,10 +1,18 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Clock, Bookmark, TrendingUp, RotateCcw, Check, AlertTriangle } from 'lucide-react';
+import { Clock, Bookmark, TrendingUp, RotateCcw, Check, AlertTriangle, Sparkles } from 'lucide-react';
 import { estimateReadingTime } from '../utils/readingTime';
 import { formatPublicationDate } from '../utils/dateUtils';
 import { analyzeArticleIntelligence } from '../utils/feedIntelligence';
-import { getCachedLocalAiConfig } from '../services/localAi/config';
 import {
+    getCachedLocalAiConfig,
+    hasConfiguredLocalLlm,
+    subscribeLocalAiConfig,
+    type LocalAiConfig,
+} from '../services/localAi/config';
+import { summarizeWholeArticleLocally } from '../services/localAi/aiFeatures';
+import { getArticleById } from '../services/database/repositories/articlesRepository';
+import {
+    getCachedFullArticleSummary,
     requestArticleSummary,
     requestFullArticleSummary,
     subscribeArticleSummary,
@@ -28,19 +36,22 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
     const { title, pubDate, isDateUnknown, image, source, sourceColor, category, isNew, isCached, sentiment, content } = news;
     const articleKey = String(news.id || news.link || '');
     const [lazySummary, setLazySummary] = useState('');
-    const [fullSummary, setFullSummary] = useState('');
+    const [fullSummary, setFullSummary] = useState(() => getCachedFullArticleSummary(articleKey));
     const [backfilledDate, setBackfilledDate] = useState<string | null>(null);
+    const [aiConfig, setAiConfig] = useState<LocalAiConfig>(() => getCachedLocalAiConfig());
     const cardRef = useRef<HTMLElement>(null);
     const readTime = estimateReadingTime(content || title);
     const intelligence = useMemo(
         () => analyzeArticleIntelligence(news),
         [news]
     );
-    const showAiBadges = getCachedLocalAiConfig().showFeedIntelligenceBadges;
+    const showAiBadges = aiConfig.showFeedIntelligenceBadges;
+
+    useEffect(() => subscribeLocalAiConfig(setAiConfig), []);
 
     // 1. Immediate local summary from available RSS text (instant, sentence-bounded)
     useEffect(() => {
-        setFullSummary('');
+        setFullSummary(getCachedFullArticleSummary(articleKey));
         setBackfilledDate(null);
         if (news.summary) return undefined;
         let cancelled = false;
@@ -56,9 +67,9 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
         return () => {
             cancelled = true;
         };
-    }, [news]);
+    }, [articleKey, news]);
 
-    // 2. Live sync: if NewsModal or background scraper finishes a whole-article summary or backfills date, upgrade immediately
+    // 2. Live sync: if NewsModal, AI Q&A, ShareCard, or background scraper finishes a whole-article summary or backfills date, upgrade immediately
     useEffect(() => {
         if (!articleKey) return undefined;
         const unsubSummary = subscribeArticleSummary(articleKey, (updated) => {
@@ -73,30 +84,105 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
         };
     }, [articleKey]);
 
-    // 3. Viewport lazy-upgrade: when the card scrolls into view, fetch/reuse full article & summarize
+    // 3. Viewport lazy-upgrade: when the card scrolls into view, fetch/reuse full article & summarize,
+    //    plus optionally run a serial Local LLM enhancement (aborted cleanly if user scrolls past)
     useEffect(() => {
         const el = cardRef.current;
         if (!el || !articleKey || typeof IntersectionObserver === 'undefined') return undefined;
 
         let cancelled = false;
-        const controller = new AbortController();
-        let triggered = false;
+        const scrapeController = new AbortController();
+        let llmController: AbortController | null = null;
+        let scrapeTriggered = false;
+        let llmCompleted = false;
+
+        const maybeRunLocalLlmUpgrade = async (signal: AbortSignal) => {
+            if (
+                cancelled ||
+                signal.aborted ||
+                llmCompleted ||
+                !aiConfig.autoLocalLlmCardSummaries ||
+                !hasConfiguredLocalLlm(aiConfig)
+            ) {
+                return;
+            }
+            let body = news.contentHtml || news.content || '';
+            if (body.length < 300 && news.id) {
+                try {
+                    const cachedArt = await getArticleById(news.id);
+                    const cachedBody = cachedArt?.contentHtml || cachedArt?.content || '';
+                    if (cachedBody.length > body.length) {
+                        body = cachedBody;
+                    }
+                } catch {
+                    // Best-effort lookup
+                }
+            }
+            if (cancelled || signal.aborted || body.length < 120) return;
+
+            const result = await summarizeWholeArticleLocally(
+                {
+                    id: articleKey,
+                    link: news.link,
+                    title: news.title,
+                    content: body,
+                    summary: news.summary,
+                    source: news.source,
+                },
+                {
+                    preset: 'card',
+                    allowLocalLlm: true,
+                    signal,
+                }
+            );
+            if (!cancelled && !signal.aborted && result.summary) {
+                setFullSummary(result.summary);
+                if (result.isLlm) {
+                    llmCompleted = true;
+                }
+            }
+        };
 
         const observer = new IntersectionObserver(
             (entries) => {
-                if (triggered || cancelled) return;
-                if (entries.some((entry) => entry.isIntersecting)) {
-                    triggered = true;
-                    observer.disconnect();
-                    requestFullArticleSummary(news, { signal: controller.signal })
+                if (cancelled) return;
+                const isVisible = entries.some((entry) => entry.isIntersecting);
+
+                if (!isVisible) {
+                    // Cancel pending queued Local LLM job if card scrolls out of viewport
+                    if (llmController && !llmCompleted) {
+                        llmController.abort();
+                        llmController = null;
+                    }
+                    return;
+                }
+
+                if (!scrapeTriggered) {
+                    scrapeTriggered = true;
+                    requestFullArticleSummary(news, { signal: scrapeController.signal })
                         .then((summary) => {
-                            if (!cancelled && summary) {
+                            if (cancelled) return;
+                            if (summary) {
                                 setFullSummary(summary);
+                            }
+                            if (aiConfig.autoLocalLlmCardSummaries && hasConfiguredLocalLlm(aiConfig)) {
+                                llmController = new AbortController();
+                                void maybeRunLocalLlmUpgrade(llmController.signal);
+                            } else {
+                                observer.disconnect();
                             }
                         })
                         .catch(() => {
                             // Background upgrade is best-effort
                         });
+                } else if (
+                    !llmCompleted &&
+                    !llmController &&
+                    aiConfig.autoLocalLlmCardSummaries &&
+                    hasConfiguredLocalLlm(aiConfig)
+                ) {
+                    llmController = new AbortController();
+                    void maybeRunLocalLlmUpgrade(llmController.signal);
                 }
             },
             { rootMargin: '150px 0px' }
@@ -106,12 +192,14 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
 
         return () => {
             cancelled = true;
-            controller.abort();
+            scrapeController.abort();
+            llmController?.abort();
             observer.disconnect();
         };
-    }, [articleKey, news]);
+    }, [articleKey, news, aiConfig.autoLocalLlmCardSummaries, aiConfig.enabled, aiConfig.chatModel, aiConfig.localProvider]);
 
     const displaySummary = fullSummary || news.summary || lazySummary;
+    const isWholeArticleSummary = Boolean(fullSummary);
 
     const sentimentEmojis: Record<string, string> = {
         positive: '😊',
@@ -264,7 +352,17 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
                 </div>
 
                 <h3 className="card-title">{title}</h3>
-                {displaySummary && <p className="card-summary">{displaySummary}</p>}
+                {displaySummary && (
+                    <p
+                        className={`card-summary ${isWholeArticleSummary ? 'card-summary--ai' : ''}`}
+                        title={isWholeArticleSummary ? 'সম্পূর্ণ সংবাদের লোকাল AI সারাংশ' : undefined}
+                    >
+                        {isWholeArticleSummary && (
+                            <Sparkles size={12} className="card-summary-ai-icon" aria-hidden="true" />
+                        )}
+                        {displaySummary}
+                    </p>
+                )}
             </div>
             </button>
         </article>

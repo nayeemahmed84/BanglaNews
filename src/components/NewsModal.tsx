@@ -1,12 +1,9 @@
 import React, { useState, useEffect, useMemo, useRef, lazy } from 'react';
-import { X, ExternalLink, Clock, Link2, Check, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff, ShieldCheck, Copy, Eraser, Globe, Undo2, Languages, Sparkles, Send } from 'lucide-react';
+import { X, ExternalLink, Clock, Link2, Check, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff, ShieldCheck, Copy, Eraser, Globe, Undo2, Sparkles, Send } from 'lucide-react';
 import {
     askArticleQuestion,
-    translateArticleLocally,
     type ArticleQaResponse,
-    type TranslatedArticlePayload,
 } from '../services/localAi/aiFeatures';
-import { detectTextLanguage } from '../services/localAi/generativeEngine';
 import { scrapeArticle, scrapeArticleWithVerification, cleanArticleDom, isFooterOrBoilerplate, isBodyRelevantToTitle } from '../services/articleScraper';
 import { wasHostChallengeDetected } from '../services/scraperHttp';
 import { isTauriDesktop } from '../services/webviewScraper';
@@ -108,10 +105,6 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     const [savedOffline, setSavedOffline] = useState(false);
     const [showRevisions, setShowRevisions] = useState(false);
     const [linkCopied, setLinkCopied] = useState(false);
-    const [translation, setTranslation] = useState<TranslatedArticlePayload | null>(null);
-    const [showTranslated, setShowTranslated] = useState(false);
-    const [translating, setTranslating] = useState(false);
-    const [translationError, setTranslationError] = useState<string | null>(null);
     const [showAiQa, setShowAiQa] = useState(false);
     const [qaInput, setQaInput] = useState('');
     const [qaExcerpt, setQaExcerpt] = useState<string | null>(null);
@@ -133,10 +126,6 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
     // Check offline status on mount & reset per-article AI state
     useEffect(() => {
-        setTranslation(null);
-        setShowTranslated(false);
-        setTranslating(false);
-        setTranslationError(null);
         setShowAiQa(false);
         setQaInput('');
         setQaExcerpt(null);
@@ -797,40 +786,6 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         [currentRevisionSource]
     );
 
-    const articleLang = useMemo(
-        () => detectTextLanguage(`${news.title || ''} ${(fullContent || news.content || '').slice(0, 250)}`),
-        [news.title, fullContent, news.content]
-    );
-
-    const handleToggleTranslate = async () => {
-        if (showTranslated) {
-            setShowTranslated(false);
-            return;
-        }
-        if (translation) {
-            setShowTranslated(true);
-            return;
-        }
-        if (translating) return;
-        setTranslating(true);
-        setTranslationError(null);
-        try {
-            const targetLang: 'bn' | 'en' = articleLang === 'en' ? 'bn' : 'en';
-            const bodySource = fullContent || news.content || news.shortContent || '';
-            const res = await translateArticleLocally(news.id || news.link, news.title || '', bodySource, targetLang);
-            if ('error' in res) {
-                setTranslationError(res.error);
-            } else {
-                setTranslation(res);
-                setShowTranslated(true);
-            }
-        } catch {
-            setTranslationError('অনুবাদ করতে সমস্যা হয়েছে।');
-        } finally {
-            setTranslating(false);
-        }
-    };
-
     const handleAskArticle = async (questionText: string, excerptOverride?: string) => {
         const q = questionText.trim();
         if (!q || qaLoading) return;
@@ -840,7 +795,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         try {
             const bodySource = fullContent || news.content || news.shortContent || news.summary || '';
             const response = await askArticleQuestion(
-                { id: news.id, title: news.title || '', content: bodySource, source: news.source },
+                { id: news.id || news.link, title: news.title || '', content: bodySource, source: news.source },
                 q,
                 excerptToUse
             );
@@ -968,40 +923,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                             })()}
                         </div>
 
-                        <h2 className="modal-title">
-                            {showTranslated && translation ? translation.translatedTitle : title}
-                        </h2>
-
-                        {translationError && (
-                            <div className="modal-ai-notice" role="status">
-                                <Languages size={15} />
-                                <span>{translationError}</span>
-                                <button
-                                    type="button"
-                                    className="modal-ai-notice-close"
-                                    onClick={() => setTranslationError(null)}
-                                    aria-label="বার্তা বন্ধ করুন"
-                                >
-                                    <X size={14} />
-                                </button>
-                            </div>
-                        )}
-
-                        {showTranslated && translation && (
-                            <div className="modal-translation-banner" role="status">
-                                <span>
-                                    <Languages size={14} />{' '}
-                                    {translation.targetLang === 'bn' ? 'বাংলায় অনূদিত' : 'Translated to English'} · {translation.provider}
-                                </span>
-                                <button
-                                    type="button"
-                                    className="modal-translation-toggle"
-                                    onClick={() => setShowTranslated(false)}
-                                >
-                                    মূল লেখা দেখুন
-                                </button>
-                            </div>
-                        )}
+                        <h2 className="modal-title">{title}</h2>
 
                         {!loading &&
                             isTauriDesktop() &&
@@ -1063,11 +985,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                                         style={{ fontSize: `${fontSize}px` }}
                                         onContextMenu={handleArticleContextMenu}
                                     >
-                                        {showTranslated && translation ? (
-                                            translation.translatedParagraphs.map((paragraph, index) => (
-                                                <p key={`tr-${index}`}>{paragraph}</p>
-                                            ))
-                                        ) : displayContentHtml ? (
+                                        {displayContentHtml ? (
                                             sanitizedMainResult.ok && sanitizedMainResult.html ? (
                                                 <div dangerouslySetInnerHTML={{ __html: sanitizedMainResult.html }} />
                                             ) : !sanitizedMainResult.ok ? (
@@ -1207,25 +1125,6 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                         )}
 
                         <div className="modal-actions">
-                            <button
-                                type="button"
-                                className={`modal-action-btn ${showTranslated ? 'is-bookmarked' : ''}`}
-                                onClick={handleToggleTranslate}
-                                disabled={translating}
-                                title={articleLang === 'en' ? 'বাংলায় অনুবাদ করুন' : 'ইংরেজিতে অনুবাদ করুন'}
-                            >
-                                {translating ? <Loader size={16} className="spin" /> : <Languages size={16} strokeWidth={2} />}
-                                <span>
-                                    {translating
-                                        ? 'অনুবাদ হচ্ছে...'
-                                        : showTranslated
-                                          ? 'মূল লেখা'
-                                          : articleLang === 'en'
-                                            ? 'বাংলায় অনুবাদ'
-                                            : 'অনুবাদ (EN)'}
-                                </span>
-                            </button>
-
                             <button
                                 type="button"
                                 className={`modal-action-btn ${showAiQa ? 'is-bookmarked' : ''}`}

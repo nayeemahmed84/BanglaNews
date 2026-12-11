@@ -248,10 +248,10 @@ export const MAX_SUMMARY_INPUT_CHARS = 8000;
 export const MAX_SUMMARY_SENTENCES = 30;
 export const SUMMARY_CONCURRENCY_LIMIT = 2;
 export const FULL_SUMMARY_MIN_CONTENT_CHARS = 380;
-export const MAX_CARD_SUMMARY_CHARS = 215;
-export const HARD_MAX_CARD_SUMMARY_CHARS = 240;
+export const MAX_CARD_SUMMARY_CHARS = 300;
+export const HARD_MAX_CARD_SUMMARY_CHARS = 340;
 export const BACKGROUND_SCRAPE_CONCURRENCY = 2;
-const SUMMARY_ALGO_VERSION = 'v2';
+const SUMMARY_ALGO_VERSION = 'v3';
 
 const summaryCache = new Map<string, string>();
 const summaryCacheTimestamps = new Map<string, number>();
@@ -371,6 +371,42 @@ const setFullCachedSummary = (articleId: string, value: string): void => {
     }
     fullSummaryCache.set(articleId, value);
     fullSummaryCacheTimestamps.set(articleId, Date.now());
+};
+
+export const getCachedFullArticleSummary = (articleId: string | null | undefined): string => {
+    if (!articleId) return '';
+    return fullSummaryCache.get(String(articleId)) ?? '';
+};
+
+/**
+ * Publishes an externally generated whole-article summary (e.g. from Local LLM or NewsModal AI Q&A)
+ * into the in-memory cache, persistent SQLite `summary_cache`, and live NewsCard/ShareCard subscribers.
+ */
+export const publishFullArticleSummary = async (
+    articleId: string | null | undefined,
+    summary: string | null | undefined,
+    options: { contentHash?: string; persist?: boolean } = {}
+): Promise<string> => {
+    const id = String(articleId || '').trim();
+    const normalized = typeof summary === 'string' ? summary.trim() : '';
+    if (!id || normalized.length < 20) return '';
+
+    setFullCachedSummary(id, normalized);
+    notifyArticleSummary(id, normalized);
+
+    if (options.persist !== false) {
+        try {
+            await saveFullSummaryToDb({
+                articleId: id,
+                contentHash: options.contentHash || '',
+                summary: normalized,
+            });
+        } catch {
+            // Non-fatal persistence error
+        }
+    }
+
+    return normalized;
 };
 
 export const subscribeArticleSummary = (
@@ -611,7 +647,9 @@ export function generateExtractiveSummary(
 ): string {
     if (!content || typeof content !== 'string') return '';
     const maxChars = options.maxChars ?? MAX_CARD_SUMMARY_CHARS;
-    const hardLimit = Math.max(maxChars, HARD_MAX_CARD_SUMMARY_CHARS);
+    const hardLimit = options.maxChars !== undefined
+        ? Math.max(maxChars, Math.round(maxChars * 1.15))
+        : Math.max(maxChars, HARD_MAX_CARD_SUMMARY_CHARS);
     const maxSelectedSentences = options.maxSentences ?? 3;
 
     const normalized = polishInlinePunctuation(
@@ -1281,12 +1319,12 @@ export function requestFullArticleSummary(
                                     : null;
                             const backfilledPubDate = parsedPublishedDate ? parsedPublishedDate.toISOString() : null;
 
-                            // Persist scraped full content (and backfilled date) so opening NewsModal later is instant (0ms)
+                            // Persist scraped full content (and backfilled date) so opening NewsModal / ShareCard immediately sees full text
                             if (article.id) {
                                 const sanitized = scraped.contentHtml
                                     ? sanitizeArticleHtmlResult(scraped.contentHtml)
                                     : null;
-                                updateArticleFullContent(article.id, {
+                                await updateArticleFullContent(article.id, {
                                     content: scraped.content || fullText,
                                     contentHtml: sanitized?.ok ? sanitized.html : null,
                                     image: scraped.image || null,

@@ -24,6 +24,8 @@ export interface LocalAiConfig {
     calmModeEnabled: boolean;
     /** Automatically detect faces/subjects to frame photos in Photo Card Studio. */
     autoSmartFramePhotoCards: boolean;
+    /** Opt-in: automatically upgrade visible Home Page NewsCard summaries using Local LLM (serial queue). */
+    autoLocalLlmCardSummaries: boolean;
 }
 
 export interface LocalAiProbeResult {
@@ -57,6 +59,7 @@ export const DEFAULT_LOCAL_AI_CONFIG: LocalAiConfig = {
     showFeedIntelligenceBadges: true,
     calmModeEnabled: false,
     autoSmartFramePhotoCards: true,
+    autoLocalLlmCardSummaries: false,
 };
 
 let cachedConfig: LocalAiConfig | null = null;
@@ -96,6 +99,7 @@ export function normalizeLocalAiConfig(raw: Partial<LocalAiConfig> | null | unde
         showFeedIntelligenceBadges: raw.showFeedIntelligenceBadges !== false,
         calmModeEnabled: Boolean(raw.calmModeEnabled),
         autoSmartFramePhotoCards: raw.autoSmartFramePhotoCards !== false,
+        autoLocalLlmCardSummaries: Boolean(raw.autoLocalLlmCardSummaries),
     };
 }
 
@@ -147,6 +151,22 @@ export function isLoopbackUrl(url: string): boolean {
     } catch {
         return false;
     }
+}
+
+/**
+ * Returns true if a local generative LLM backend (Ollama / OpenAI-compatible loopback server
+ * with a configured chat model, or Browser Built-in Prompt API) is configured and enabled.
+ */
+export function hasConfiguredLocalLlm(config: LocalAiConfig = getCachedLocalAiConfig()): boolean {
+    if (!config.enabled) return false;
+    if (
+        config.localProvider !== 'none' &&
+        Boolean(config.chatModel?.trim()) &&
+        isLoopbackUrl(config.localEndpoint)
+    ) {
+        return true;
+    }
+    return detectBrowserAiCapabilities().hasPromptApi;
 }
 
 export function detectBrowserAiCapabilities(): BrowserAiCapabilities {

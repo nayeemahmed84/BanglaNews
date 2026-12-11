@@ -13,9 +13,15 @@ import { isLoopbackUrl } from './config';
 import {
     askArticleQuestion,
     generateDailyEditionBriefing,
+    getPhotoCardSummaryLimits,
     suggestPhotoCardCopy,
+    summarizeWholeArticleLocally,
     synthesizeStoryCluster,
 } from './aiFeatures';
+import {
+    resetSummaryMemoryCache,
+    subscribeArticleSummary,
+} from '../../utils/textAnalysis';
 import { detectTextLanguage } from './generativeEngine';
 import { analyzeImageSaliencyPixels } from '../../utils/smartFraming';
 import { computeSubjectAlphaMask } from '../../utils/subjectCutout';
@@ -205,6 +211,59 @@ describe('Pillar 2: Local Generative Reading, Security & Grounded Offline Fallba
 
         const copy = await suggestPhotoCardCopy(sampleArticle, 'square');
         expect(copy.headline).toContain('**');
+    });
+
+    it('generates ratio-aware whole-article summaries and syncs card + modal key-point summaries live', async () => {
+        resetSummaryMemoryCache();
+        const fullArticle: NewsArticle = {
+            id: 'sync-ai-1',
+            title: 'ঢাকায় নতুন মেট্রোরেল রুটের অনুমোদন দিল একনেক',
+            summary: 'সংক্ষিপ্ত আরএসএস টিজার।',
+            content: [
+                'রাজধানীর যানজট নিরসনে নতুন মেট্রোরেল রুটের অনুমোদন দিয়েছে সরকার।',
+                'মঙ্গলবার একনেক বৈঠকে ১৫ হাজার কোটি টাকার এই প্রকল্প চূড়ান্ত অনুমোদন পায় বলে পরিকল্পনা মন্ত্রণালয় জানিয়েছে।',
+                'নতুন রুটটি গাবতলী থেকে দাশেরকান্দি পর্যন্ত বিস্তৃত হবে এবং প্রতিদিন পাঁচ লাখ যাত্রী পরিবহন করতে পারবে।',
+                'আগামী জানুয়ারি থেকে সম্ভাব্যতা যাচাই ও ভূমি অধিগ্রহণের কাজ শুরু হবে এবং তিন বছরের মধ্যে নির্মাণ শেষ করার লক্ষ্যমাত্রা নির্ধারণ করা হয়েছে।',
+            ].join(' '),
+            link: 'https://a.test/metro-sync',
+            pubDate: new Date().toISOString(),
+            source: 'প্রথম আলো',
+            category: 'National',
+        };
+
+        // Ratio limits respect ShareCard ratio IDs
+        expect(getPhotoCardSummaryLimits('square').maxChars).toBeLessThan(
+            getPhotoCardSummaryLimits('story').maxChars
+        );
+        expect(getPhotoCardSummaryLimits('portrait').normalizedRatio).toBe('portrait');
+        expect(getPhotoCardSummaryLimits('landscape').normalizedRatio).toBe('landscape');
+
+        // Unified card summary publishes to live NewsCard subscribers
+        const cardUpdates: string[] = [];
+        const unsub = subscribeArticleSummary('sync-ai-1', (s) => cardUpdates.push(s));
+        let offlineFired = '';
+        const cardRes = await summarizeWholeArticleLocally(fullArticle, {
+            preset: 'card',
+            allowLocalLlm: false,
+            onOfflineReady: (s) => {
+                offlineFired = s;
+            },
+        });
+        expect(offlineFired.length).toBeGreaterThan(30);
+        expect(cardRes.summary).toBe(offlineFired);
+        expect(cardUpdates).toContain(cardRes.summary);
+
+        // Modal "মূল পয়েন্ট কী?" also syncs back to live card subscribers
+        const beforeCount = cardUpdates.length;
+        const qaRes = await askArticleQuestion(fullArticle, 'মূল পয়েন্ট কী?');
+        expect(qaRes.answer.length).toBeGreaterThan(30);
+        expect(cardUpdates.length).toBeGreaterThan(beforeCount);
+        unsub();
+
+        // Photo card copy prefers full content over short RSS summary
+        const photoCopy = await suggestPhotoCardCopy(fullArticle, 'story');
+        expect(photoCopy.subtitle).not.toBe('সংক্ষিপ্ত আরএসএস টিজার।');
+        expect(photoCopy.subtitle).toMatch(/মেট্রোরেল|একনেক|যানজট|গাবতলী/);
     });
 });
 

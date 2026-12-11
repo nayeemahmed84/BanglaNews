@@ -322,6 +322,14 @@ export const LocalAiSettingsPanel: React.FC = () => {
                     />
                     <span>ফটো কার্ডে স্মার্ট ফেস/সাবজেক্ট অটো-ফ্রেমিং সক্রিয় রাখুন</span>
                 </label>
+                <label className="local-ai-toggle-row">
+                    <input
+                        type="checkbox"
+                        checked={config.autoLocalLlmCardSummaries}
+                        onChange={(e) => void updateConfig({ autoLocalLlmCardSummaries: e.target.checked })}
+                    />
+                    <span>হোম পেজ কার্ডে লোকাল LLM দিয়ে সারাংশ উন্নত করুন (Ollama / Browser AI — দৃশ্যমান কার্ডে ১টি করে)</span>
+                </label>
             </div>
 
             {/* Maintenance */}

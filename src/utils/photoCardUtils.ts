@@ -50,7 +50,20 @@ export const FOCAL_POSITIONS: FocalPositionOption[] = [
 export function parseHeadlineSegments(rawTitle: unknown, enabled: boolean = true): HeadlineSegment[] {
     const title = String(rawTitle || '').trim();
     if (!title) return [];
-    if (!enabled) return [{ text: title, highlight: false }];
+    const plainWithoutMarkers = title.replace(/\*\*([^*]+)\*\*/g, '$1');
+    if (!enabled) return [{ text: plainWithoutMarkers, highlight: false }];
+
+    // 0. Explicit AI/user highlight markers: **important words**
+    const explicitRegex = /(\*\*[^*]+\*\*)/g;
+    if (explicitRegex.test(title)) {
+        const parts = title.split(explicitRegex).filter(Boolean);
+        return parts.map((part) => {
+            if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+                return { text: part.slice(2, -2), highlight: true };
+            }
+            return { text: part, highlight: false };
+        });
+    }
 
     // 1. Highlight lead-in before a colon (e.g., "ব্রেকিং: ..." or "ঢাকায় বৃষ্টি: ...")
     const colonMatch = title.match(/^(.{2,40}?(?::|ঃ))(\s+.*)$/s);

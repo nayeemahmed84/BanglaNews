@@ -19,13 +19,13 @@ import {
     ZoomIn,
     Move,
     QrCode,
-    ScanFace,
-    Scissors,
-    Wand2
+    ScanFace
 } from 'lucide-react';
 import { detectSmartFrame } from '../utils/smartFraming';
-import { generateSubjectCutoutDataUrl } from '../utils/subjectCutout';
-import { suggestPhotoCardCopy } from '../services/localAi/aiFeatures';
+import {
+    getPhotoCardSummaryLimits,
+    summarizeWholeArticleLocally,
+} from '../services/localAi/aiFeatures';
 import {
     createQrMatrix,
     isFinderModule,
@@ -66,7 +66,6 @@ import type { NewsArticle } from '../types';
 import './ShareCard.css';
 
 const DEFAULT_CTA_TEXT = 'বিস্তারিত পড়ুন বাংলার খবর অ্যাপে';
-const PHOTO_CARD_SUMMARY_OPTS = { maxChars: 380, maxSentences: 5 };
 
 interface RatioSpec {
     id: string;
@@ -650,7 +649,10 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const [showCta, setShowCta] = useState(true);
     const [showQr, setShowQr] = useState(true);
     const [fullSummary, setFullSummary] = useState('');
+    const [fullArticleBody, setFullArticleBody] = useState('');
+    const [summaryProvider, setSummaryProvider] = useState<string | null>(null);
     const [summaryLoading, setSummaryLoading] = useState(false);
+    const [aiSummaryLoading, setAiSummaryLoading] = useState(false);
     const [imageBroken, setImageBroken] = useState(false);
     const [exportImageUrl, setExportImageUrl] = useState<string | null>(null);
     const [customImageUrl, setCustomImageUrl] = useState<string | null>(null);
@@ -667,10 +669,6 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const [caricatureLoading, setCaricatureLoading] = useState(false);
     const [smartFramingLoading, setSmartFramingLoading] = useState(false);
     const [smartFrameNote, setSmartFrameNote] = useState<string | null>(null);
-    const [cutoutEnabled, setCutoutEnabled] = useState(false);
-    const [cutoutImageUrl, setCutoutImageUrl] = useState<string | null>(null);
-    const [cutoutLoading, setCutoutLoading] = useState(false);
-    const [aiCopyLoading, setAiCopyLoading] = useState(false);
     const caricatureCacheRef = useRef<Map<string, string>>(new Map());
     const imageDataUrlPromiseRef = useRef<Promise<string | null> | null>(null);
     const userModifiedPrefsRef = useRef(false);
@@ -690,16 +688,25 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const newsRef = useRef(news);
     newsRef.current = news;
 
-    // Instant synchronous summary from already-available article text (0ms, never blocks on network/queues)
+    // Instant synchronous ratio-aware summary from already-available article text (0ms, never blocks)
+    const ratioSummaryLimits = useMemo(
+        () => getPhotoCardSummaryLimits(ratioId),
+        [ratioId]
+    );
+    const availableBody = fullArticleBody.length > inlineBody.length ? fullArticleBody : inlineBody;
+
     const instantSummary = useMemo(() => {
         const prebuilt = typeof news?.summary === 'string' ? news.summary.trim() : '';
-        if (inlineBody.trim().length >= 50) {
-            const richer = generateExtractiveSummary(inlineBody, title, PHOTO_CARD_SUMMARY_OPTS);
-            if (richer.length > prebuilt.length) return richer;
+        if (availableBody.trim().length >= 50) {
+            const richer = generateExtractiveSummary(availableBody, title, {
+                maxChars: ratioSummaryLimits.maxChars,
+                maxSentences: ratioSummaryLimits.maxSentences,
+            });
+            if (richer.length >= 25) return richer;
         }
         if (prebuilt.length >= 25) return prebuilt;
         return '';
-    }, [news?.summary, inlineBody, title]);
+    }, [news?.summary, availableBody, title, ratioSummaryLimits.maxChars, ratioSummaryLimits.maxSentences]);
 
     const activeSummary = fullSummary || instantSummary;
     const effectiveTitle = customTitle !== null ? customTitle : title;
@@ -708,9 +715,10 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const hasCustomText = customTitle !== null || customSummary !== null || customCategory !== null;
     const hasCustomFraming = photoZoom !== 1 || photoPanX !== 0 || photoPanY !== 0;
 
-    // Upgrade to cached/scraped whole-article summary in the background with priority & strict timeout
+    // Resolve full scraped article body once per article, then generate ratio-aware Local AI whole-article summary
     useEffect(() => {
         setFullSummary('');
+        setSummaryProvider(null);
         const currentNews = newsRef.current;
         if (!currentNews) {
             setSummaryLoading(false);
@@ -723,8 +731,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         const unsub = articleKey
             ? subscribeArticleSummary(articleKey, (updated) => {
                   if (!cancelled && updated) {
-                      setFullSummary(updated);
-                      setSummaryLoading(false);
+                      setFullSummary((prev) => prev || updated);
                   }
               })
             : () => {};
@@ -733,42 +740,87 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         const spinnerTimeout = setTimeout(() => {
             if (!cancelled) {
                 setSummaryLoading(false);
-                controller.abort();
             }
-        }, 8000);
+        }, 12000);
 
-        const tryUpgradeFromCachedArticle = async (fallbackSummary: string): Promise<string> => {
-            if (currentNews.id) {
+        const resolveBestBody = async (): Promise<string> => {
+            let body = inlineBody;
+            if (body.trim().length < 280 && currentNews.id) {
                 try {
                     const cachedArt = await getArticleById(currentNews.id);
                     const cachedBody = cachedArt?.contentHtml || cachedArt?.content || '';
-                    if (cachedBody.trim().length >= 120) {
-                        const extended = generateExtractiveSummary(cachedBody, title, PHOTO_CARD_SUMMARY_OPTS);
-                        if (extended.length > fallbackSummary.length) {
-                            return extended;
-                        }
+                    if (cachedBody.trim().length > body.trim().length) {
+                        body = cachedBody;
                     }
                 } catch {
-                    // Non-fatal: fall back to standard summary
+                    // Non-fatal
                 }
             }
-            return fallbackSummary;
+            if (body.trim().length < 280) {
+                await requestFullArticleSummary(currentNews, {
+                    signal: controller.signal,
+                    priority: true,
+                }).catch(() => '');
+                if (!cancelled && currentNews.id) {
+                    try {
+                        const freshlyCached = await getArticleById(currentNews.id);
+                        const freshBody = freshlyCached?.contentHtml || freshlyCached?.content || '';
+                        if (freshBody.trim().length > body.trim().length) {
+                            body = freshBody;
+                        }
+                    } catch {
+                        // Non-fatal
+                    }
+                }
+            }
+            return body;
         };
 
         setSummaryLoading(true);
-        requestFullArticleSummary(currentNews, { signal: controller.signal, priority: true })
-            .then(async (summary) => {
+        (async () => {
+            try {
+                const bestBody = await resolveBestBody();
                 if (cancelled) return;
-                const upgraded = await tryUpgradeFromCachedArticle(summary || '');
-                if (!cancelled && upgraded) {
-                    setFullSummary(upgraded);
+                if (bestBody && bestBody.trim().length > inlineBody.trim().length) {
+                    setFullArticleBody(bestBody);
                 }
-            })
-            .catch(() => {})
-            .finally(() => {
+
+                const result = await summarizeWholeArticleLocally(
+                    {
+                        id: articleKey,
+                        link: currentNews.link,
+                        title,
+                        content: bestBody || inlineBody,
+                        summary: currentNews.summary,
+                        source: currentNews.source,
+                    },
+                    {
+                        preset: 'photo-card',
+                        ratioId,
+                        allowLocalLlm: true,
+                        priority: true,
+                        signal: controller.signal,
+                        onOfflineReady: (offlineText) => {
+                            if (!cancelled && offlineText) {
+                                setFullSummary(offlineText);
+                                setSummaryProvider('Offline Semantic QA');
+                                setSummaryLoading(false);
+                            }
+                        },
+                    }
+                );
+
+                if (!cancelled && result.summary) {
+                    setFullSummary(result.summary);
+                    setSummaryProvider(result.provider);
+                }
+            } catch {
+                // Non-fatal: instantSummary remains displayed
+            } finally {
                 clearTimeout(spinnerTimeout);
                 if (!cancelled) setSummaryLoading(false);
-            });
+            }
+        })();
 
         return () => {
             cancelled = true;
@@ -776,7 +828,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
             controller.abort();
             unsub();
         };
-    }, [articleKey, title, inlineBody]);
+    }, [articleKey, title, inlineBody, ratioId]);
 
     // Hydrate saved Photo Card Studio preferences from SQLite on open
     useEffect(() => {
@@ -945,14 +997,12 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         setCustomTitle(null);
         setCustomSummary(null);
         setCustomCategory(null);
+        setFullArticleBody('');
         setIsEditingText(false);
         setCaricatureStyle('none');
         setCaricatureImageUrl(null);
         setCaricatureLoading(false);
         setSmartFrameNote(null);
-        setCutoutEnabled(false);
-        setCutoutImageUrl(null);
-        setCutoutLoading(false);
         caricatureCacheRef.current.clear();
         imageDataUrlPromiseRef.current = null;
 
@@ -1282,8 +1332,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                 showCta,
                 ctaText: DEFAULT_CTA_TEXT,
                 articleUrl: link,
-                showQr,
-                cutoutImageUrl: cutoutEnabled ? cutoutImageUrl : null
+                showQr
             }),
             timeoutPromise
         ]);
@@ -1324,9 +1373,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         source,
         sourceColor,
         template,
-        link,
-        cutoutEnabled,
-        cutoutImageUrl
+        link
     ]);
 
     const handleSmartAutoFrame = useCallback(async () => {
@@ -1355,52 +1402,57 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         }
     }, [customImageUrl, exportImageUrl, image, photoZoom, smartFramingLoading]);
 
-    const handleToggleSubjectCutout = useCallback(async () => {
-        if (cutoutEnabled) {
-            setCutoutEnabled(false);
-            return;
-        }
-        if (cutoutImageUrl) {
-            setCutoutEnabled(true);
-            return;
-        }
-        const src = customImageUrl || exportImageUrl || image;
-        if (!src || cutoutLoading) return;
-        setCutoutLoading(true);
-        try {
-            const safeSrc = customImageUrl || exportImageUrl || (await imageDataUrlPromiseRef.current) || src;
-            const res = await generateSubjectCutoutDataUrl(safeSrc);
-            if (res?.dataUrl) {
-                setCutoutImageUrl(res.dataUrl);
-                setCutoutEnabled(true);
-                if (template !== 'tv-dark') {
-                    setTemplate('tv-dark');
+    const resolveArticleBodyForAi = useCallback(async (): Promise<string> => {
+        let bestBody = availableBody;
+        const currentNews = newsRef.current;
+        if (bestBody.trim().length < 280 && currentNews?.id) {
+            try {
+                const cachedArt = await getArticleById(currentNews.id);
+                const cachedBody = cachedArt?.contentHtml || cachedArt?.content || '';
+                if (cachedBody.trim().length > bestBody.trim().length) {
+                    bestBody = cachedBody;
+                    setFullArticleBody(cachedBody);
                 }
+            } catch {
+                // Non-fatal
             }
-        } finally {
-            setCutoutLoading(false);
         }
-    }, [cutoutEnabled, cutoutImageUrl, cutoutLoading, customImageUrl, exportImageUrl, image, template]);
+        return bestBody;
+    }, [availableBody]);
 
-    const handleAiCopySuggest = useCallback(async () => {
-        if (aiCopyLoading) return;
-        setAiCopyLoading(true);
+    const handleAiSummaryRefresh = useCallback(async () => {
+        if (aiSummaryLoading) return;
+        setAiSummaryLoading(true);
         try {
-            const suggestion = await suggestPhotoCardCopy(
-                { title, content: inlineBody, summary: activeSummary },
-                activeRatio.id
+            const bestBody = await resolveArticleBodyForAi();
+            const result = await summarizeWholeArticleLocally(
+                {
+                    id: articleKey,
+                    link,
+                    title,
+                    content: bestBody,
+                    summary: activeSummary,
+                    source,
+                },
+                {
+                    preset: 'photo-card',
+                    ratioId: activeRatio.id,
+                    allowLocalLlm: true,
+                    forceRefresh: true,
+                    priority: true,
+                }
             );
-            setCustomTitle(suggestion.headline);
-            if (suggestion.subtitle) {
-                setCustomSummary(suggestion.subtitle);
+            if (result.summary) {
+                setCustomSummary(null);
+                setFullSummary(result.summary);
+                setSummaryProvider(result.provider);
                 setShowSummary(true);
+                flashStatus('success', `লোকাল AI মূল পয়েন্ট তৈরি হয়েছে (${result.provider})`);
             }
-            setHighlightEnabled(true);
-            setIsEditingText(true);
         } finally {
-            setAiCopyLoading(false);
+            setAiSummaryLoading(false);
         }
-    }, [activeRatio.id, activeSummary, aiCopyLoading, inlineBody, title]);
+    }, [activeRatio.id, activeSummary, aiSummaryLoading, articleKey, flashStatus, link, resolveArticleBodyForAi, source, title]);
 
     const saveBlobToDisk = useCallback(async (blob: Blob) => {
         const filename = `bangla-news-${template}-${ratioId}-${Date.now()}.jpg`;
@@ -1608,8 +1660,9 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
 
                     {/* Controls Column */}
                     <div className="share-card-controls">
+                        <div className="sc-controls-scroll">
                         {/* Template Picker */}
-                        <div className="sc-control-group">
+                        <div className="sc-control-group sc-section-card">
                             <span className="sc-control-label">টেমপ্লেট</span>
                             <div className="sc-template-grid" role="radiogroup" aria-label="টেমপ্লেট নির্বাচন">
                                 {PHOTO_CARD_TEMPLATES.map((tpl) => (
@@ -1621,15 +1674,18 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                         className={`sc-template-btn ${template === tpl.id ? 'active' : ''}`}
                                         onClick={() => handleTemplateChange(tpl.id)}
                                     >
-                                        <span className="sc-template-name">{tpl.label}</span>
-                                        <span className="sc-template-desc">{tpl.description}</span>
+                                        <span className={`sc-template-swatch sc-swatch--${tpl.id}`} aria-hidden="true" />
+                                        <span className="sc-template-text">
+                                            <span className="sc-template-name">{tpl.label}</span>
+                                            <span className="sc-template-desc">{tpl.description}</span>
+                                        </span>
                                     </button>
                                 ))}
                             </div>
                         </div>
 
                         {/* Aspect Ratio Picker */}
-                        <div className="sc-control-group">
+                        <div className="sc-control-group sc-section-card">
                             <span className="sc-control-label">সাইজ (ফরম্যাট)</span>
                             <div className="sc-segmented sc-segmented--4" role="radiogroup" aria-label="সাইজ নির্বাচন">
                                 {ASPECT_RATIOS.map((ratio) => (
@@ -1648,7 +1704,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                         </div>
 
                         {/* Custom Photo Upload, Focal Point & Zoom */}
-                        <div className="sc-control-group">
+                        <div className="sc-control-group sc-section-card">
                             <div className="sc-control-label-row">
                                 <span className="sc-control-label">ছবি ও ক্রপ</span>
                                 <div className="sc-photo-action-btns">
@@ -1672,7 +1728,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                     {hasUsableImage && (
                                         <button
                                             type="button"
-                                            className="sc-mini-btn"
+                                            className="sc-mini-btn sc-mini-btn--accent"
                                             onClick={handleSmartAutoFrame}
                                             disabled={smartFramingLoading}
                                             title="অন-ডিভাইস AI দিয়ে মুখ ও মূল বিষয়বস্তু স্বয়ংক্রিয়ভাবে ফ্রেম করুন"
@@ -1720,13 +1776,16 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                             value={photoZoom}
                                             onChange={(e) => setPhotoZoom(Number(e.target.value))}
                                             className="sc-zoom-slider"
+                                            style={{
+                                                '--zoom-pct': `${Math.round(((photoZoom - 1) / 1.5) * 100)}%`
+                                            } as React.CSSProperties}
                                             aria-label="ছবির জুম"
                                         />
                                         <span className="sc-zoom-value">{Math.round(photoZoom * 100)}%</span>
                                         {hasCustomFraming && (
                                             <button
                                                 type="button"
-                                                className="sc-mini-btn sc-mini-btn--reset"
+                                                className="sc-mini-btn sc-mini-btn--reset sc-mini-btn--icon"
                                                 onClick={handleResetPhotoFraming}
                                                 title="জুম ও অবস্থান রিসেট করুন"
                                                 aria-label="জুম ও অবস্থান রিসেট"
@@ -1737,16 +1796,17 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                     </div>
                                     {smartFrameNote && (
                                         <div className="sc-smart-frame-note" role="status">
-                                            {smartFrameNote}
+                                            <Check size={13} />
+                                            <span>{smartFrameNote}</span>
                                         </div>
                                     )}
                                 </>
                             )}
                         </div>
 
-                        {/* Quick Toggles */}
-                        <div className="sc-control-group">
-                            <span className="sc-control-label">অপশন</span>
+                        {/* Display Options */}
+                        <div className="sc-control-group sc-section-card">
+                            <span className="sc-control-label">প্রদর্শন অপশন</span>
                             <div className="sc-toggles">
                                 <button
                                     type="button"
@@ -1754,7 +1814,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                     className={`sc-chip-toggle ${highlightEnabled ? 'active' : ''}`}
                                     onClick={handleToggleHighlight}
                                 >
-                                    <Sparkles size={14} />
+                                    <Sparkles size={13} />
                                     <span>হাইলাইট</span>
                                 </button>
                                 <button
@@ -1772,9 +1832,9 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                     onClick={handleToggleSummary}
                                 >
                                     {summaryLoading && showSummary && !activeSummary ? (
-                                        <Loader2 size={14} className="sc-spin" />
+                                        <Loader2 size={13} className="sc-spin" />
                                     ) : (
-                                        <AlignLeft size={14} />
+                                        <AlignLeft size={13} />
                                     )}
                                     <span>সারাংশ</span>
                                 </button>
@@ -1794,15 +1854,36 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                         onClick={handleToggleQr}
                                         title="মূল সংবাদের লিংকের কিউআর কোড দেখান"
                                     >
-                                        <QrCode size={14} />
+                                        <QrCode size={13} />
                                         <span>কিউআর কোড</span>
                                     </button>
                                 )}
+                            </div>
+                        </div>
+
+                        {/* Smart Tools */}
+                        <div className="sc-control-group sc-section-card">
+                            <span className="sc-control-label">টুলস ও সম্পাদনা</span>
+                            <div className="sc-tools-grid">
+                                <button
+                                    type="button"
+                                    className="sc-tool-btn sc-tool-btn--ai"
+                                    onClick={handleAiSummaryRefresh}
+                                    disabled={aiSummaryLoading}
+                                    title="সম্পূর্ণ প্রতিবেদন থেকে লোকাল AI দিয়ে মূল পয়েন্ট তৈরি করুন (শিরোনাম অপরিবর্তিত থাকবে)"
+                                >
+                                    {aiSummaryLoading ? (
+                                        <Loader2 size={14} className="sc-spin" />
+                                    ) : (
+                                        <Sparkles size={14} />
+                                    )}
+                                    <span>AI মূল পয়েন্ট</span>
+                                </button>
                                 {hasUsableImage && (
                                     <button
                                         type="button"
                                         aria-pressed={caricatureStyle !== 'none'}
-                                        className={`sc-chip-toggle sc-chip-caricature ${caricatureStyle !== 'none' ? 'active' : ''}`}
+                                        className={`sc-tool-btn sc-chip-caricature ${caricatureStyle !== 'none' ? 'active' : ''}`}
                                         onClick={handleToggleCaricature}
                                         disabled={caricatureLoading}
                                         title="স্যাটায়ার সংবাদের জন্য ছবিকে মজার ক্যারিকেচারে রূপান্তর করুন"
@@ -1815,41 +1896,10 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                         <span>ক্যারিকেচার</span>
                                     </button>
                                 )}
-                                {hasUsableImage && (
-                                    <button
-                                        type="button"
-                                        aria-pressed={cutoutEnabled}
-                                        className={`sc-chip-toggle ${cutoutEnabled ? 'active' : ''}`}
-                                        onClick={handleToggleSubjectCutout}
-                                        disabled={cutoutLoading}
-                                        title="ম্যাগাজিন ডেপথ ইফেক্ট: ব্যাকগ্রাউন্ড আলাদা করে সাবজেক্টের পেছনে শিরোনাম দেখান"
-                                    >
-                                        {cutoutLoading ? (
-                                            <Loader2 size={14} className="sc-spin" />
-                                        ) : (
-                                            <Scissors size={14} />
-                                        )}
-                                        <span>ম্যাগাজিন ডেপথ</span>
-                                    </button>
-                                )}
-                                <button
-                                    type="button"
-                                    className="sc-chip-toggle"
-                                    onClick={handleAiCopySuggest}
-                                    disabled={aiCopyLoading}
-                                    title="ফটো কার্ডের জন্য AI-ভিত্তিক আকর্ষণীয় শিরোনাম, হাইলাইট ও সারাংশ তৈরি করুন"
-                                >
-                                    {aiCopyLoading ? (
-                                        <Loader2 size={14} className="sc-spin" />
-                                    ) : (
-                                        <Wand2 size={14} />
-                                    )}
-                                    <span>AI কপি</span>
-                                </button>
                                 <button
                                     type="button"
                                     aria-pressed={isEditingText}
-                                    className={`sc-chip-toggle ${isEditingText || hasCustomText ? 'active' : ''}`}
+                                    className={`sc-tool-btn ${isEditingText || hasCustomText ? 'active' : ''}`}
                                     onClick={() => setIsEditingText((prev) => !prev)}
                                     title="শিরোনাম, সারাংশ বা ক্যাটাগরি সম্পাদনা করুন"
                                 >
@@ -1885,10 +1935,16 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                         placeholder="ফটো কার্ডের শিরোনাম লিখুন..."
                                     />
                                 </label>
-                                <label className="sc-editor-field">
-                                    <span className="sc-editor-field-label">সারাংশ</span>
+                                <div className="sc-editor-field">
+                                    <div className="sc-editor-label-row">
+                                        <label htmlFor="sc-summary-textarea" className="sc-editor-field-label">সারাংশ</label>
+                                        {summaryProvider && customSummary === null && (
+                                            <span className="sc-summary-provider-tag">{summaryProvider}</span>
+                                        )}
+                                    </div>
                                     <textarea
-                                        rows={2}
+                                        id="sc-summary-textarea"
+                                        rows={3}
                                         className="sc-editor-textarea"
                                         value={effectiveSummary}
                                         onChange={(e) => {
@@ -1899,7 +1955,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                         }}
                                         placeholder="সংক্ষিপ্ত সারাংশ বা স্যাটায়ার ক্যাপশন..."
                                     />
-                                </label>
+                                </div>
                                 <label className="sc-editor-field">
                                     <span className="sc-editor-field-label">ক্যাটাগরি / ট্যাগ</span>
                                     <input
@@ -1954,8 +2010,9 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                 <span>{statusMessage.text}</span>
                             </div>
                         )}
+                        </div>
 
-                        {/* Export Actions */}
+                        {/* Sticky Export Actions Footer */}
                         <div className="share-card-actions">
                             <button
                                 type="button"

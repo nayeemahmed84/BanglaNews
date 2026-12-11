@@ -90,6 +90,20 @@ describe('parseHeadlineSegments', () => {
         const segs = parseHeadlineSegments('ব্রেকিং: ঢাকায় বৃষ্টি', false);
         expect(segs).toEqual([{ text: 'ব্রেকিং: ঢাকায় বৃষ্টি', highlight: false }]);
     });
+
+    it('highlights explicit **...** AI markers when enabled and strips asterisks when disabled', () => {
+        const enabledSegs = parseHeadlineSegments('ঢাকায় **ভারী বৃষ্টিপাতের** পূর্বাভাস', true);
+        expect(enabledSegs).toEqual([
+            { text: 'ঢাকায় ', highlight: false },
+            { text: 'ভারী বৃষ্টিপাতের', highlight: true },
+            { text: ' পূর্বাভাস', highlight: false }
+        ]);
+
+        const disabledSegs = parseHeadlineSegments('ঢাকায় **ভারী বৃষ্টিপাতের** পূর্বাভাস', false);
+        expect(disabledSegs).toEqual([
+            { text: 'ঢাকায় ভারী বৃষ্টিপাতের পূর্বাভাস', highlight: false }
+        ]);
+    });
 });
 
 describe('getHeadlineFontSize', () => {
@@ -248,6 +262,13 @@ describe('ShareCard Studio', () => {
         // Toggling সারাংশ off hides the summary from the photo card
         fireEvent.click(getByRole('button', { name: /সারাংশ/ }));
         expect(container.querySelector('.pc-summary')).toBeNull();
+
+        // Clicking AI মূল পয়েন্ট regenerates and shows the summary without overwriting the headline
+        fireEvent.click(getByRole('button', { name: /AI মূল পয়েন্ট/ }));
+        await waitFor(() => {
+            expect(container.querySelector('.pc-summary')?.textContent?.trim().length).toBeGreaterThan(20);
+        });
+        expect(container.querySelector('.pc-headline')?.textContent).toContain(articleWithContent.title);
     });
 
     it('remembers Photo Card Studio template, ratio, focal point, and toggles across reopen', async () => {

@@ -21,12 +21,21 @@ import {
 } from './generativeEngine.js';
 import {
     generateExtractiveSummary,
+    getSummaryContentHash,
+    HARD_MAX_CARD_SUMMARY_CHARS,
+    MAX_CARD_SUMMARY_CHARS,
+    publishFullArticleSummary,
 } from '../../utils/textAnalysis.js';
 import {
     normalizeBanglaText,
+    polishInlinePunctuation,
     splitIntoSentences,
     stripHtmlTags,
 } from '../../utils/articleCleaner.js';
+import {
+    getCachedLocalAiConfig,
+    hasConfiguredLocalLlm,
+} from './config.js';
 import type { NewsArticle } from '../../types/index.js';
 
 function shortHash(input: string): string {
@@ -479,6 +488,15 @@ export async function askArticleQuestion(
     });
 
     if (gen?.text) {
+        // Cross-view sync: if user asked for key points / summary, upgrade the Home Page NewsCard too
+        if (article.id && /মূল\s*পয়েন্ট|সারসংক্ষেপ|key\s*point|summary/i.test(trimmedQ)) {
+            const cardSynced = cleanAiSummaryOutput(gen.text, HARD_MAX_CARD_SUMMARY_CHARS);
+            if (cardSynced.length >= 25) {
+                void publishFullArticleSummary(article.id, cardSynced, {
+                    contentHash: getSummaryContentHash(cleanBody, article.title),
+                }).catch(() => {});
+            }
+        }
         return {
             answer: gen.text,
             citations: offlineAns.citations.slice(0, 2),
@@ -486,11 +504,300 @@ export async function askArticleQuestion(
         };
     }
 
+    // Even in Offline Semantic QA mode, sync the whole-article summary back to Home Page cards
+    if (article.id && /মূল\s*পয়েন্ট|সারসংক্ষেপ|key\s*point|summary/i.test(trimmedQ) && offlineAns.answer.length >= 25) {
+        const cardSynced = cleanAiSummaryOutput(offlineAns.answer, HARD_MAX_CARD_SUMMARY_CHARS);
+        if (cardSynced.length >= 25) {
+            void publishFullArticleSummary(article.id, cardSynced, {
+                contentHash: getSummaryContentHash(cleanBody, article.title),
+            }).catch(() => {});
+        }
+    }
+
     return offlineAns;
 }
 
 // ---------------------------------------------------------------------------
-// 5. Smart Photo Card Copy & Highlight Generator
+// 5. Unified Whole-Article Local AI Summary (Home Page NewsCard & Photo Card)
+// ---------------------------------------------------------------------------
+
+export type WholeArticleSummaryPreset = 'card' | 'photo-card';
+
+export interface PhotoCardSummaryLimits {
+    normalizedRatio: 'square' | 'portrait' | 'story' | 'landscape';
+    maxChars: number;
+    maxSentences: number;
+    maxHeadlineChars: number;
+}
+
+export function getPhotoCardSummaryLimits(ratioId: string): PhotoCardSummaryLimits {
+    const r = String(ratioId || 'square').toLowerCase();
+    if (r === 'story' || r === '9:16') {
+        return { normalizedRatio: 'story', maxChars: 350, maxSentences: 3, maxHeadlineChars: 72 };
+    }
+    if (r === 'portrait' || r === '4:5') {
+        return { normalizedRatio: 'portrait', maxChars: 280, maxSentences: 3, maxHeadlineChars: 72 };
+    }
+    if (r === 'landscape' || r === '16:9') {
+        return { normalizedRatio: 'landscape', maxChars: 280, maxSentences: 3, maxHeadlineChars: 88 };
+    }
+    return { normalizedRatio: 'square', maxChars: 210, maxSentences: 2, maxHeadlineChars: 76 };
+}
+
+function cleanAiSummaryOutput(raw: string, maxChars: number): string {
+    const cleaned = polishInlinePunctuation(
+        normalizeBanglaText(
+            raw
+                .replace(/^(?:SUMMARY|সারাংশ|সারসংক্ষেপ|মূল\s*পয়েন্ট)\s*[:\-–—]\s*/i, '')
+                .replace(/^[-•*]\s+/gm, '')
+                .replace(/\*{1,2}([^*]+)\*{1,2}/g, '$1')
+                .replace(/\s*\n+\s*/g, ' ')
+                .trim()
+        )
+    ).trim();
+
+    if (!cleaned) return '';
+    const hardCap = Math.round(maxChars * 1.15);
+    if (cleaned.length <= hardCap) {
+        if (/[।.!?…]$/.test(cleaned)) return cleaned;
+        return cleaned + (/[\u0980-\u09FF]/.test(cleaned) ? '।' : '.');
+    }
+
+    // Prefer keeping whole sentences within the budget before trimming
+    const sents = splitIntoSentences(cleaned);
+    let acc = '';
+    for (const sent of sents) {
+        const next = acc ? `${acc} ${sent}` : sent;
+        if (next.length > hardCap) break;
+        acc = next;
+    }
+    if (acc.length >= Math.min(80, maxChars * 0.45)) {
+        return acc;
+    }
+
+    const slice = cleaned.slice(0, maxChars - 1);
+    const lastSpace = slice.lastIndexOf(' ');
+    const cut = (lastSpace > maxChars * 0.6 ? slice.slice(0, lastSpace) : slice)
+        .replace(/[,;:\-–—\s]+$/, '')
+        .trim();
+    return `${cut}…`;
+}
+
+// Serial queue (concurrency = 1) so Local LLM card/photo-card upgrades never choke local CPU/GPU
+interface SerialLlmQueueItem {
+    signal?: AbortSignal;
+    priority: boolean;
+    run: () => Promise<void>;
+    cancel: () => void;
+}
+
+let activeLlmSummaryWorkers = 0;
+const llmSummaryQueue: SerialLlmQueueItem[] = [];
+
+function drainLlmSummaryQueue(): void {
+    while (activeLlmSummaryWorkers < 1 && llmSummaryQueue.length > 0) {
+        const next = llmSummaryQueue.shift();
+        if (!next) break;
+        if (next.signal?.aborted) {
+            next.cancel();
+            continue;
+        }
+        activeLlmSummaryWorkers++;
+        next.run()
+            .catch(() => {})
+            .finally(() => {
+                activeLlmSummaryWorkers--;
+                drainLlmSummaryQueue();
+            });
+    }
+}
+
+function enqueueSerialLlmTask<T>(
+    fn: () => Promise<T>,
+    options: { signal?: AbortSignal; priority?: boolean } = {}
+): Promise<T | null> {
+    if (options.signal?.aborted) return Promise.resolve(null);
+    return new Promise<T | null>((resolve) => {
+        const item: SerialLlmQueueItem = {
+            signal: options.signal,
+            priority: Boolean(options.priority),
+            cancel: () => resolve(null),
+            run: async () => {
+                if (options.signal?.aborted) {
+                    resolve(null);
+                    return;
+                }
+                try {
+                    resolve(await fn());
+                } catch {
+                    resolve(null);
+                }
+            },
+        };
+
+        if (options.priority) {
+            llmSummaryQueue.unshift(item);
+        } else {
+            llmSummaryQueue.push(item);
+        }
+        drainLlmSummaryQueue();
+    });
+}
+
+export interface WholeArticleSummaryResult {
+    summary: string;
+    provider: string;
+    isLlm: boolean;
+}
+
+export interface SummarizeWholeArticleOptions {
+    preset?: WholeArticleSummaryPreset;
+    ratioId?: string;
+    allowLocalLlm?: boolean;
+    forceRefresh?: boolean;
+    priority?: boolean;
+    signal?: AbortSignal;
+    onOfflineReady?: (summary: string) => void;
+}
+
+/**
+ * Unified 3-tier Local AI whole-article summarizer shared by Home Page NewsCards & Photo Cards:
+ * - Tier 0: SQLite `ai_cache` hit (0ms)
+ * - Tier 1: Instant Offline Semantic whole-article summary (<5ms, same engine as "মূল পয়েন্ট কী?")
+ * - Tier 2: Serialized Local LLM upgrade (Ollama / LM Studio / Browser Prompt API) when enabled
+ */
+export async function summarizeWholeArticleLocally(
+    article: { id?: string; link?: string; title: string; content?: string; summary?: string | null; source?: string },
+    options: SummarizeWholeArticleOptions = {}
+): Promise<WholeArticleSummaryResult> {
+    const preset: WholeArticleSummaryPreset = options.preset ?? 'card';
+    const ratioLimits = getPhotoCardSummaryLimits(options.ratioId || 'square');
+    const maxChars = preset === 'photo-card' ? ratioLimits.maxChars : MAX_CARD_SUMMARY_CHARS;
+    const maxSentences = preset === 'photo-card' ? ratioLimits.maxSentences : 3;
+
+    // Prefer full article body over short RSS snippet
+    const rawBody =
+        (article.content && stripHtmlTags(article.content).trim().length >= 80
+            ? article.content
+            : '') ||
+        article.summary ||
+        article.content ||
+        '';
+    const cleanBody = normalizeBanglaText(stripHtmlTags(rawBody)).trim();
+    const cleanTitle = normalizeBanglaText(article.title || '').trim();
+
+    if (cleanBody.length < 40) {
+        return {
+            summary: cleanBody,
+            provider: 'Offline Semantic QA',
+            isLlm: false,
+        };
+    }
+
+    const articleKey = String(article.id || article.link || 'anon');
+    const contentHash = getSummaryContentHash(cleanBody.slice(0, 4500), cleanTitle);
+    const ratioKey = preset === 'photo-card' ? ratioLimits.normalizedRatio : 'card';
+    const cacheKey = `whole_summary::${preset}::${ratioKey}::${articleKey}::${contentHash}`;
+
+    // Tier 0: Check cached Local LLM summary in SQLite `ai_cache`
+    if (!options.forceRefresh) {
+        try {
+            const cached = await getAiCacheEntry<WholeArticleSummaryResult>(cacheKey);
+            if (cached?.payload?.summary) {
+                if (preset === 'card' && articleKey !== 'anon') {
+                    void publishFullArticleSummary(articleKey, cached.payload.summary, {
+                        contentHash,
+                    }).catch(() => {});
+                }
+                return cached.payload;
+            }
+        } catch {
+            // Non-fatal cache read failure
+        }
+    }
+
+    // Tier 1: Instant Offline Semantic whole-article summary (<5ms)
+    const offlineSummary = generateExtractiveSummary(cleanBody, cleanTitle, {
+        maxChars,
+        maxSentences,
+    });
+    if (offlineSummary) {
+        options.onOfflineReady?.(offlineSummary);
+    }
+
+    const config = getCachedLocalAiConfig();
+    const shouldTryLlm =
+        options.allowLocalLlm !== undefined
+            ? options.allowLocalLlm
+            : preset === 'photo-card'
+              ? true
+              : config.autoLocalLlmCardSummaries;
+
+    if (!shouldTryLlm || !hasConfiguredLocalLlm(config) || options.signal?.aborted) {
+        if (preset === 'card' && articleKey !== 'anon' && offlineSummary) {
+            void publishFullArticleSummary(articleKey, offlineSummary, { contentHash }).catch(() => {});
+        }
+        return {
+            summary: offlineSummary,
+            provider: 'Offline Semantic QA',
+            isLlm: false,
+        };
+    }
+
+    // Tier 2: Serial Local LLM upgrade (concurrency = 1, abortable on scroll-away)
+    const isBangla = detectTextLanguage(`${cleanTitle} ${cleanBody.slice(0, 300)}`) === 'bn';
+    const langInstruction = isBangla
+        ? 'Write in natural, factual journalistic Bangla (বাংলা).'
+        : 'Write in clear, concise journalistic English.';
+    const surfaceInstruction =
+        preset === 'photo-card'
+            ? `Write a crisp ${maxSentences}-sentence news photo-card deck (under ${maxChars} characters) capturing the core event, reason, and outcome without repeating the headline.`
+            : `Summarize the whole news article in ${maxSentences} concise sentences (under ${maxChars} characters) capturing what happened, why, and the key outcome without repeating the headline.`;
+
+    const gen = await enqueueSerialLlmTask(
+        () =>
+            runLocalGeneration(
+                {
+                    systemPrompt: `You are a neutral Bangladeshi news editor. ${surfaceInstruction} ${langInstruction} Output ONLY the plain summary text—no labels, no bullets, no markdown.`,
+                    prompt: `Headline: ${cleanTitle}\nSource: ${article.source || ''}\n\nArticle:\n${cleanBody.slice(0, 4500)}`,
+                    maxTokens: 240,
+                    temperature: 0.2,
+                    timeoutMs: preset === 'photo-card' ? 22000 : 25000,
+                },
+                config
+            ),
+        {
+            signal: options.signal,
+            priority: options.priority ?? preset === 'photo-card',
+        }
+    );
+
+    if (gen?.text && !options.signal?.aborted) {
+        const cleaned = cleanAiSummaryOutput(gen.text, maxChars);
+        const langValid = !isBangla || /[\u0980-\u09FF]/.test(cleaned);
+        if (cleaned.length >= 25 && langValid) {
+            const result: WholeArticleSummaryResult = {
+                summary: cleaned,
+                provider: gen.provider,
+                isLlm: true,
+            };
+            void saveAiCacheEntry(cacheKey, 'whole_summary', gen.provider, result).catch(() => {});
+            if (preset === 'card' && articleKey !== 'anon') {
+                void publishFullArticleSummary(articleKey, cleaned, { contentHash }).catch(() => {});
+            }
+            return result;
+        }
+    }
+
+    return {
+        summary: offlineSummary,
+        provider: 'Offline Semantic QA',
+        isLlm: false,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 6. Smart Photo Card Copy & Highlight Generator
 // ---------------------------------------------------------------------------
 
 export interface PhotoCardCopySuggestion {
@@ -504,11 +811,11 @@ function buildOfflinePhotoCardCopy(
     body: string,
     ratioId: string
 ): PhotoCardCopySuggestion {
+    const limits = getPhotoCardSummaryLimits(ratioId);
     const cleanTitle = normalizeBanglaText(title || '').trim();
-    const maxHeadlineChars = ratioId === '9:16' || ratioId === '4:5' ? 68 : 88;
     let headline = cleanTitle;
-    if (headline.length > maxHeadlineChars) {
-        const cut = headline.slice(0, maxHeadlineChars);
+    if (headline.length > limits.maxHeadlineChars) {
+        const cut = headline.slice(0, limits.maxHeadlineChars);
         const lastSpace = cut.lastIndexOf(' ');
         headline = `${(lastSpace > 30 ? cut.slice(0, lastSpace) : cut).trim()}…`;
     }
@@ -529,39 +836,64 @@ function buildOfflinePhotoCardCopy(
     }
 
     const subtitle = generateExtractiveSummary(stripHtmlTags(body || ''), cleanTitle, {
-        maxChars: ratioId === '16:9' ? 160 : 190,
-        maxSentences: 2,
+        maxChars: limits.maxChars,
+        maxSentences: limits.maxSentences,
     });
 
     return {
         headline,
         subtitle,
-        provider: 'Offline NLP',
+        provider: 'Offline Semantic QA',
     };
 }
 
 export async function suggestPhotoCardCopy(
-    article: { title: string; content?: string; summary?: string | null },
-    ratioId: string
+    article: { id?: string; title: string; content?: string; summary?: string | null },
+    ratioId: string,
+    options: { forceRefresh?: boolean } = {}
 ): Promise<PhotoCardCopySuggestion> {
-    const body = article.summary || article.content || '';
+    const limits = getPhotoCardSummaryLimits(ratioId);
+    // Prefer full scraped article body over truncated RSS summary
+    const rawContent = article.content ? stripHtmlTags(article.content).trim() : '';
+    const body = rawContent.length >= 80 ? rawContent : article.summary || rawContent;
     const offline = buildOfflinePhotoCardCopy(article.title, body, ratioId);
 
+    const cacheKey = article.id
+        ? `photocard_copy::${limits.normalizedRatio}::${article.id}::${shortHash(article.title + body.slice(0, 600))}`
+        : null;
+
+    if (cacheKey && !options.forceRefresh) {
+        try {
+            const cached = await getAiCacheEntry<PhotoCardCopySuggestion>(cacheKey);
+            if (cached?.payload?.headline && cached?.payload?.subtitle) {
+                return cached.payload;
+            }
+        } catch {
+            // ignore cache error
+        }
+    }
+
     const gen = await runLocalGeneration({
-        systemPrompt:
-            'You are a Bangladeshi social-media news designer creating copy for a 1080p news Photo Card. Write in punchy, factual Bangla (বাংলা). Return strictly:\nHEADLINE: (1 crisp headline <= 70 chars with the 2 most impactful words wrapped in **double asterisks**)\nSUBTITLE: (1 concise 18–26 word summary sentence)',
-        prompt: `Aspect Ratio: ${ratioId}\nOriginal Headline: ${article.title}\nArticle Excerpt: ${stripHtmlTags(body).slice(0, 1200)}`,
-        maxTokens: 220,
+        systemPrompt: `You are a Bangladeshi social-media news designer creating copy for a 1080p news Photo Card. Write in punchy, factual Bangla (বাংলা). Return strictly:\nHEADLINE: (1 crisp headline <= ${limits.maxHeadlineChars} chars with the 2 most impactful words wrapped in **double asterisks**)\nSUBTITLE: (1 concise ${limits.maxSentences}-sentence summary under ${limits.maxChars} chars capturing the full news gist without repeating the headline)`,
+        prompt: `Aspect Ratio: ${limits.normalizedRatio}\nOriginal Headline: ${article.title}\nFull Article:\n${body.slice(0, 3500)}`,
+        maxTokens: 280,
         temperature: 0.3,
         timeoutMs: 25000,
     });
 
     if (gen?.text && /[\u0980-\u09FF]/.test(gen.text)) {
         const hMatch = gen.text.match(/HEADLINE\s*:\s*(.+)/i);
-        const sMatch = gen.text.match(/SUBTITLE\s*:\s*(.+)/i);
+        const sMatch = gen.text.match(/SUBTITLE\s*:\s*([\s\S]+)/i);
         const headline = hMatch?.[1]?.trim() || offline.headline;
-        const subtitle = sMatch?.[1]?.trim() || offline.subtitle;
-        return { headline, subtitle, provider: gen.provider };
+        const rawSubtitle = sMatch?.[1]?.trim() || '';
+        const subtitle = rawSubtitle
+            ? cleanAiSummaryOutput(rawSubtitle, limits.maxChars)
+            : offline.subtitle;
+        const result: PhotoCardCopySuggestion = { headline, subtitle, provider: gen.provider };
+        if (cacheKey) {
+            void saveAiCacheEntry(cacheKey, 'photocard_copy', gen.provider, result).catch(() => {});
+        }
+        return result;
     }
 
     return offline;
