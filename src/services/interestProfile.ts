@@ -2,6 +2,12 @@ import { normalizeCategoryId } from '../utils/categories';
 import { getValidTimestamp } from '../utils/dateUtils';
 import { normalizeBanglaText, stripHtmlTags } from '../utils/articleCleaner';
 import {
+  buildArticleEmbeddingText,
+  computeBuiltinSemanticVector,
+  cosineSimilarity,
+  updateInterestCentroidVector,
+} from './localAi/embeddingEngine';
+import {
   getPreference,
   setPreference,
   PREFERENCE_KEYS,
@@ -23,6 +29,8 @@ export interface UserInterestProfile {
   categories: Record<string, InterestFeatureWeight>;
   sources: Record<string, InterestFeatureWeight>;
   keywords: Record<string, InterestFeatureWeight>;
+  /** L2-normalized semantic centroid vector learned from engaged articles (Pillar 1). */
+  interestVector?: number[];
 }
 
 export interface ArticleEngagementSignal {
@@ -294,7 +302,14 @@ export function applyEngagementToProfile(
     categories: { ...base.categories },
     sources: { ...base.sources },
     keywords: { ...base.keywords },
+    interestVector: base.interestVector ? [...base.interestVector] : undefined,
   };
+
+  const articleText = buildArticleEmbeddingText(signal.article);
+  if (articleText.length >= 6) {
+    const articleVec = computeBuiltinSemanticVector(articleText);
+    next.interestVector = updateInterestCentroidVector(next.interestVector, articleVec, engagement * 0.65);
+  }
 
   const categoryKey = signal.article.category ? normalizeCategoryId(signal.article.category) : '';
   if (categoryKey && categoryKey !== 'All') {
@@ -338,10 +353,16 @@ export function applyQuickSkipToProfile(
     categories: { ...base.categories },
     sources: { ...base.sources },
     keywords: { ...base.keywords },
+    interestVector: base.interestVector ? [...base.interestVector] : undefined,
   };
 
   const skipDelta = -0.22;
   const primary = valid[0];
+  const skipText = buildArticleEmbeddingText(primary);
+  if (skipText.length >= 6 && next.interestVector && next.interestVector.length > 0) {
+    const skipVec = computeBuiltinSemanticVector(skipText);
+    next.interestVector = updateInterestCentroidVector(next.interestVector, skipVec, skipDelta * 0.4, 0.98);
+  }
   const categoryKey = primary.category ? normalizeCategoryId(primary.category) : '';
   if (categoryKey && categoryKey !== 'All') {
     updateFeatureWeight(next.categories, categoryKey, skipDelta * 0.8, CATEGORY_HALF_LIFE_MS, now);
@@ -380,9 +401,15 @@ export function applyBookmarkToProfile(
     categories: { ...base.categories },
     sources: { ...base.sources },
     keywords: { ...base.keywords },
+    interestVector: base.interestVector ? [...base.interestVector] : undefined,
   };
 
   const bookmarkDelta = 0.55;
+  const bookmarkText = buildArticleEmbeddingText(article);
+  if (bookmarkText.length >= 6) {
+    const bookmarkVec = computeBuiltinSemanticVector(bookmarkText);
+    next.interestVector = updateInterestCentroidVector(next.interestVector, bookmarkVec, bookmarkDelta * 0.7);
+  }
   const categoryKey = article.category ? normalizeCategoryId(article.category) : '';
   if (categoryKey && categoryKey !== 'All') {
     updateFeatureWeight(next.categories, categoryKey, bookmarkDelta * 1.0, CATEGORY_HALF_LIFE_MS, now);
@@ -474,7 +501,19 @@ export function scoreArticleInterest(
     }
   }
 
-  const affinity = 0.36 * catAffinity + 0.44 * kwAffinity + 0.20 * srcAffinity + followedBoost;
+  // 4. Semantic vector affinity in [-1, 1] (bridges synonyms & Bangla<->English concepts)
+  let semanticAffinity = 0;
+  if (Array.isArray(profile.interestVector) && profile.interestVector.length > 0) {
+    const articleText = buildArticleEmbeddingText(article);
+    if (articleText.length >= 6) {
+      const articleVec = computeBuiltinSemanticVector(articleText);
+      semanticAffinity = Math.tanh(cosineSimilarity(articleVec, profile.interestVector) * 2.2);
+    }
+  }
+
+  const affinity = Array.isArray(profile.interestVector) && profile.interestVector.length > 0
+    ? 0.28 * catAffinity + 0.34 * kwAffinity + 0.16 * srcAffinity + 0.22 * semanticAffinity + followedBoost
+    : 0.36 * catAffinity + 0.44 * kwAffinity + 0.20 * srcAffinity + followedBoost;
 
   // Gradually ramp personalization strength as the user accumulates reading signals (1 -> 5+)
   const confidence = Math.min(1, profile.totalSignals / 5);

@@ -1,5 +1,12 @@
 import React, { useState, useEffect, useMemo, useRef, lazy } from 'react';
-import { X, ExternalLink, Clock, Link2, Check, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff, ShieldCheck, Copy, Eraser, Globe, Undo2 } from 'lucide-react';
+import { X, ExternalLink, Clock, Link2, Check, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff, ShieldCheck, Copy, Eraser, Globe, Undo2, Languages, Sparkles, Send } from 'lucide-react';
+import {
+    askArticleQuestion,
+    translateArticleLocally,
+    type ArticleQaResponse,
+    type TranslatedArticlePayload,
+} from '../services/localAi/aiFeatures';
+import { detectTextLanguage } from '../services/localAi/generativeEngine';
 import { scrapeArticle, scrapeArticleWithVerification, cleanArticleDom, isFooterOrBoilerplate, isBodyRelevantToTitle } from '../services/articleScraper';
 import { wasHostChallengeDetected } from '../services/scraperHttp';
 import { isTauriDesktop } from '../services/webviewScraper';
@@ -101,6 +108,15 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     const [savedOffline, setSavedOffline] = useState(false);
     const [showRevisions, setShowRevisions] = useState(false);
     const [linkCopied, setLinkCopied] = useState(false);
+    const [translation, setTranslation] = useState<TranslatedArticlePayload | null>(null);
+    const [showTranslated, setShowTranslated] = useState(false);
+    const [translating, setTranslating] = useState(false);
+    const [translationError, setTranslationError] = useState<string | null>(null);
+    const [showAiQa, setShowAiQa] = useState(false);
+    const [qaInput, setQaInput] = useState('');
+    const [qaExcerpt, setQaExcerpt] = useState<string | null>(null);
+    const [qaLoading, setQaLoading] = useState(false);
+    const [qaHistory, setQaHistory] = useState<Array<{ question: string; response: ArticleQaResponse }>>([]);
     const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const [contextMenu, setContextMenu] = useState<{
         x: number;
@@ -115,8 +131,16 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     const cleanerToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
-    // Check offline status on mount
+    // Check offline status on mount & reset per-article AI state
     useEffect(() => {
+        setTranslation(null);
+        setShowTranslated(false);
+        setTranslating(false);
+        setTranslationError(null);
+        setShowAiQa(false);
+        setQaInput('');
+        setQaExcerpt(null);
+        setQaHistory([]);
         let cancelled = false;
         const checkStatus = async () => {
             if (news.id) {
@@ -773,6 +797,69 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         [currentRevisionSource]
     );
 
+    const articleLang = useMemo(
+        () => detectTextLanguage(`${news.title || ''} ${(fullContent || news.content || '').slice(0, 250)}`),
+        [news.title, fullContent, news.content]
+    );
+
+    const handleToggleTranslate = async () => {
+        if (showTranslated) {
+            setShowTranslated(false);
+            return;
+        }
+        if (translation) {
+            setShowTranslated(true);
+            return;
+        }
+        if (translating) return;
+        setTranslating(true);
+        setTranslationError(null);
+        try {
+            const targetLang: 'bn' | 'en' = articleLang === 'en' ? 'bn' : 'en';
+            const bodySource = fullContent || news.content || news.shortContent || '';
+            const res = await translateArticleLocally(news.id || news.link, news.title || '', bodySource, targetLang);
+            if ('error' in res) {
+                setTranslationError(res.error);
+            } else {
+                setTranslation(res);
+                setShowTranslated(true);
+            }
+        } catch {
+            setTranslationError('অনুবাদ করতে সমস্যা হয়েছে।');
+        } finally {
+            setTranslating(false);
+        }
+    };
+
+    const handleAskArticle = async (questionText: string, excerptOverride?: string) => {
+        const q = questionText.trim();
+        if (!q || qaLoading) return;
+        setShowAiQa(true);
+        setQaLoading(true);
+        const excerptToUse = excerptOverride ?? qaExcerpt ?? undefined;
+        try {
+            const bodySource = fullContent || news.content || news.shortContent || news.summary || '';
+            const response = await askArticleQuestion(
+                { id: news.id, title: news.title || '', content: bodySource, source: news.source },
+                q,
+                excerptToUse
+            );
+            setQaHistory((prev) => [...prev, { question: q, response }]);
+            setQaInput('');
+            setQaExcerpt(null);
+        } finally {
+            setQaLoading(false);
+        }
+    };
+
+    const handleExplainSelectedText = () => {
+        if (!contextMenu?.selectedText) return;
+        const selected = contextMenu.selectedText;
+        setContextMenu(null);
+        setQaExcerpt(selected);
+        void handleAskArticle('নির্বাচিত অংশটি সহজ বাংলায় ব্যাখ্যা করুন।', selected);
+    };
+
     return (
         <>
             <div
@@ -881,7 +968,40 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                             })()}
                         </div>
 
-                        <h2 className="modal-title">{title}</h2>
+                        <h2 className="modal-title">
+                            {showTranslated && translation ? translation.translatedTitle : title}
+                        </h2>
+
+                        {translationError && (
+                            <div className="modal-ai-notice" role="status">
+                                <Languages size={15} />
+                                <span>{translationError}</span>
+                                <button
+                                    type="button"
+                                    className="modal-ai-notice-close"
+                                    onClick={() => setTranslationError(null)}
+                                    aria-label="বার্তা বন্ধ করুন"
+                                >
+                                    <X size={14} />
+                                </button>
+                            </div>
+                        )}
+
+                        {showTranslated && translation && (
+                            <div className="modal-translation-banner" role="status">
+                                <span>
+                                    <Languages size={14} />{' '}
+                                    {translation.targetLang === 'bn' ? 'বাংলায় অনূদিত' : 'Translated to English'} · {translation.provider}
+                                </span>
+                                <button
+                                    type="button"
+                                    className="modal-translation-toggle"
+                                    onClick={() => setShowTranslated(false)}
+                                >
+                                    মূল লেখা দেখুন
+                                </button>
+                            </div>
+                        )}
 
                         {!loading &&
                             isTauriDesktop() &&
@@ -943,7 +1063,11 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                                         style={{ fontSize: `${fontSize}px` }}
                                         onContextMenu={handleArticleContextMenu}
                                     >
-                                        {displayContentHtml ? (
+                                        {showTranslated && translation ? (
+                                            translation.translatedParagraphs.map((paragraph, index) => (
+                                                <p key={`tr-${index}`}>{paragraph}</p>
+                                            ))
+                                        ) : displayContentHtml ? (
                                             sanitizedMainResult.ok && sanitizedMainResult.html ? (
                                                 <div dangerouslySetInnerHTML={{ __html: sanitizedMainResult.html }} />
                                             ) : !sanitizedMainResult.ok ? (
@@ -1001,7 +1125,116 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                             </div>
                         )}
 
+                        {showAiQa && (
+                            <section className="modal-ai-qa-panel fade-in" aria-label="AI প্রশ্নোত্তর">
+                                <div className="modal-ai-qa-head">
+                                    <span className="modal-ai-qa-title">
+                                        <Sparkles size={15} />
+                                        এই প্রতিবেদন সম্পর্কে জিজ্ঞাসা করুন (লোকাল AI)
+                                    </span>
+                                    <button
+                                        type="button"
+                                        className="modal-ai-notice-close"
+                                        onClick={() => setShowAiQa(false)}
+                                        aria-label="AI প্যানেল বন্ধ করুন"
+                                    >
+                                        <X size={15} />
+                                    </button>
+                                </div>
+
+                                <div className="modal-ai-qa-chips">
+                                    {['মূল পয়েন্ট কী?', 'এটি কেন গুরুত্বপূর্ণ?', 'সহজ ভাষায় ব্যাখ্যা করুন'].map((chip) => (
+                                        <button
+                                            key={chip}
+                                            type="button"
+                                            className="modal-ai-qa-chip"
+                                            onClick={() => void handleAskArticle(chip)}
+                                            disabled={qaLoading}
+                                        >
+                                            {chip}
+                                        </button>
+                                    ))}
+                                </div>
+
+                                {qaExcerpt && (
+                                    <div className="modal-ai-qa-excerpt">
+                                        <span>নির্বাচিত অংশ: “{qaExcerpt.slice(0, 120)}”</span>
+                                        <button type="button" onClick={() => setQaExcerpt(null)} aria-label="অংশ সরান">
+                                            <X size={12} />
+                                        </button>
+                                    </div>
+                                )}
+
+                                {qaHistory.length > 0 && (
+                                    <div className="modal-ai-qa-messages">
+                                        {qaHistory.map((item, idx) => (
+                                            <div key={idx} className="modal-ai-qa-entry">
+                                                <div className="modal-ai-qa-q">{item.question}</div>
+                                                <div className="modal-ai-qa-a">
+                                                    <p>{item.response.answer}</p>
+                                                    <span className="modal-ai-qa-provider">{item.response.provider}</span>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+
+                                <form
+                                    className="modal-ai-qa-form"
+                                    onSubmit={(e) => {
+                                        e.preventDefault();
+                                        void handleAskArticle(qaInput);
+                                    }}
+                                >
+                                    <input
+                                        type="text"
+                                        className="modal-ai-qa-input"
+                                        value={qaInput}
+                                        onChange={(e) => setQaInput(e.target.value)}
+                                        placeholder="প্রতিবেদনটি নিয়ে যেকোনো প্রশ্ন লিখুন..."
+                                        disabled={qaLoading}
+                                    />
+                                    <button
+                                        type="submit"
+                                        className="modal-ai-qa-submit"
+                                        disabled={qaLoading || !qaInput.trim()}
+                                        aria-label="প্রশ্ন পাঠান"
+                                    >
+                                        {qaLoading ? <Loader size={15} className="spin" /> : <Send size={15} />}
+                                    </button>
+                                </form>
+                            </section>
+                        )}
+
                         <div className="modal-actions">
+                            <button
+                                type="button"
+                                className={`modal-action-btn ${showTranslated ? 'is-bookmarked' : ''}`}
+                                onClick={handleToggleTranslate}
+                                disabled={translating}
+                                title={articleLang === 'en' ? 'বাংলায় অনুবাদ করুন' : 'ইংরেজিতে অনুবাদ করুন'}
+                            >
+                                {translating ? <Loader size={16} className="spin" /> : <Languages size={16} strokeWidth={2} />}
+                                <span>
+                                    {translating
+                                        ? 'অনুবাদ হচ্ছে...'
+                                        : showTranslated
+                                          ? 'মূল লেখা'
+                                          : articleLang === 'en'
+                                            ? 'বাংলায় অনুবাদ'
+                                            : 'অনুবাদ (EN)'}
+                                </span>
+                            </button>
+
+                            <button
+                                type="button"
+                                className={`modal-action-btn ${showAiQa ? 'is-bookmarked' : ''}`}
+                                onClick={() => setShowAiQa((prev) => !prev)}
+                                title="এই প্রতিবেদন সম্পর্কে লোকাল AI-কে প্রশ্ন করুন"
+                            >
+                                <Sparkles size={16} strokeWidth={2} />
+                                <span>AI প্রশ্ন</span>
+                            </button>
                             <button
                                 type="button"
                                 className={`modal-action-btn ${isBookmarked ? 'is-bookmarked' : ''}`}
@@ -1094,6 +1327,19 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                     >
                         <Copy size={15} />
                         <span>কপি করুন</span>
+                    </button>
+
+                    <button
+                        type="button"
+                        role="menuitem"
+                        className="cleaner-context-item cleaner-context-item-accent"
+                        onClick={handleExplainSelectedText}
+                    >
+                        <Sparkles size={15} />
+                        <div className="cleaner-context-item-text">
+                            <span>AI দিয়ে ব্যাখ্যা করুন</span>
+                            <small>প্রতিবেদনের আলোকে সহজ ব্যাখ্যা</small>
+                        </div>
                     </button>
 
                     <div className="cleaner-context-divider" role="separator" />

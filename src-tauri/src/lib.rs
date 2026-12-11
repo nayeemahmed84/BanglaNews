@@ -1,6 +1,7 @@
 mod db;
 mod db_commands;
 mod db_pool;
+mod local_ai;
 mod migrations;
 mod search;
 mod updater;
@@ -65,6 +66,9 @@ pub fn run() {
             updater::apply_update_now,
             webview_scraper::scrape_rendered_html,
             webview_scraper::verify_and_scrape_html,
+            local_ai::local_ai_probe,
+            local_ai::local_ai_chat,
+            local_ai::local_ai_embed,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -111,3 +111,17 @@
     border: 1px solid rgba(255, 255, 255, 0.14);
     color: #e2e8f0;
 }
+
+.calm-mode-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-left: auto;
+    border-style: dashed;
+}
+
+.calm-mode-btn.active {
+    background: linear-gradient(135deg, #0d9488 0%, #059669 100%);
+    color: #ffffff;
+    border-color: transparent;
+}

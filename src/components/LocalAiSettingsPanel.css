@@ -1,0 +1,134 @@
+.local-ai-settings {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.local-ai-hero {
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: rgba(var(--primary-rgb, 0, 106, 78), 0.08);
+    border: 1px solid rgba(var(--primary-rgb, 0, 106, 78), 0.24);
+}
+
+.local-ai-hero-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--primary, #006a4e);
+    margin-bottom: 4px;
+}
+
+.local-ai-hero-title h4 {
+    margin: 0;
+    font-size: 0.94rem;
+}
+
+.local-ai-hero p {
+    margin: 0;
+    font-size: 0.82rem;
+    color: var(--text-muted);
+    line-height: 1.5;
+}
+
+.local-ai-status-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    font-size: 0.82rem;
+    background: rgba(16, 185, 129, 0.12);
+    color: var(--primary, #006a4e);
+}
+
+.local-ai-cap-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+}
+
+.local-ai-cap-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    background: rgba(148, 163, 184, 0.14);
+    color: var(--text-muted);
+}
+
+.local-ai-cap-pill.ok {
+    background: rgba(16, 185, 129, 0.14);
+    color: #059669;
+}
+
+[data-theme='dark'] .local-ai-cap-pill.ok {
+    color: #34d399;
+}
+
+.local-ai-server-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 8px;
+}
+
+.local-ai-input {
+    flex: 1 1 200px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-color, rgba(148, 163, 184, 0.35));
+    background: var(--bg-card, #ffffff);
+    color: var(--text-main);
+    font-size: 0.84rem;
+}
+
+.local-ai-probe-info {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+    font-size: 0.78rem;
+    font-weight: 600;
+}
+
+.local-ai-probe-info.ok {
+    color: #059669;
+}
+
+.local-ai-probe-info.warn {
+    color: #b45309;
+}
+
+.local-ai-model-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+}
+
+.local-ai-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-muted);
+}
+
+.local-ai-onnx-row {
+    margin-top: 8px;
+}
+
+.local-ai-toggle-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+    font-size: 0.86rem;
+    cursor: pointer;
+}

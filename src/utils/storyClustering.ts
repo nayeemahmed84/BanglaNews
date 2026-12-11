@@ -6,6 +6,11 @@
  */
 
 import { compareByPubDateDesc, getValidTimestamp } from './dateUtils';
+import {
+    computeBuiltinSemanticVector,
+    cosineSimilarity,
+    normalizeL2,
+} from '../services/localAi/embeddingEngine';
 import type { NewsArticle } from '../types';
 
 export interface ArticleSimilarityOptions {
@@ -41,6 +46,8 @@ interface WeightedVector {
 interface SimilarityFeatures {
     titleVec: WeightedVector;
     bodyVec: WeightedVector;
+    semanticVec: Float32Array;
+    hasBangla: boolean;
     titleNgrams: Set<string>;
     hasLead: boolean;
     category: string | null;
@@ -425,9 +432,21 @@ function computePairSimilarity(
         }
     }
 
-    // Require minimum concrete evidence so a single common word never clusters unrelated stories
-    if (totalShared < 2 && charSim < 0.48) {
+    // Cross-lingual & paraphrase semantic vector similarity (Bangla <-> English concept bridge)
+    const semanticSim = cosineSimilarity(featA.semanticVec, featB.semanticVec);
+    const isCrossScriptPair = featA.hasBangla !== featB.hasBangla;
+
+    // Require minimum concrete evidence so a single common word never clusters unrelated stories,
+    // unless strong cross-lingual / paraphrase semantic alignment clearly connects the two articles
+    const strongSemanticMatch = isCrossScriptPair ? semanticSim >= 0.46 : semanticSim >= 0.64;
+    if (totalShared < 2 && charSim < 0.48 && !strongSemanticMatch) {
         return 0;
+    }
+
+    if (strongSemanticMatch) {
+        combined = Math.max(combined, isCrossScriptPair ? semanticSim * 0.78 : semanticSim * 0.68);
+    } else if (semanticSim >= 0.38 && combined >= 0.14) {
+        combined = 0.78 * combined + 0.22 * semanticSim;
     }
 
     // Category coherence adjustment
@@ -454,16 +473,27 @@ function buildClusterCentroid<T extends Partial<NewsArticle>>(
     const titleNgrams = new Set<string>();
     let hasLead = false;
 
+    const dims = members[0]?.semanticVec.length ?? 0;
+    const centroidSemantic = new Float32Array(dims);
+
     for (const m of members) {
         titleTokens.push(...m.titleTokens);
         bodyTokens.push(...m.bodyTokens);
         for (const ng of m.titleNgrams) titleNgrams.add(ng);
         if (m.hasLead) hasLead = true;
+        if (dims > 0 && m.semanticVec.length === dims) {
+            for (let i = 0; i < dims; i++) {
+                centroidSemantic[i] += m.semanticVec[i];
+            }
+        }
     }
+    if (dims > 0) normalizeL2(centroidSemantic);
 
     return {
         titleVec: buildWeightedVector(titleTokens, idfMap),
         bodyVec: buildWeightedVector(bodyTokens, idfMap),
+        semanticVec: centroidSemantic,
+        hasBangla: members.some((m) => m.hasBangla),
         titleNgrams,
         hasLead,
         category: members[0].category,
@@ -491,6 +521,8 @@ function prepareFeatures<T extends Partial<NewsArticle>>(
             timestamp: getValidTimestamp(article),
             titleTokens,
             bodyTokens,
+            semanticVec: computeBuiltinSemanticVector(`${title} ${title} ${leadRaw}`),
+            hasBangla: /[\u0980-\u09FF]/.test(title),
             hasLead: leadTokens.length >= 3,
             titleNgrams: buildCharNgrams(titleTokens, 4),
         };

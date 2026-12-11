@@ -126,6 +126,18 @@ pub fn builtin_migrations() -> Vec<MigrationSpec> {
                 .to_string(),
             ),
         },
+        MigrationSpec {
+            version: 10,
+            name: "010_ai_embeddings".to_string(),
+            up_sql: include_str!("../../src/services/database/migrations/010_ai_embeddings.sql")
+                .to_string(),
+            down_sql: Some(
+                include_str!(
+                    "../../src/services/database/migrations/010_ai_embeddings_down.sql"
+                )
+                .to_string(),
+            ),
+        },
     ]
 }
 

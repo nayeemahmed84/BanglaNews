@@ -23,6 +23,8 @@ export const PREFERENCE_KEYS = Object.freeze({
     LAST_VISIT_TIME: 'last_visit_time',
     USER_INTEREST_PROFILE: 'user_interest_profile_v1',
     UNREAD_SORT_MODE: 'unread_sort_mode',
+    LOCAL_AI_CONFIG: 'local_ai_config_v1',
+    CALM_MODE_ENABLED: 'calm_mode_enabled',
     LEGACY_USER_DATA_MIGRATED: '__migration_legacy_user_data_v1',
     LEGACY_OFFLINE_MIGRATED: '__migration_legacy_offline_articles_v1',
     LEGACY_CUTOVER_COMPLETED: '__migration_legacy_cutover_v1',

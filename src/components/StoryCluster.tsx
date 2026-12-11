@@ -1,7 +1,11 @@
 import React, { useState } from 'react';
 import NewsCard from './NewsCard';
-import { ChevronDown, ChevronUp, Layers, CheckCheck, Check } from 'lucide-react';
+import { ChevronDown, ChevronUp, Layers, CheckCheck, Check, Sparkles, Loader2 } from 'lucide-react';
 import { formatPublicationTime } from '../utils/dateUtils';
+import {
+    synthesizeStoryCluster,
+    type ClusterSynthesisPayload,
+} from '../services/localAi/aiFeatures';
 import type { NewsArticle } from '../types';
 import './StoryCluster.css';
 
@@ -32,9 +36,29 @@ const StoryCluster = ({
     onMarkAllRead
 }: StoryClusterProps) => {
     const [isExpanded, setIsExpanded] = useState(true);
+    const [showSynthesis, setShowSynthesis] = useState(false);
+    const [synthesisLoading, setSynthesisLoading] = useState(false);
+    const [synthesis, setSynthesis] = useState<ClusterSynthesisPayload | null>(null);
     const { primary, related = [], count, sources = [] } = cluster;
 
     const allArticles = [primary, ...related].filter(Boolean);
+
+    const handleToggleSynthesis = async (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
+        if (showSynthesis) {
+            setShowSynthesis(false);
+            return;
+        }
+        setShowSynthesis(true);
+        if (synthesis || synthesisLoading) return;
+        setSynthesisLoading(true);
+        try {
+            const result = await synthesizeStoryCluster(allArticles);
+            setSynthesis(result);
+        } finally {
+            setSynthesisLoading(false);
+        }
+    };
     const hasReadSet = readIds instanceof Set;
     const isPrimaryRead = hasReadSet ? readIds.has(primary.id) : Boolean(isRead);
     const unreadCount = hasReadSet
@@ -94,7 +118,63 @@ const StoryCluster = ({
                         {isExpanded ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
                     </span>
                 </button>
+                {allArticles.length > 1 && (
+                    <button
+                        type="button"
+                        className={`cluster-ai-btn ${showSynthesis ? 'active' : ''}`}
+                        onClick={handleToggleSynthesis}
+                        title="সব সূত্র মিলিয়ে একনজরে AI সারাংশ ও তুলনা দেখুন"
+                        aria-expanded={showSynthesis}
+                    >
+                        {synthesisLoading ? (
+                            <Loader2 size={13} className="spin" />
+                        ) : (
+                            <Sparkles size={13} />
+                        )}
+                        <span>AI তুলনা</span>
+                    </button>
+                )}
             </div>
+
+            {showSynthesis && (
+                <div className="cluster-synthesis-panel fade-in" role="region" aria-label="বহু-সূত্র AI বিশ্লেষণ">
+                    <div className="cluster-synthesis-head">
+                        <span className="cluster-synthesis-title">
+                            <Sparkles size={14} />
+                            একনজরে সব সূত্রের সারাংশ
+                        </span>
+                        {synthesis?.provider && (
+                            <span className="cluster-synthesis-provider">{synthesis.provider}</span>
+                        )}
+                    </div>
+                    {synthesisLoading ? (
+                        <p className="cluster-synthesis-loading">সব সূত্রের প্রতিবেদন বিশ্লেষণ করা হচ্ছে...</p>
+                    ) : synthesis ? (
+                        <>
+                            {synthesis.overview && (
+                                <p className="cluster-synthesis-overview">{synthesis.overview}</p>
+                            )}
+                            {synthesis.keyPoints.length > 0 && (
+                                <ul className="cluster-synthesis-points">
+                                    {synthesis.keyPoints.map((pt, i) => (
+                                        <li key={i}>{pt}</li>
+                                    ))}
+                                </ul>
+                            )}
+                            {synthesis.sourceAngles.length > 1 && (
+                                <div className="cluster-synthesis-angles">
+                                    <div className="cluster-synthesis-sublabel">কোন পত্রিকা কী জোর দিয়েছে:</div>
+                                    {synthesis.sourceAngles.map((sa, i) => (
+                                        <div key={`${sa.source}-${i}`} className="cluster-angle-row">
+                                            <strong>{sa.source}:</strong> <span>{sa.angle}</span>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </>
+                    ) : null}
+                </div>
+            )}
 
             <div className="primary-article">
                 <NewsCard

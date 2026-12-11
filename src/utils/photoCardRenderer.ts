@@ -28,6 +28,8 @@ export interface PhotoCardRenderOptions {
   ctaText: string;
   articleUrl?: string | null;
   showQr?: boolean;
+  /** Optional transparent foreground cutout PNG for Magazine Depth headline-behind-subject layering */
+  cutoutImageUrl?: string | null;
 }
 
 const FONT_FAMILY =
@@ -331,6 +333,7 @@ export async function renderPhotoCardToCanvas(
     ctaText,
     articleUrl = null,
     showQr = false,
+    cutoutImageUrl = null,
   } = options;
 
   const trimmedSummary = showSummary ? String(summary || '').trim() : '';
@@ -357,9 +360,10 @@ export async function renderPhotoCardToCanvas(
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  const [photoImg, iconImg] = await Promise.all([
+  const [photoImg, iconImg, cutoutImg] = await Promise.all([
     hasUsableImage && imageUrl ? loadImage(imageUrl) : Promise.resolve(null),
     loadImage('/icon.png', 1500),
+    cutoutImageUrl ? loadImage(cutoutImageUrl, 3000) : Promise.resolve(null),
   ]);
 
   const headlineFontSize = getHeadlineFontSize(title, template, ratio.id, hasSummary);
@@ -838,6 +842,27 @@ export async function renderPhotoCardToCanvas(
   scrim.addColorStop(1, 'rgba(2, 6, 23, 0.96)');
   ctx.fillStyle = scrim;
   ctx.fillRect(0, 0, W, H);
+
+  // Magazine Depth effect: when foreground subject cutout is enabled, draw headline behind subject silhouette
+  if (cutoutImg && photoImg) {
+    ctx.save();
+    ctx.globalAlpha = 0.24;
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `800 ${Math.round(headlineFontSize * 1.45)}px ${FONT_FAMILY}`;
+    ctx.textBaseline = 'top';
+    const magWords = title.replace(/\*\*/g, '').trim().split(/\s+/).slice(0, 4).join(' ');
+    ctx.fillText(magWords, 28, Math.round(H * 0.16), W - 56);
+    ctx.restore();
+
+    drawCoverImage(ctx, cutoutImg, 0, 0, W, H, focalY, 0, photoZoom, photoPanX, photoPanY);
+    // Re-apply bottom legibility gradient so lower Bangla text stays crisp
+    const lowerScrim = ctx.createLinearGradient(0, H * 0.5, 0, H);
+    lowerScrim.addColorStop(0, 'rgba(2, 6, 23, 0)');
+    lowerScrim.addColorStop(0.55, 'rgba(2, 6, 23, 0.82)');
+    lowerScrim.addColorStop(1, 'rgba(2, 6, 23, 0.97)');
+    ctx.fillStyle = lowerScrim;
+    ctx.fillRect(0, H * 0.5, W, H * 0.5);
+  }
 
   // Topbar ribbon
   const ribbonText = showCategory && category ? category : 'সংবাদ';

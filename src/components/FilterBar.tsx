@@ -1,4 +1,4 @@
-import { Settings as SettingsIcon } from 'lucide-react';
+import { Settings as SettingsIcon, Shield } from 'lucide-react';
 import { FEED_FILTER_ITEMS } from '../utils/categories';
 import './FilterBar.css';
 
@@ -6,9 +6,19 @@ interface FilterBarProps {
     selectedCategory: string;
     onCategoryChange: (category: string) => void;
     onManageTopics: () => void;
+    calmModeEnabled?: boolean;
+    onToggleCalmMode?: () => void;
+    hiddenDistressingCount?: number;
 }
 
-const FilterBar = ({ selectedCategory, onCategoryChange, onManageTopics }: FilterBarProps) => {
+const FilterBar = ({
+    selectedCategory,
+    onCategoryChange,
+    onManageTopics,
+    calmModeEnabled = false,
+    onToggleCalmMode,
+    hiddenDistressingCount = 0,
+}: FilterBarProps) => {
     return (
         <div className="filter-bar">
             <div className="container filter-content">
@@ -34,6 +44,24 @@ const FilterBar = ({ selectedCategory, onCategoryChange, onManageTopics }: Filte
                         >
                             <SettingsIcon size={14} />
                             ম্যানেজ
+                        </button>
+                    )}
+
+                    {typeof onToggleCalmMode === 'function' && (
+                        <button
+                            type="button"
+                            className={`filter-btn calm-mode-btn ${calmModeEnabled ? 'active' : ''}`}
+                            onClick={onToggleCalmMode}
+                            aria-pressed={calmModeEnabled}
+                            title="শান্ত মোড: সহিংসতা, দুর্ঘটনা ও মর্মান্তিক খবর লুকিয়ে রাখুন (লোকাল AI ফিল্টার)"
+                        >
+                            <Shield size={13} />
+                            <span>
+                                শান্ত মোড
+                                {calmModeEnabled && hiddenDistressingCount > 0
+                                    ? ` (${hiddenDistressingCount} লুকানো)`
+                                    : ''}
+                            </span>
                         </button>
                     )}
                 </div>

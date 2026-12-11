@@ -1,13 +1,35 @@
-import { TrendingUp, Tag } from 'lucide-react';
+import { TrendingUp, Tag, User, Building2, MapPin, Flame } from 'lucide-react';
+import type { EntityType, TrendingEntity } from '../utils/banglaNer';
 import './TrendingBar.css';
 
 interface TrendingBarProps {
     topics?: string[];
+    entities?: TrendingEntity[];
     onTopicClick: (topic: string) => void;
 }
 
-const TrendingBar = ({ topics, onTopicClick }: TrendingBarProps) => {
-    if (!topics || topics.length === 0) return null;
+function renderEntityIcon(type?: EntityType) {
+    switch (type) {
+        case 'person':
+            return <User size={12} />;
+        case 'org':
+            return <Building2 size={12} />;
+        case 'location':
+            return <MapPin size={12} />;
+        case 'event':
+            return <Flame size={12} />;
+        default:
+            return <Tag size={12} />;
+    }
+}
+
+const TrendingBar = ({ topics, entities, onTopicClick }: TrendingBarProps) => {
+    const items: Array<{ text: string; type?: EntityType }> =
+        entities && entities.length > 0
+            ? entities
+            : (topics || []).map((text) => ({ text }));
+
+    if (items.length === 0) return null;
 
     return (
         <div className="trending-bar fade-in">
@@ -17,14 +39,15 @@ const TrendingBar = ({ topics, onTopicClick }: TrendingBarProps) => {
                     <span>আলোচিত:</span>
                 </div>
                 <div className="trending-tags">
-                    {topics.map((topic, index) => (
+                    {items.map((item, index) => (
                         <button
-                            key={index}
-                            className="trending-tag"
-                            onClick={() => onTopicClick(topic)}
+                            key={`${item.text}-${index}`}
+                            type="button"
+                            className={`trending-tag ${item.type ? `trending-tag--${item.type}` : ''}`}
+                            onClick={() => onTopicClick(item.text)}
                         >
-                            <Tag size={12} />
-                            {topic}
+                            {renderEntityIcon(item.type)}
+                            {item.text}
                         </button>
                     ))}
                 </div>

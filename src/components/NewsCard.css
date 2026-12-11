@@ -385,3 +385,14 @@
     font-size: 0.75rem;
     white-space: nowrap;
 }
+
+.reliability-badge.clickbait-flag {
+    background: rgba(245, 158, 11, 0.14);
+    color: #b45309;
+    border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+[data-theme='dark'] .reliability-badge.clickbait-flag {
+    background: rgba(245, 158, 11, 0.2);
+    color: #fbbf24;
+}

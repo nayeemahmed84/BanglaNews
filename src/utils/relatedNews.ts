@@ -1,8 +1,14 @@
 import { compareByPubDateDesc } from './dateUtils';
+import {
+    buildArticleEmbeddingText,
+    computeBuiltinSemanticVector,
+    cosineSimilarity,
+} from '../services/localAi/embeddingEngine';
 import type { NewsArticle } from '../types';
 
 /**
- * Deterministically scores and ranks related articles from `allNews` for `currentNews`.
+ * Deterministically scores and ranks related articles from `allNews` for `currentNews`
+ * using hybrid semantic vector similarity + category + keyword overlap.
  * Excludes the current article and omits zero-relevance candidates.
  */
 export const computeRelatedArticles = <T extends Partial<NewsArticle>>(
@@ -24,6 +30,9 @@ export const computeRelatedArticles = <T extends Partial<NewsArticle>>(
         )
     );
 
+    const currentText = buildArticleEmbeddingText(currentNews);
+    const currentVec = currentText.length >= 6 ? computeBuiltinSemanticVector(currentText) : null;
+
     const scored: { item: T; score: number }[] = [];
     for (const item of allNews) {
         if (!item || item.id === currentNews.id) continue;
@@ -38,6 +47,17 @@ export const computeRelatedArticles = <T extends Partial<NewsArticle>>(
         for (const kw of keywords) {
             if (itemText.includes(kw)) {
                 score += 3;
+            }
+        }
+
+        // Cross-lingual & semantic similarity boost (catches paraphrased & bilingual related stories)
+        if (currentVec) {
+            const candidateText = buildArticleEmbeddingText(item);
+            if (candidateText.length >= 6) {
+                const sim = cosineSimilarity(currentVec, computeBuiltinSemanticVector(candidateText));
+                if (sim >= 0.28) {
+                    score += Number((sim * 12).toFixed(3));
+                }
             }
         }
 

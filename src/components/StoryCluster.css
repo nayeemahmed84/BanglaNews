@@ -283,3 +283,99 @@
     line-height: 1.4;
     color: var(--text-main);
 }
+
+.cluster-ai-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(var(--primary-rgb, 0, 106, 78), 0.35);
+    background: rgba(var(--primary-rgb, 0, 106, 78), 0.08);
+    color: var(--primary, #006a4e);
+    font-size: 0.74rem;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 0.18s ease;
+}
+
+.cluster-ai-btn:hover,
+.cluster-ai-btn.active {
+    background: var(--primary, #006a4e);
+    color: #ffffff;
+}
+
+.cluster-synthesis-panel {
+    padding: 12px 16px;
+    background: rgba(var(--primary-rgb, 0, 106, 78), 0.05);
+    border-bottom: 1px solid var(--glass-hairline);
+    font-size: 0.88rem;
+    line-height: 1.55;
+}
+
+.cluster-synthesis-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.cluster-synthesis-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 800;
+    font-size: 0.82rem;
+    color: var(--primary, #006a4e);
+}
+
+.cluster-synthesis-provider {
+    font-size: 0.7rem;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(var(--primary-rgb, 0, 106, 78), 0.12);
+    color: var(--primary, #006a4e);
+}
+
+.cluster-synthesis-loading {
+    color: var(--text-muted);
+    margin: 4px 0;
+}
+
+.cluster-synthesis-overview {
+    margin: 0 0 8px;
+    color: var(--text-main);
+    font-weight: 500;
+}
+
+.cluster-synthesis-points {
+    margin: 0 0 8px;
+    padding-left: 18px;
+    color: var(--text-main);
+}
+
+.cluster-synthesis-points li {
+    margin-bottom: 3px;
+}
+
+.cluster-synthesis-angles {
+    border-top: 1px dashed var(--glass-hairline);
+    padding-top: 8px;
+    margin-top: 6px;
+}
+
+.cluster-synthesis-sublabel {
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+}
+
+.cluster-angle-row {
+    font-size: 0.82rem;
+    margin-bottom: 3px;
+    color: var(--text-main);
+}

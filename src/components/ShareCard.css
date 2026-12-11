@@ -1355,3 +1355,10 @@
         padding: 1rem;
     }
 }
+
+.sc-smart-frame-note {
+    margin-top: 6px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--primary, #006a4e);
+}

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import DOMPurify from 'dompurify';
-import { X, Search, Clock, Loader2 } from 'lucide-react';
+import { X, Search, Clock, Loader2, Sparkles } from 'lucide-react';
 import {
     searchArticles,
     getSearchSuggestions,
@@ -38,6 +38,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
 }) => {
     const [query, setQuery] = useState('');
     const [sortBy, setSortBy] = useState<NonNullable<SearchParams['sortBy']>>('relevance');
+    const [semanticEnabled, setSemanticEnabled] = useState(true);
     const [results, setResults] = useState<SearchResult[]>([]);
     const [suggestions, setSuggestions] = useState<string[]>([]);
     const [history, setHistory] = useState<SearchHistoryEntry[]>([]);
@@ -53,7 +54,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
     const suggestionSeqRef = useRef(0);
 
     const performSearch = useCallback(
-        async (q: string, sort: NonNullable<SearchParams['sortBy']>) => {
+        async (q: string, sort: NonNullable<SearchParams['sortBy']>, semantic: boolean) => {
             const seq = ++searchSeqRef.current;
 
             if (!q.trim()) {
@@ -76,6 +77,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                     category: selectedCategory !== 'All' ? selectedCategory : undefined,
                     sortBy: sort,
                     highlight: true,
+                    semantic,
                 });
 
                 // Ignore stale responses if a newer search has already been issued
@@ -106,7 +108,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
         if (!isOpen) return;
         if (debounceRef.current) clearTimeout(debounceRef.current);
         debounceRef.current = setTimeout(() => {
-            void performSearch(query, sortBy);
+            void performSearch(query, sortBy, semanticEnabled);
             const trimmed = query.trim();
             if (Array.from(trimmed).length >= 2) {
                 const sSeq = ++suggestionSeqRef.current;
@@ -126,7 +128,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
         return () => {
             if (debounceRef.current) clearTimeout(debounceRef.current);
         };
-    }, [isOpen, query, sortBy, performSearch]);
+    }, [isOpen, query, sortBy, semanticEnabled, performSearch]);
 
     useEffect(() => {
         if (isOpen) {
@@ -217,19 +219,31 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                         <span>
                             {totalCount} টি ফলাফল <span className="search-time">({tookMs}ms)</span>
                         </span>
-                        <select
-                            aria-label="Sort results"
-                            className="search-sort-select"
-                            value={sortBy}
-                            onChange={(e) =>
-                                setSortBy(e.target.value as NonNullable<SearchParams['sortBy']>)
-                            }
-                        >
-                            <option value="relevance">প্রাসঙ্গিকতা</option>
-                            <option value="dateDesc">নতুন আগে</option>
-                            <option value="dateAsc">পুরাতন আগে</option>
-                            <option value="source">উৎস অনুযায়ী</option>
-                        </select>
+                        <div className="search-controls-actions">
+                            <button
+                                type="button"
+                                className={`search-semantic-toggle ${semanticEnabled ? 'active' : ''}`}
+                                onClick={() => setSemanticEnabled((prev) => !prev)}
+                                aria-pressed={semanticEnabled}
+                                title="বাংলা ও ইংরেজি অর্থভিত্তিক (AI Semantic) অনুসন্ধান"
+                            >
+                                <Sparkles size={13} />
+                                <span>AI অর্থভিত্তিক</span>
+                            </button>
+                            <select
+                                aria-label="Sort results"
+                                className="search-sort-select"
+                                value={sortBy}
+                                onChange={(e) =>
+                                    setSortBy(e.target.value as NonNullable<SearchParams['sortBy']>)
+                                }
+                            >
+                                <option value="relevance">প্রাসঙ্গিকতা</option>
+                                <option value="dateDesc">নতুন আগে</option>
+                                <option value="dateAsc">পুরাতন আগে</option>
+                                <option value="source">উৎস অনুযায়ী</option>
+                            </select>
+                        </div>
                     </div>
                 )}
 
@@ -325,6 +339,15 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                                                         {result.category && (
                                                             <span className="search-result-category">
                                                                 {result.category}
+                                                            </span>
+                                                        )}
+                                                        {(result.matchType === 'semantic' || result.matchType === 'hybrid') && (
+                                                            <span
+                                                                className="search-result-semantic-badge"
+                                                                title="অর্থভিত্তিক AI মিল"
+                                                            >
+                                                                <Sparkles size={11} />
+                                                                {result.matchType === 'hybrid' ? 'স্মার্ট মিল' : 'অর্থভিত্তিক'}
                                                             </span>
                                                         )}
                                                     </div>

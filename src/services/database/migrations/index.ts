@@ -6,6 +6,7 @@ import m006UserPreferencesV2 from './006_user_preferences_v2.sql?raw';
 import m007ReadingSessions from './007_reading_sessions.sql?raw';
 import m008ScraperProfiles from './008_scraper_profiles.sql?raw';
 import m009CleanerLearning from './009_cleaner_learning.sql?raw';
+import m010AiEmbeddings from './010_ai_embeddings.sql?raw';
 import type { MigrationDefinition } from '../types.js';
 
 export const MIGRATIONS: readonly MigrationDefinition[] = Object.freeze([
@@ -48,6 +49,11 @@ export const MIGRATIONS: readonly MigrationDefinition[] = Object.freeze([
         version: 9,
         name: '009_cleaner_learning',
         sql: m009CleanerLearning,
+    }),
+    Object.freeze({
+        version: 10,
+        name: '010_ai_embeddings',
+        sql: m010AiEmbeddings,
     }),
 ]);
 

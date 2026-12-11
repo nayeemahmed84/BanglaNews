@@ -54,6 +54,14 @@ import { useClusteredNews, type FeedEntry } from './hooks/useClusteredNews';
 import VirtualizedFeedGrid from './components/VirtualizedFeedGrid';
 import StoryCluster, { type NewsCluster } from './components/StoryCluster';
 import { getTrendingTopics, pruneSummaryMemoryCache } from './utils/textAnalysis';
+import { extractTrendingEntities } from './utils/banglaNer';
+import { analyzeArticleIntelligence } from './utils/feedIntelligence';
+import {
+  getCachedLocalAiConfig,
+  loadLocalAiConfig,
+  saveLocalAiConfig,
+  subscribeLocalAiConfig,
+} from './services/localAi/config';
 import NewsTicker from './components/NewsTicker';
 import UpdateBanner from './components/UpdateBanner';
 import { RefreshCw, LayoutGrid, Wifi, WifiOff, Loader, ChevronUp, BookOpen, Newspaper, CheckCircle2, Clock, Sparkles } from 'lucide-react';
@@ -217,10 +225,44 @@ function App() {
   // Bookmarks state (hydrated from SQLite)
   const [bookmarks, setBookmarks] = useState<Set<string>>(() => new Set());
 
-  // Calculate trending topics from allNews
-  const trendingTopics = useMemo(() => {
-    return getTrendingTopics(allNews);
+  // Calm Mode (Pillar 4 local AI mood filter: hides distressing/violent/accident news)
+  const [calmModeEnabled, setCalmModeEnabled] = useState<boolean>(() => getCachedLocalAiConfig().calmModeEnabled);
+  const [hiddenDistressingCount, setHiddenDistressingCount] = useState<number>(0);
+
+  useEffect(() => {
+    let active = true;
+    loadLocalAiConfig()
+      .then((cfg) => {
+        if (active) setCalmModeEnabled(Boolean(cfg.calmModeEnabled));
+      })
+      .catch(() => {});
+    const unsub = subscribeLocalAiConfig((cfg) => {
+      if (active) setCalmModeEnabled(Boolean(cfg.calmModeEnabled));
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
+
+  const handleToggleCalmMode = useCallback(() => {
+    setCalmModeEnabled((prev) => {
+      const next = !prev;
+      void saveLocalAiConfig({ calmModeEnabled: next });
+      return next;
+    });
+  }, []);
+
+  // Calculate trending entities (NER) and topics from allNews
+  const trendingEntities = useMemo(() => {
+    return extractTrendingEntities(allNews, 8);
   }, [allNews]);
+
+  const trendingTopics = useMemo(() => {
+    return trendingEntities.length > 0
+      ? trendingEntities.map((e) => e.text)
+      : getTrendingTopics(allNews);
+  }, [trendingEntities, allNews]);
 
   // Keep latest allNews in a ref so stable callbacks (like toggleBookmark) can look up articles
   const allNewsRef = useRef<NewsArticle[]>(allNews);
@@ -835,8 +877,22 @@ function App() {
       result = filterAndRankArticles(result, searchQuery);
     }
 
+    if (calmModeEnabled && selectedCategory !== 'Saved' && selectedCategory !== 'Offline') {
+      let hidden = 0;
+      result = result.filter((item) => {
+        if (analyzeArticleIntelligence(item).mood === 'distressing') {
+          hidden++;
+          return false;
+        }
+        return true;
+      });
+      setHiddenDistressingCount(hidden);
+    } else {
+      setHiddenDistressingCount(0);
+    }
+
     setFilteredNews(result);
-  }, [searchQuery, selectedCategory, allNews, bookmarks, offlineNews, followedTopics]);
+  }, [searchQuery, selectedCategory, allNews, bookmarks, offlineNews, followedTopics, calmModeEnabled]);
 
   // Handle pagination reset on filter change
   useEffect(() => {
@@ -1332,6 +1388,9 @@ function App() {
         selectedCategory={selectedCategory}
         onCategoryChange={setSelectedCategory}
         onManageTopics={() => setShowTopicManager(true)}
+        calmModeEnabled={calmModeEnabled}
+        onToggleCalmMode={handleToggleCalmMode}
+        hiddenDistressingCount={hiddenDistressingCount}
       />
 
       <div className="daily-digest-trigger container">
@@ -1343,6 +1402,7 @@ function App() {
 
       <TrendingBar
         topics={trendingTopics}
+        entities={trendingEntities}
         onTopicClick={(topic) => setSearchQuery(topic)}
       />
 

@@ -38,6 +38,7 @@ import { exportSourcesToOpml, parseOpmlSources } from '../utils/opmlUtils';
 import { exportLogs } from '../utils/exportLogs';
 import { LanguageSwitcher } from './LanguageSwitcher';
 import { PerformanceDashboard } from './PerformanceDashboard';
+import { LocalAiSettingsPanel } from './LocalAiSettingsPanel';
 import { clearReadingHistoryAsync } from '../services/readingHistory';
 import { clearNewsCache } from '../services/database/repositories/articlesRepository.js';
 import { clearImageCache } from '../services/imageScraper.js';
@@ -160,7 +161,7 @@ const getFetchModeMeta = (source: { url?: string | null; fetchMode?: string | nu
     return { className: 'scrape', label: 'Web', title: 'ওয়েব স্ক্র্যাপিং', icon: 'web' };
 };
 
-const VALID_SETTINGS_TABS = new Set(['sources', 'appearance', 'behavior', 'data']);
+const VALID_SETTINGS_TABS = new Set(['sources', 'appearance', 'behavior', 'local-ai', 'data']);
 const RETENTION_DAY_PRESETS = [1, 3, 7, 14, 30] as const;
 
 const Settings = ({
@@ -975,6 +976,12 @@ const Settings = ({
                         onClick={() => handleTabChange('behavior')}
                     >
                         আচরণ
+                    </button>
+                    <button
+                        className={`tab-btn ${activeTab === 'local-ai' ? 'active' : ''}`}
+                        onClick={() => handleTabChange('local-ai')}
+                    >
+                        লোকাল AI
                     </button>
                     <button
                         className={`tab-btn ${activeTab === 'data' ? 'active' : ''}`}
@@ -1943,6 +1950,8 @@ const Settings = ({
                             </div>
                         </div>
                     )}
+
+                    {activeTab === 'local-ai' && <LocalAiSettingsPanel />}
                 </div>
 
                 <div className="settings-footer">

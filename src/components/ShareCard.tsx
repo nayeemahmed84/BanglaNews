@@ -18,8 +18,14 @@ import {
     RotateCcw,
     ZoomIn,
     Move,
-    QrCode
+    QrCode,
+    ScanFace,
+    Scissors,
+    Wand2
 } from 'lucide-react';
+import { detectSmartFrame } from '../utils/smartFraming';
+import { generateSubjectCutoutDataUrl } from '../utils/subjectCutout';
+import { suggestPhotoCardCopy } from '../services/localAi/aiFeatures';
 import {
     createQrMatrix,
     isFinderModule,
@@ -659,6 +665,12 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const [caricatureStyle, setCaricatureStyle] = useState<CaricatureStyleId>('none');
     const [caricatureImageUrl, setCaricatureImageUrl] = useState<string | null>(null);
     const [caricatureLoading, setCaricatureLoading] = useState(false);
+    const [smartFramingLoading, setSmartFramingLoading] = useState(false);
+    const [smartFrameNote, setSmartFrameNote] = useState<string | null>(null);
+    const [cutoutEnabled, setCutoutEnabled] = useState(false);
+    const [cutoutImageUrl, setCutoutImageUrl] = useState<string | null>(null);
+    const [cutoutLoading, setCutoutLoading] = useState(false);
+    const [aiCopyLoading, setAiCopyLoading] = useState(false);
     const caricatureCacheRef = useRef<Map<string, string>>(new Map());
     const imageDataUrlPromiseRef = useRef<Promise<string | null> | null>(null);
     const userModifiedPrefsRef = useRef(false);
@@ -937,6 +949,10 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         setCaricatureStyle('none');
         setCaricatureImageUrl(null);
         setCaricatureLoading(false);
+        setSmartFrameNote(null);
+        setCutoutEnabled(false);
+        setCutoutImageUrl(null);
+        setCutoutLoading(false);
         caricatureCacheRef.current.clear();
         imageDataUrlPromiseRef.current = null;
 
@@ -1266,7 +1282,8 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                 showCta,
                 ctaText: DEFAULT_CTA_TEXT,
                 articleUrl: link,
-                showQr
+                showQr,
+                cutoutImageUrl: cutoutEnabled ? cutoutImageUrl : null
             }),
             timeoutPromise
         ]);
@@ -1307,8 +1324,83 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         source,
         sourceColor,
         template,
-        link
+        link,
+        cutoutEnabled,
+        cutoutImageUrl
     ]);
+
+    const handleSmartAutoFrame = useCallback(async () => {
+        const src = customImageUrl || exportImageUrl || image;
+        if (!src || smartFramingLoading) return;
+        setSmartFramingLoading(true);
+        setSmartFrameNote(null);
+        try {
+            const safeSrc = customImageUrl || exportImageUrl || (await imageDataUrlPromiseRef.current) || src;
+            const res = await detectSmartFrame(safeSrc);
+            if (res) {
+                setFocalId(res.focalId);
+                setPhotoPanX(res.panX);
+                setPhotoPanY(res.panY);
+                if (photoZoom < 1.06 && (Math.abs(res.panX) > 4 || Math.abs(res.panY) > 4)) {
+                    setPhotoZoom(1.1);
+                }
+                setSmartFrameNote(
+                    res.faceCount > 0
+                        ? `${res.faceCount}টি মুখ শনাক্ত করে ফ্রেম করা হয়েছে`
+                        : 'মূল বিষয়বস্তু শনাক্ত করে ফ্রেম করা হয়েছে'
+                );
+            }
+        } finally {
+            setSmartFramingLoading(false);
+        }
+    }, [customImageUrl, exportImageUrl, image, photoZoom, smartFramingLoading]);
+
+    const handleToggleSubjectCutout = useCallback(async () => {
+        if (cutoutEnabled) {
+            setCutoutEnabled(false);
+            return;
+        }
+        if (cutoutImageUrl) {
+            setCutoutEnabled(true);
+            return;
+        }
+        const src = customImageUrl || exportImageUrl || image;
+        if (!src || cutoutLoading) return;
+        setCutoutLoading(true);
+        try {
+            const safeSrc = customImageUrl || exportImageUrl || (await imageDataUrlPromiseRef.current) || src;
+            const res = await generateSubjectCutoutDataUrl(safeSrc);
+            if (res?.dataUrl) {
+                setCutoutImageUrl(res.dataUrl);
+                setCutoutEnabled(true);
+                if (template !== 'tv-dark') {
+                    setTemplate('tv-dark');
+                }
+            }
+        } finally {
+            setCutoutLoading(false);
+        }
+    }, [cutoutEnabled, cutoutImageUrl, cutoutLoading, customImageUrl, exportImageUrl, image, template]);
+
+    const handleAiCopySuggest = useCallback(async () => {
+        if (aiCopyLoading) return;
+        setAiCopyLoading(true);
+        try {
+            const suggestion = await suggestPhotoCardCopy(
+                { title, content: inlineBody, summary: activeSummary },
+                activeRatio.id
+            );
+            setCustomTitle(suggestion.headline);
+            if (suggestion.subtitle) {
+                setCustomSummary(suggestion.subtitle);
+                setShowSummary(true);
+            }
+            setHighlightEnabled(true);
+            setIsEditingText(true);
+        } finally {
+            setAiCopyLoading(false);
+        }
+    }, [activeRatio.id, activeSummary, aiCopyLoading, inlineBody, title]);
 
     const saveBlobToDisk = useCallback(async (blob: Blob) => {
         const filename = `bangla-news-${template}-${ratioId}-${Date.now()}.jpg`;
@@ -1577,6 +1669,18 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                         <Upload size={12} />
                                         <span>ছবি আপলোড</span>
                                     </button>
+                                    {hasUsableImage && (
+                                        <button
+                                            type="button"
+                                            className="sc-mini-btn"
+                                            onClick={handleSmartAutoFrame}
+                                            disabled={smartFramingLoading}
+                                            title="অন-ডিভাইস AI দিয়ে মুখ ও মূল বিষয়বস্তু স্বয়ংক্রিয়ভাবে ফ্রেম করুন"
+                                        >
+                                            {smartFramingLoading ? <Loader2 size={12} className="sc-spin" /> : <ScanFace size={12} />}
+                                            <span>স্মার্ট ফ্রেম</span>
+                                        </button>
+                                    )}
                                     {customImageUrl && (
                                         <button
                                             type="button"
@@ -1631,6 +1735,11 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                             </button>
                                         )}
                                     </div>
+                                    {smartFrameNote && (
+                                        <div className="sc-smart-frame-note" role="status">
+                                            {smartFrameNote}
+                                        </div>
+                                    )}
                                 </>
                             )}
                         </div>
@@ -1706,6 +1815,37 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                         <span>ক্যারিকেচার</span>
                                     </button>
                                 )}
+                                {hasUsableImage && (
+                                    <button
+                                        type="button"
+                                        aria-pressed={cutoutEnabled}
+                                        className={`sc-chip-toggle ${cutoutEnabled ? 'active' : ''}`}
+                                        onClick={handleToggleSubjectCutout}
+                                        disabled={cutoutLoading}
+                                        title="ম্যাগাজিন ডেপথ ইফেক্ট: ব্যাকগ্রাউন্ড আলাদা করে সাবজেক্টের পেছনে শিরোনাম দেখান"
+                                    >
+                                        {cutoutLoading ? (
+                                            <Loader2 size={14} className="sc-spin" />
+                                        ) : (
+                                            <Scissors size={14} />
+                                        )}
+                                        <span>ম্যাগাজিন ডেপথ</span>
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    className="sc-chip-toggle"
+                                    onClick={handleAiCopySuggest}
+                                    disabled={aiCopyLoading}
+                                    title="ফটো কার্ডের জন্য AI-ভিত্তিক আকর্ষণীয় শিরোনাম, হাইলাইট ও সারাংশ তৈরি করুন"
+                                >
+                                    {aiCopyLoading ? (
+                                        <Loader2 size={14} className="sc-spin" />
+                                    ) : (
+                                        <Wand2 size={14} />
+                                    )}
+                                    <span>AI কপি</span>
+                                </button>
                                 <button
                                     type="button"
                                     aria-pressed={isEditingText}

@@ -20,6 +20,9 @@ import {
     stripHtmlTags,
 } from './articleCleaner.js';
 import { scrapeArticle, isBodyRelevantToTitle } from '../services/articleScraper.js';
+import { classifyCategorySemantic } from '../services/localAi/embeddingEngine.js';
+import { extractTrendingEntities } from './banglaNer.js';
+import { analyzeArticleIntelligence } from './feedIntelligence.js';
 import { sanitizeArticleHtmlResult } from './sanitizeHtml.js';
 import { parsePublicationDate } from './dateUtils.js';
 import type { NewsArticle } from '../types';
@@ -81,6 +84,12 @@ export function getTrendingTopics(
 ): string[] {
     if (!newsArray || newsArray.length === 0) return [];
 
+    // Use Bangla/English Named Entity Extraction (NER) for multi-word trending entities
+    const entities = extractTrendingEntities(newsArray, limit);
+    if (entities.length > 0) {
+        return entities.map((e) => e.text);
+    }
+
     const wordCounts: Record<string, number> = {};
 
     newsArray.forEach(item => {
@@ -138,6 +147,10 @@ const SENTIMENT_RULES = {
 
 export function analyzeSentiment(text: string | null | undefined): Sentiment {
     if (!text) return 'neutral';
+    const intel = analyzeArticleIntelligence(text);
+    if (intel.sentiment !== 'neutral') {
+        return intel.sentiment;
+    }
 
     const t = text.toLowerCase();
     let score = 0;
@@ -223,7 +236,11 @@ export function getSmartCategory(text: unknown): string {
     const entries = Object.entries(scores).sort((a, b) => b[1] - a[1]);
     const [bestCat, bestScore] = entries[0];
 
-    return bestScore > 0 ? bestCat : 'General';
+    if (bestScore > 0) return bestCat;
+
+    // Zero-shot multilingual semantic prototype fallback when keyword rules don't match
+    const semantic = classifyCategorySemantic(t, 0.16);
+    return semantic.category;
 }
 
 // Documented processing bounds for summary generation

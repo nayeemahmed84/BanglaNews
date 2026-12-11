@@ -1,7 +1,9 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Clock, Bookmark, TrendingUp, RotateCcw, Check } from 'lucide-react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { Clock, Bookmark, TrendingUp, RotateCcw, Check, AlertTriangle } from 'lucide-react';
 import { estimateReadingTime } from '../utils/readingTime';
 import { formatPublicationDate } from '../utils/dateUtils';
+import { analyzeArticleIntelligence } from '../utils/feedIntelligence';
+import { getCachedLocalAiConfig } from '../services/localAi/config';
 import {
     requestArticleSummary,
     requestFullArticleSummary,
@@ -30,6 +32,11 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
     const [backfilledDate, setBackfilledDate] = useState<string | null>(null);
     const cardRef = useRef<HTMLElement>(null);
     const readTime = estimateReadingTime(content || title);
+    const intelligence = useMemo(
+        () => analyzeArticleIntelligence(news),
+        [news]
+    );
+    const showAiBadges = getCachedLocalAiConfig().showFeedIntelligenceBadges;
 
     // 1. Immediate local summary from available RSS text (instant, sentence-bounded)
     useEffect(() => {
@@ -239,6 +246,18 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
                             <span className="reliability-badge updated" title="সংবাদটি আপডেট করা হয়েছে">
                                 <RotateCcw size={12} />
                                 আপডেট
+                            </span>
+                        </>
+                    )}
+                    {showAiBadges && intelligence.isClickbait && (
+                        <>
+                            <span className="dot">•</span>
+                            <span
+                                className="reliability-badge clickbait-flag"
+                                title={`ক্লিকবেট ইঙ্গিত: ${intelligence.clickbaitReasons.join(', ')}`}
+                            >
+                                <AlertTriangle size={11} />
+                                ক্লিকবেট
                             </span>
                         </>
                     )}

@@ -1,9 +1,13 @@
 import { useState, useRef, useMemo } from 'react';
-import { X, Printer, Share2, ArrowUpRight, Newspaper, Clock, Sparkles } from 'lucide-react';
+import { X, Printer, Share2, ArrowUpRight, Newspaper, Clock, Sparkles, Loader2, RefreshCw } from 'lucide-react';
 import { useModalFocusTrap } from '../utils/useModalFocusTrap';
 import { getCategoryLabel } from '../utils/categories';
 import { buildDigestSharePayload } from '../utils/digestShare';
 import { compareByPubDateDesc, formatPublicationTime } from '../utils/dateUtils';
+import {
+    generateDailyEditionBriefing,
+    type DailyBriefingPayload,
+} from '../services/localAi/aiFeatures';
 import type { NewsArticle } from '../types';
 import './DailyDigest.css';
 
@@ -83,6 +87,8 @@ export function getCleanDigestExcerpt(article: NewsArticle, maxChars = 160): str
 const DailyDigest = ({ isOpen, onClose, onSelectArticle, news = [], categories = [] }: DailyDigestProps) => {
     const [shareStatus, setShareStatus] = useState<ShareStatus | null>(null);
     const [activeCategory, setActiveCategory] = useState<string>('ALL');
+    const [aiBriefing, setAiBriefing] = useState<DailyBriefingPayload | null>(null);
+    const [aiBriefingLoading, setAiBriefingLoading] = useState(false);
     const modalRef = useRef<HTMLDivElement>(null);
     useModalFocusTrap(isOpen, modalRef, onClose);
 
@@ -152,7 +158,19 @@ const DailyDigest = ({ isOpen, onClose, onSelectArticle, news = [], categories =
         month: 'long',
         day: 'numeric'
     });
-    const { issueLabel } = getEditionMetadata(now);
+    const { editionLabel, issueLabel } = getEditionMetadata(now);
+
+    const handleGenerateAiBriefing = async (forceRefresh = false) => {
+        const editionArticles = digestData.flatMap((g) => g.articles).slice(0, 10);
+        if (editionArticles.length === 0 || aiBriefingLoading) return;
+        setAiBriefingLoading(true);
+        try {
+            const result = await generateDailyEditionBriefing(editionLabel, editionArticles, forceRefresh);
+            setAiBriefing(result);
+        } finally {
+            setAiBriefingLoading(false);
+        }
+    };
 
     const handleArticleSelect = (article: NewsArticle) => {
         if (!onSelectArticle) return;
@@ -292,10 +310,51 @@ const DailyDigest = ({ isOpen, onClose, onSelectArticle, news = [], categories =
                         {/* Front-page quick highlights briefing when viewing all categories */}
                         {activeCategory === 'ALL' && topHighlights.length > 1 && (
                             <section className="digest-briefing" aria-label="একনজরে প্রধান শিরোনাম">
-                                <div className="digest-briefing-head">
-                                    <Sparkles size={15} />
-                                    <span>একনজরে প্রধান শিরোনাম</span>
+                                <div className="digest-briefing-head-row">
+                                    <div className="digest-briefing-head">
+                                        <Sparkles size={15} />
+                                        <span>একনজরে প্রধান শিরোনাম</span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        className="digest-ai-brief-btn"
+                                        onClick={() => handleGenerateAiBriefing(Boolean(aiBriefing))}
+                                        disabled={aiBriefingLoading}
+                                    >
+                                        {aiBriefingLoading ? (
+                                            <>
+                                                <Loader2 size={13} className="spin" />
+                                                <span>তৈরি হচ্ছে...</span>
+                                            </>
+                                        ) : aiBriefing ? (
+                                            <>
+                                                <RefreshCw size={13} />
+                                                <span>পুনরায় AI ব্রিফিং</span>
+                                            </>
+                                        ) : (
+                                            <>
+                                                <Sparkles size={13} />
+                                                <span>১ মিনিটের AI ব্রিফিং</span>
+                                            </>
+                                        )}
+                                    </button>
                                 </div>
+                                {aiBriefing && (
+                                    <div className="digest-ai-summary-card fade-in">
+                                        <div className="digest-ai-summary-meta">
+                                            <strong>সংস্করণ সারসংক্ষেপ</strong>
+                                            <span>{aiBriefing.provider}</span>
+                                        </div>
+                                        <p className="digest-ai-summary-text">{aiBriefing.briefing}</p>
+                                        {aiBriefing.takeaways.length > 0 && (
+                                            <ul className="digest-ai-takeaways">
+                                                {aiBriefing.takeaways.map((item, idx) => (
+                                                    <li key={idx}>{item}</li>
+                                                ))}
+                                            </ul>
+                                        )}
+                                    </div>
+                                )}
                                 <ol className="digest-briefing-list">
                                     {topHighlights.map(({ category, article }, idx) => (
                                         <li key={article.id || idx}>

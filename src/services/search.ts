@@ -9,6 +9,11 @@ import {
     scoreDocumentMatch,
 } from '../utils/searchUtils.js';
 import { isUnscrapableMediaArticle } from '../utils/mediaArticleFilter.js';
+import {
+    cosineSimilarity,
+    embedText,
+    ensureArticleEmbeddings,
+} from './localAi/embeddingEngine.js';
 import type { NewsArticle } from '../types';
 
 export interface SearchParams {
@@ -21,6 +26,7 @@ export interface SearchParams {
     dateTo?: number;
     sortBy?: 'relevance' | 'dateDesc' | 'dateAsc' | 'source';
     highlight?: boolean;
+    semantic?: boolean;
 }
 
 export interface SearchResult {
@@ -37,6 +43,8 @@ export interface SearchResult {
     rank: number;
     highlightedTitle?: string;
     highlightedContent?: string;
+    matchType?: 'lexical' | 'semantic' | 'hybrid';
+    semanticScore?: number;
 }
 
 export interface SearchResponse {
@@ -200,18 +208,208 @@ async function searchArticlesFallback(params: SearchParams): Promise<SearchRespo
     };
 }
 
+async function augmentWithSemanticSearch(
+    baseResponse: SearchResponse,
+    params: SearchParams
+): Promise<SearchResponse> {
+    if (params.semantic === false) return baseResponse;
+    const trimmed = params.query.trim();
+    if (trimmed.length < 2) return baseResponse;
+
+    try {
+        const start = performance.now();
+        const parsed = parseSearchQuery(params.query);
+        // Respect strict boolean negation / exact-phrase queries without fuzzy semantic expansion
+        if (parsed.positiveTerms.length === 0 || parsed.excluded.length > 0 || parsed.phrases.length > 0) {
+            return baseResponse;
+        }
+        const semanticQueryText = parsed.positiveTerms.join(' ').trim();
+        if (semanticQueryText.length < 2) return baseResponse;
+
+        const db = await getDatabase();
+        const whereClauses: string[] = [];
+        const bindValues: (string | number)[] = [];
+
+        if (params.sourceIds && params.sourceIds.length > 0) {
+            const validSources = params.sourceIds.filter((s) => s.trim().length > 0);
+            if (validSources.length > 0) {
+                whereClauses.push(`source_id IN (${validSources.map(() => '?').join(',')})`);
+                bindValues.push(...validSources);
+            }
+        }
+        if (params.category && params.category !== 'All') {
+            whereClauses.push('category = ?');
+            bindValues.push(params.category);
+        }
+        if (typeof params.dateFrom === 'number' && Number.isFinite(params.dateFrom)) {
+            whereClauses.push('fetched_at >= ?');
+            bindValues.push(params.dateFrom);
+        }
+        if (typeof params.dateTo === 'number' && Number.isFinite(params.dateTo)) {
+            whereClauses.push('fetched_at <= ?');
+            bindValues.push(params.dateTo);
+        }
+
+        const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+        const rows = await db.select<ArticleDbRow>(
+            `SELECT id, title, link, pub_date, source, source_id, category, author, image_url, content, short_content, fetched_at
+             FROM articles
+             ${whereSql}
+             ORDER BY fetched_at DESC
+             LIMIT 350`,
+            bindValues
+        );
+
+        const eligibleRows = rows.filter((row) => {
+            if (
+                isUnscrapableMediaArticle({
+                    link: row.link,
+                    content: row.content,
+                    shortContent: row.short_content,
+                })
+            ) {
+                return false;
+            }
+            if (parsed.excluded.length > 0) {
+                const hay = normalizeForSearch(
+                    `${row.title || ''} ${row.short_content || ''} ${row.content || ''}`
+                );
+                for (const neg of parsed.excluded) {
+                    if (neg && hay.includes(neg)) return false;
+                }
+            }
+            return true;
+        });
+        if (eligibleRows.length === 0) return baseResponse;
+
+        const { vector: queryVec } = await embedText(semanticQueryText, 'query');
+        const articlesForEmbed: Partial<NewsArticle>[] = eligibleRows.map((r) => ({
+            id: r.id,
+            title: r.title,
+            shortContent: r.short_content || '',
+            content: r.content || '',
+        }));
+        const { vectors } = await ensureArticleEmbeddings(articlesForEmbed, {
+            persist: true,
+            maxCompute: 250,
+        });
+
+        const semanticHits: Array<{ row: ArticleDbRow; sim: number }> = [];
+        const minSim = 0.36;
+        for (const row of eligibleRows) {
+            const docVec = vectors.get(row.id);
+            if (!docVec) continue;
+            const sim = cosineSimilarity(queryVec, docVec);
+            if (sim >= minSim) {
+                semanticHits.push({ row, sim });
+            }
+        }
+
+        if (semanticHits.length === 0) {
+            return baseResponse;
+        }
+
+        semanticHits.sort((a, b) => b.sim - a.sim);
+
+        // Reciprocal Rank Fusion (RRF) blending lexical + semantic ranks
+        const rrfK = 40;
+        const merged = new Map<string, { item: SearchResult; rrf: number }>();
+
+        baseResponse.results.forEach((item, idx) => {
+            merged.set(item.id, {
+                item: { ...item, matchType: 'lexical' },
+                rrf: 1.25 / (rrfK + idx + 1),
+            });
+        });
+
+        const highlight = params.highlight ?? true;
+
+        semanticHits.slice(0, 60).forEach(({ row, sim }, idx) => {
+            const semanticContribution = (1.0 / (rrfK + idx + 1)) * (0.65 + sim);
+            const existing = merged.get(row.id);
+            if (existing) {
+                existing.rrf += semanticContribution;
+                existing.item.matchType = 'hybrid';
+                existing.item.semanticScore = Math.round(sim * 100);
+            } else {
+                const title = row.title || '';
+                const content = row.content || '';
+                const shortContent = row.short_content || '';
+                const rawSnippet =
+                    buildContextSnippet(content, shortContent, parsed.positiveTerms, 200) ||
+                    (shortContent || content).replace(/<[^>]+>/g, ' ').trim().slice(0, 200);
+                merged.set(row.id, {
+                    item: {
+                        id: row.id,
+                        title,
+                        link: row.link || '',
+                        pubDate: row.pub_date || undefined,
+                        source: row.source || '',
+                        sourceId: row.source_id || '',
+                        category: row.category || undefined,
+                        image: row.image_url || undefined,
+                        snippet: rawSnippet,
+                        rank: -(sim * 10),
+                        highlightedTitle: highlight
+                            ? highlightSearchTerms(title, parsed.positiveTerms)
+                            : undefined,
+                        highlightedContent:
+                            highlight && rawSnippet
+                                ? highlightSearchTerms(rawSnippet, parsed.positiveTerms)
+                                : undefined,
+                        matchType: 'semantic',
+                        semanticScore: Math.round(sim * 100),
+                    },
+                    rrf: semanticContribution,
+                });
+            }
+        });
+
+        const sortBy = params.sortBy ?? 'relevance';
+        const finalList = Array.from(merged.values());
+        finalList.sort((a, b) => {
+            if (sortBy === 'dateDesc') {
+                return (b.item.pubDate || '').localeCompare(a.item.pubDate || '');
+            }
+            if (sortBy === 'dateAsc') {
+                return (a.item.pubDate || '').localeCompare(b.item.pubDate || '');
+            }
+            if (sortBy === 'source') {
+                return a.item.source.localeCompare(b.item.source);
+            }
+            if (b.rrf !== a.rrf) return b.rrf - a.rrf;
+            return (b.item.pubDate || '').localeCompare(a.item.pubDate || '');
+        });
+
+        const offset = Math.max(0, params.offset ?? 0);
+        const limit = Math.max(1, Math.min(200, params.limit ?? 50));
+
+        return {
+            results: finalList.slice(offset, offset + limit).map((e) => e.item),
+            totalCount: finalList.length,
+            tookMs: baseResponse.tookMs + Math.round(performance.now() - start),
+            query: params.query,
+        };
+    } catch {
+        return baseResponse;
+    }
+}
+
 export async function searchArticles(params: SearchParams): Promise<SearchResponse> {
+    let base: SearchResponse;
     if (isTauriRuntime()) {
         try {
-            return await invoke<SearchResponse>('search_articles', {
+            base = await invoke<SearchResponse>('search_articles', {
                 dbName: TAURI_DB_URL,
                 params,
             });
+            return augmentWithSemanticSearch(base, params);
         } catch (err) {
             console.warn('Tauri FTS search failed, falling back to Unicode search:', err);
         }
     }
-    return searchArticlesFallback(params);
+    base = await searchArticlesFallback(params);
+    return augmentWithSemanticSearch(base, params);
 }
 
 export async function getSearchSuggestions(prefix: string, limit = 10): Promise<string[]> {
