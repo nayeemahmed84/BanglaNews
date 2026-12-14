@@ -20,7 +20,7 @@
   "dependencies": {
     "@mozilla/readability": "^0.6.0",
     "@sentry/react": "^11.21.0",
-    "@tanstack/react-virtual": "^3.14.32",
+    "@tanstack/react-virtual": "^3.14.34",
     "@tauri-apps/api": "2.13",
     "@tauri-apps/plugin-dialog": "2.9",
     "@tauri-apps/plugin-fs": "2.8",
