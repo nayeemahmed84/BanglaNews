@@ -144,7 +144,7 @@ export const DEFAULT_SOURCES: NewsSource[] = [
   {
     name: 'বিডিনিউজ২৪',
     id: 'bdnews24',
-    url: 'https://bangla.bdnews24.com/feed',
+    url: 'https://bangla.bdnews24.com/news_sitemap.xml',
     homepage: 'https://bangla.bdnews24.com',
     color: '#be1e2d'
   },

@@ -12,7 +12,7 @@ import {
     countImageCacheEntries,
 } from './database/repositories/imageCacheRepository.js';
 import {
-    fetchResilientText,
+    fetchResilientTextWithMeta,
     isValidHtmlPayload,
     resolveUrl,
     resolveDocumentBaseUrl,
@@ -61,10 +61,12 @@ export interface ScrapeImageOptions {
 // Optional short-lived in-memory read-through map (never outlives SQLite expiry)
 const imageMemoryCache = new Map<string, ImageCacheMemoryEntry>();
 const pendingBatchEntries = new Map<string, ImageCacheMemoryEntry>();
+const inFlightImageScrapes = new Map<string, Promise<string | null>>();
 
 export const resetImageMemoryCache = (): void => {
     imageMemoryCache.clear();
     pendingBatchEntries.clear();
+    inFlightImageScrapes.clear();
 };
 
 export const pruneImageMemoryCache = (now = Date.now()): number => {
@@ -167,13 +169,15 @@ export const getImageCacheEntry = async (
 
 export const getImageCacheSize = async (): Promise<number> => countImageCacheEntries();
 
-const fetchWithProxy = async (url: string): Promise<string | null> =>
-    fetchResilientText(url, {
+const fetchWithProxyMeta = async (url: string): Promise<{ text: string | null; finalUrl: string | null }> => {
+    const res = await fetchResilientTextWithMeta(url, {
         timeoutMs: 6500,
         proxyTimeoutMs: 5500,
         validate: isValidHtmlPayload,
         retries: 1,
     });
+    return { text: res.text, finalUrl: res.finalUrl ?? null };
+};
 
 const extractJsonLdImage = (doc: Document, baseUrl: string | null): string | null => {
     const scripts = doc.querySelectorAll('script[type="application/ld+json"]');
@@ -267,10 +271,19 @@ export const extractImageFromHtml = (html: string | null | undefined, baseUrl: s
         'figure img',
     ];
 
+    const isTinyDimension = (imgEl: Element): boolean => {
+        const w = parseInt(imgEl.getAttribute('width') || '', 10);
+        const h = parseInt(imgEl.getAttribute('height') || '', 10);
+        return (Number.isFinite(w) && w > 0 && w <= 80) || (Number.isFinite(h) && h > 0 && h <= 80);
+    };
+
     for (const selector of domSelectors) {
-        const el = doc.querySelector(selector);
-        const src = extractBestImgSrc(el, effectiveBaseUrl);
-        if (src) return src;
+        const els = doc.querySelectorAll(selector);
+        for (const el of els) {
+            if (isTinyDimension(el)) continue;
+            const src = extractBestImgSrc(el, effectiveBaseUrl);
+            if (src) return src;
+        }
     }
 
     // 4. <picture><source srcset> fallback
@@ -295,7 +308,7 @@ export const scrapeImage = async (url: string, options: ScrapeImageOptions = {})
     const {
         now = Date.now(),
         deferPersist = false,
-        fetcher = fetchWithProxy,
+        fetcher,
         maxEntries = MAX_CACHE_ENTRIES,
         maxBytes = MAX_CACHE_BYTES,
     } = options;
@@ -306,27 +319,50 @@ export const scrapeImage = async (url: string, options: ScrapeImageOptions = {})
         return cached.value;
     }
 
-    try {
-        const html = await fetcher(url);
-        const image = html ? extractImageFromHtml(html, url) : null;
-
-        await setImageCacheEntry(url, image, {
-            now,
-            persist: !deferPersist,
-            maxEntries,
-            maxBytes,
-        });
-        return image;
-    } catch (error) {
-        console.warn('Image scrape failed:', error instanceof Error ? error.message : error);
-        await setImageCacheEntry(url, null, {
-            now,
-            persist: !deferPersist,
-            maxEntries,
-            maxBytes,
-        });
-        return null;
+    if (!fetcher && inFlightImageScrapes.has(url)) {
+        return inFlightImageScrapes.get(url)!;
     }
+
+    const work = (async (): Promise<string | null> => {
+        try {
+            let html: string | null = null;
+            let baseUrl = url;
+            if (fetcher) {
+                html = await fetcher(url);
+            } else {
+                const res = await fetchWithProxyMeta(url);
+                html = res.text;
+                if (res.finalUrl) baseUrl = res.finalUrl;
+            }
+            const image = html ? extractImageFromHtml(html, baseUrl) : null;
+
+            await setImageCacheEntry(url, image, {
+                now,
+                persist: !deferPersist,
+                maxEntries,
+                maxBytes,
+            });
+            return image;
+        } catch (error) {
+            console.warn('Image scrape failed:', error instanceof Error ? error.message : error);
+            await setImageCacheEntry(url, null, {
+                now,
+                persist: !deferPersist,
+                maxEntries,
+                maxBytes,
+            });
+            return null;
+        } finally {
+            if (!fetcher) {
+                inFlightImageScrapes.delete(url);
+            }
+        }
+    })();
+
+    if (!fetcher) {
+        inFlightImageScrapes.set(url, work);
+    }
+    return work;
 };
 
 // Get cached image without fetching
@@ -376,9 +412,34 @@ export const scrapeImagesForArticles = async (
 
     console.log(`🖼️ Scraping images for ${articlesNeedingImages.length} articles...`);
 
+    const IMAGE_SCRAPE_CONCURRENCY = 3;
+    let nextIndex = 0;
     let dirtyCount = 0;
-    try {
-        for (const article of articlesNeedingImages) {
+    let flushing: Promise<void> | null = null;
+
+    const flushBatchIfNeeded = async (force = false): Promise<void> => {
+        if (!force && dirtyCount < 5) return;
+        if (flushing) {
+            await flushing;
+            if (!force && dirtyCount < 5) return;
+        }
+        if (dirtyCount === 0) return;
+        dirtyCount = 0;
+        flushing = persistImageCache()
+            .then(() => undefined)
+            .catch((err) => {
+                console.warn('Failed to flush image cache batch:', err);
+            })
+            .finally(() => {
+                flushing = null;
+            });
+        await flushing;
+    };
+
+    const worker = async (): Promise<void> => {
+        while (nextIndex < articlesNeedingImages.length) {
+            const current = nextIndex++;
+            const article = articlesNeedingImages[current];
             try {
                 const image = await scrapeImage(article.link, { deferPersist: true });
                 dirtyCount++;
@@ -388,22 +449,20 @@ export const scrapeImagesForArticles = async (
                     console.log(`✓ Found image for: ${article.title.substring(0, 30)}...`);
                 }
                 if (dirtyCount >= 5) {
-                    await persistImageCache();
-                    dirtyCount = 0;
+                    await flushBatchIfNeeded(false);
                 }
-                await new Promise(resolve => setTimeout(resolve, 300));
+                await new Promise((resolve) => setTimeout(resolve, 120));
             } catch {
                 // Continue with next article
             }
         }
+    };
+
+    try {
+        const workerCount = Math.min(IMAGE_SCRAPE_CONCURRENCY, articlesNeedingImages.length);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
     } finally {
-        if (dirtyCount > 0) {
-            try {
-                await persistImageCache();
-            } catch (err) {
-                console.warn('Failed to flush image cache batch:', err);
-            }
-        }
+        await flushBatchIfNeeded(true);
     }
 
     console.log('🖼️ Image scraping complete');

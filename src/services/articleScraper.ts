@@ -10,6 +10,7 @@
 
 import {
     fetchResilientText,
+    fetchResilientTextWithMeta,
     isValidHtmlPayload,
     resolveUrl,
     resolveDocumentBaseUrl,
@@ -21,6 +22,7 @@ import {
 import {
     normalizeBanglaText,
     isFooterOrBoilerplate,
+    decodeStrayHtmlEntities,
     stripBoilerplateBlocksFromRoot,
     trimToMainProseIsland,
     deduplicateBlocksInRoot,
@@ -76,6 +78,7 @@ export interface ExtractedCandidate {
     image?: string | null;
     title?: string | null;
     byline?: string | null;
+    matchedSelector?: string | null;
 }
 
 export interface PageMetadata {
@@ -111,6 +114,8 @@ export interface CleanArticleDomOptions {
 
 export interface ExtractArticleOptions {
     expectedTitle?: string | null;
+    finalUrl?: string | null;
+    preferredSelector?: string | null;
     learnedHashes?: Set<string> | null;
     learnedProfile?: LearnedCleanerProfile | null;
     recordFingerprints?: boolean;
@@ -130,7 +135,7 @@ const CONTENT_SELECTORS: Record<string, string[]> = {
     'jago-news': ['.dp2-body', '.content-details', '.news-content', '.article-content', '.news-details'],
     'risingbd': ['.article-content', '.news-details', '.content-body', '.details-body'],
     'prothom-alo': ['.story-content', '.story-element-text', '.storyPageMetaData-m__story-content', 'article', '.content'],
-    'bdnews24': ['.details-brief', '.article-content', '.print-only', '.custombody', '.story-body'],
+    'bdnews24': ['.print-story-body', '.details-brief', '.article-content', '.print-only', '.custombody', '.story-body'],
     'somoy-tv': ['.news-details', '.news-content', '.article-body', '.content'],
     'ntv': ['.news-details', '.section-content', '.article-content', '.content'],
     'channel-i': ['.content-inner', '.entry-content', '.news-details', '.article-content'],
@@ -247,8 +252,15 @@ const stripTags = (html: unknown): string =>
         .replace(/\s+/g, ' ')
         .trim();
 
-const getSelectorsForRequest = (url: string | null | undefined, sourceId?: string | null): string[] => {
+const getSelectorsForRequest = (
+    url: string | null | undefined,
+    sourceId?: string | null,
+    preferredSelector?: string | null
+): string[] => {
     const selectors: string[] = [];
+    if (preferredSelector && preferredSelector.trim()) {
+        selectors.push(preferredSelector.trim());
+    }
     if (sourceId && CONTENT_SELECTORS[sourceId]) {
         selectors.push(...CONTENT_SELECTORS[sourceId]);
     }
@@ -273,9 +285,9 @@ export const postProcessContent = (html: string | null | undefined, sourceId?: s
     if (!html) return '';
 
     const noisePatterns = [
-        /সংশ্লিষ্ট খবর:?.*?[\n\r]/gi,
-        /আরও পড়ুন:?.*?[\n\r]/gi,
-        /বিজ্ঞাপন:?.*?[\n\r]/gi,
+        /(?:^|>|\n)\s*সংশ্লিষ্ট খবর:[^<\n\r]*/gi,
+        /(?:^|>|\n)\s*আরও পড়ুন:[^<\n\r]*/gi,
+        /(?:^|>|\n)\s*বিজ্ঞাপন:[^<\n\r]*/gi,
         /ভিডিওটি দেখতে এখানে ক্লিক করুন/gi,
         /Subscribe to our channel/gi,
         /©.*?All Rights Reserved/gi,
@@ -292,38 +304,50 @@ export const postProcessContent = (html: string | null | undefined, sourceId?: s
         /বিবিসি বাংলায় আরো পড়তে পারেন:?/gi,
         /আরো পড়ুন:?/gi,
         /বিবিসি বাংলার অন্যান্য খবর:?/gi,
-        /প্রকাশ:?\s*[০-৯\-/:\s]+/gi,
-        /আপডেট:?\s*[০-৯\-/:\s]+/gi,
-        /Published:?\s*[0-9\-/:\s]+/gi,
-        /Updated:?\s*[0-9\-/:\s]+/gi,
+        /প্রকাশ:\s*(?=[^\n<]*[০-৯])[০-৯\-/:\s]+/gi,
+        /আপডেট:\s*(?=[^\n<]*[০-৯])[০-৯\-/:\s]+/gi,
+        /Published:\s*(?=[^\n<]*[0-9])[0-9\-/:\s]+/gi,
+        /Updated:\s*(?=[^\n<]*[0-9])[0-9\-/:\s]+/gi,
     ];
 
     let clean = html;
 
     // JagoNews-specific trailing reporter initials and recruitment footer
     if (sourceId === 'jago-news') {
-        const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/i;
+        const tailStart = Math.max(0, clean.length - 450);
+        const tail = clean.slice(tailStart);
+
         const recruitmentRegex = /পাঠকপ্রিয় অনলাইন নিউজ পোর্টাল জাগোনিউজ২৪\.কমে লিখতে পারেন আপনিও।/i;
+        // Match only a trailing standalone email paragraph or JagoNews reporter email at the end of the article
+        const emailLineRegex = /<(?:p|div)[^>]*>\s*(?:[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|[^<]{0,80}@jagonews24\.com[^<]*)\s*<\/(?:p|div)>\s*$/i;
 
-        let trimIndex = -1;
-        const emailMatch = clean.match(emailRegex);
-        if (emailMatch && emailMatch.index !== undefined) trimIndex = emailMatch.index;
-
-        const recruitmentMatch = clean.match(recruitmentRegex);
-        if (recruitmentMatch && recruitmentMatch.index !== undefined && (trimIndex === -1 || recruitmentMatch.index < trimIndex)) {
-            trimIndex = recruitmentMatch.index;
+        let tailTrimIndex = -1;
+        const recruitmentMatch = tail.match(recruitmentRegex);
+        if (recruitmentMatch && recruitmentMatch.index !== undefined) {
+            tailTrimIndex = recruitmentMatch.index;
+        }
+        const emailMatch = tail.match(emailLineRegex);
+        if (emailMatch && emailMatch.index !== undefined && (tailTrimIndex === -1 || emailMatch.index < tailTrimIndex)) {
+            tailTrimIndex = emailMatch.index;
         }
 
-        if (trimIndex !== -1) {
-            clean = clean.substring(0, trimIndex);
+        if (tailTrimIndex !== -1) {
+            const cutPoint = tailStart + tailTrimIndex;
+            // Only cut cleanly at or after the last complete block boundary so we don't sever open tags
+            const prefix = clean.slice(0, cutPoint);
+            if (!/<[a-z][^>]*$/i.test(prefix)) {
+                clean = prefix;
+            }
         }
 
-        // Remove JagoNews reporter/editor initial pairs like এসএনআর/এএসএম
-        clean = clean.replace(/[\u0980-\u09FF]+\s*\/\s*[\u0980-\u09FF]+/g, '');
+        // Remove ONLY trailing JagoNews reporter/editor initial pairs like এসএনআর/এএসএম (never mid-sentence pairs like ছাত্র/ছাত্রী)
+        clean = clean.replace(/(?:^|[\s।.,>])[\u0980-\u09FF]{2,8}\s*\/\s*[\u0980-\u09FF]{2,8}\s*(?=(?:<\/p>|<\/div>|\s)*$)/g, (m) =>
+            m.startsWith('।') || m.startsWith('>') ? m[0] : ''
+        );
     }
 
     for (const pattern of noisePatterns) {
-        clean = clean.replace(pattern, '');
+        clean = clean.replace(pattern, (match) => (match.startsWith('>') ? '>' : ''));
     }
 
     return clean.trim();
@@ -437,13 +461,15 @@ const extractPageMetadata = (doc: Document, baseUrl?: string | null): PageMetada
 
 // Strategy 1: JSON-LD NewsArticle / Article extraction
 export const extractJsonLdArticleBody = (
-    html: string,
+    htmlOrDoc: string | Document,
     baseUrl: string | null = null,
     pageTitle: string | null = null
 ): ExtractedCandidate | null => {
     try {
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(html, 'text/html');
+        const doc =
+            typeof htmlOrDoc === 'string'
+                ? new DOMParser().parseFromString(htmlOrDoc, 'text/html')
+                : htmlOrDoc;
         const scripts = doc.querySelectorAll('script[type="application/ld+json"]');
         let best: ExtractedCandidate | null = null;
         let bestScore = -1;
@@ -468,10 +494,11 @@ export const extractJsonLdArticleBody = (
                     }
 
                     if (typeof node.articleBody === 'string' && node.articleBody.trim().length > 100) {
-                        const body = node.articleBody.trim();
+                        const decodedBody = decodeStrayHtmlEntities(node.articleBody.trim());
+                        const body = decodedBody.trim();
                         const nodeHeadline =
-                            (typeof node.headline === 'string' ? node.headline : null) ||
-                            (typeof node.name === 'string' ? node.name : null) ||
+                            (typeof node.headline === 'string' ? decodeStrayHtmlEntities(node.headline) : null) ||
+                            (typeof node.name === 'string' ? decodeStrayHtmlEntities(node.name) : null) ||
                             null;
                         const relevance = analyzeTitleBodyRelevance(body, pageTitle);
                         const titleMatchBonus = nodeHeadline && pageTitle
@@ -548,7 +575,7 @@ const extractNextAppRouterArticle = (doc: Document, pageTitle: string | null = n
         const txt = script.textContent || '';
         if (!txt.includes('__next_f.push')) continue;
 
-        const matches = txt.matchAll(/self\.__next_f\.push\(\[\s*\d+\s*,\s*("(?:[^"\\]|\\.)*")\s*\]\)/g);
+        const matches = txt.matchAll(/(?:self|window)\.__next_f\.push\(\[\s*\d+\s*,\s*("(?:[^"\\]|\\.)*")\s*\]\)/g);
         for (const match of matches) {
             try {
                 const unescaped = JSON.parse(match[1]);
@@ -619,11 +646,34 @@ const extractEmbeddedJsonArticle = (
     try {
         const data = JSON.parse(nextScript.textContent) as Record<string, unknown>;
         const visited = new Set<object>();
-        const textBlocks: string[] = [];
         let bestHtml = '';
         let bestScore = -1;
         let bestImage: string | null = null;
         let bestTitle: string | null = null;
+        let fallbackImage: string | null = null;
+        let fallbackTitle: string | null = null;
+
+        const considerCandidate = (
+            rawHtml: string,
+            nodeTitle: string | null,
+            nodeImage: string | null
+        ): void => {
+            const trimmed = rawHtml.trim();
+            const plain = stripTags(trimmed);
+            if (plain.length <= 180 || isFooterOrBoilerplate(plain)) return;
+
+            const relevance = analyzeTitleBodyRelevance(plain, pageTitle);
+            const bodyRelevance = computeTitleRelevanceBonus(plain, pageTitle);
+            const titleRelevance = nodeTitle ? computeTitleRelevanceBonus(nodeTitle, pageTitle) : 0;
+            const irrelevantPenalty = relevance.totalTokens >= 3 && !relevance.isRelevant ? -6000 : 0;
+            const score = titleRelevance * 2 + bodyRelevance * 2 + irrelevantPenalty + Math.min(plain.length, 2500);
+            if (score > bestScore) {
+                bestScore = score;
+                bestHtml = trimmed;
+                bestTitle = nodeTitle || bestTitle;
+                bestImage = nodeImage || bestImage;
+            }
+        };
 
         const walk = (rawNode: unknown, depth = 0): void => {
             if (!rawNode || typeof rawNode !== 'object' || depth > 12) return;
@@ -637,27 +687,10 @@ const extractEmbeddedJsonArticle = (
 
             const node = rawNode as Record<string, unknown>;
 
-            // Quintype (Prothom Alo / Dhaka Tribune / etc.) story-elements
-            if (Array.isArray(node['story-elements'])) {
-                for (const rawEl of node['story-elements']) {
-                    const el = rawEl as Record<string, unknown> | null;
-                    if (el?.type === 'text' && typeof el.text === 'string' && el.text.trim().length > 10) {
-                        textBlocks.push(el.text.trim());
-                    } else if (el?.type === 'image' && el['image-s3-key'] && !bestImage) {
-                        // Ignore relative s3 keys unless full URL
-                        const candidate =
-                            (typeof el['image-url'] === 'string' ? el['image-url'] : null) ||
-                            (typeof el.url === 'string' ? el.url : null);
-                        const maybeUrl = resolveUrl(candidate, baseUrl);
-                        if (maybeUrl && !isLikelyJunkImageUrl(maybeUrl)) bestImage = maybeUrl;
-                    }
-                }
-            }
-
             const rawTitle = node.headline || node.title || node.news_title || node.n_head;
             const nodeTitle = typeof rawTitle === 'string' && rawTitle.trim().length > 10 ? rawTitle.trim() : null;
-            if (!bestTitle && nodeTitle) {
-                bestTitle = nodeTitle;
+            if (!fallbackTitle && nodeTitle) {
+                fallbackTitle = nodeTitle;
             }
 
             const rawImg =
@@ -666,29 +699,41 @@ const extractEmbeddedJsonArticle = (
                 node.og_image ||
                 (typeof node.image === 'string' ? node.image : (node.image as { url?: string } | null)?.url);
             const resolvedNodeImg = typeof rawImg === 'string' ? resolveUrl(rawImg, baseUrl) : null;
-            const validNodeImg = resolvedNodeImg && !isLikelyJunkImageUrl(resolvedNodeImg) ? resolvedNodeImg : null;
-            if (!bestImage && validNodeImg) {
-                bestImage = validNodeImg;
+            let nodeImage = resolvedNodeImg && !isLikelyJunkImageUrl(resolvedNodeImg) ? resolvedNodeImg : null;
+            if (!fallbackImage && nodeImage) {
+                fallbackImage = nodeImage;
+            }
+
+            // Quintype (Prothom Alo / Dhaka Tribune / etc.) story-elements — grouped per story node
+            if (Array.isArray(node['story-elements'])) {
+                const storyBlocks: string[] = [];
+                for (const rawEl of node['story-elements']) {
+                    const el = rawEl as Record<string, unknown> | null;
+                    if (el?.type === 'text' && typeof el.text === 'string' && el.text.trim().length > 10) {
+                        storyBlocks.push(el.text.trim());
+                    } else if (el?.type === 'image' && el['image-s3-key'] && !nodeImage) {
+                        const candidate =
+                            (typeof el['image-url'] === 'string' ? el['image-url'] : null) ||
+                            (typeof el.url === 'string' ? el.url : null);
+                        const maybeUrl = resolveUrl(candidate, baseUrl);
+                        if (maybeUrl && !isLikelyJunkImageUrl(maybeUrl)) {
+                            nodeImage = maybeUrl;
+                            if (!fallbackImage) fallbackImage = maybeUrl;
+                        }
+                    }
+                }
+                if (storyBlocks.length > 0) {
+                    const joined = storyBlocks
+                        .map((b) => (b.startsWith('<') ? b : `<p>${escapeHtml(b)}</p>`))
+                        .join('\n');
+                    considerCandidate(joined, nodeTitle, nodeImage);
+                }
             }
 
             // Common Next.js article body fields — score by title relevance so a longer related/latest article cannot win
             const htmlField = node.content || node.details || node.body || node.articleBody || node.description_html || node.news_details;
             if (typeof htmlField === 'string') {
-                const trimmed = htmlField.trim();
-                const plain = stripTags(trimmed);
-                if (plain.length > 180 && !isFooterOrBoilerplate(plain)) {
-                    const relevance = analyzeTitleBodyRelevance(plain, pageTitle);
-                    const bodyRelevance = computeTitleRelevanceBonus(plain, pageTitle);
-                    const titleRelevance = nodeTitle ? computeTitleRelevanceBonus(nodeTitle, pageTitle) : 0;
-                    const irrelevantPenalty = relevance.totalTokens >= 3 && !relevance.isRelevant ? -6000 : 0;
-                    const score = titleRelevance * 2 + bodyRelevance * 2 + irrelevantPenalty + Math.min(plain.length, 2500);
-                    if (score > bestScore) {
-                        bestScore = score;
-                        bestHtml = trimmed;
-                        if (nodeTitle) bestTitle = nodeTitle;
-                        if (validNodeImg) bestImage = validNodeImg;
-                    }
-                }
+                considerCandidate(htmlField, nodeTitle, nodeImage);
             }
 
             for (const [key, val] of Object.entries(node)) {
@@ -699,18 +744,11 @@ const extractEmbeddedJsonArticle = (
 
         walk(data.props || data);
 
-        let finalHtml = '';
-        if (textBlocks.length > 0) {
-            const joined = textBlocks.map((b) => (b.startsWith('<') ? b : `<p>${escapeHtml(b)}</p>`)).join('\n');
-            if (stripTags(joined).length >= stripTags(bestHtml).length) {
-                finalHtml = joined;
-            }
-        }
-        if (!finalHtml && bestHtml) {
-            finalHtml = /<[a-z][\s\S]*>/i.test(bestHtml)
+        const finalHtml = bestHtml
+            ? (/<[a-z][\s\S]*>/i.test(bestHtml)
                 ? bestHtml
-                : bestHtml.split(/\n+/).map((p) => p.trim()).filter(Boolean).map((p) => `<p>${escapeHtml(p)}</p>`).join('');
-        }
+                : bestHtml.split(/\n+/).map((p) => p.trim()).filter(Boolean).map((p) => `<p>${escapeHtml(p)}</p>`).join(''))
+            : '';
 
         const plain = stripTags(finalHtml);
         if (plain.length < 150) return null;
@@ -719,8 +757,8 @@ const extractEmbeddedJsonArticle = (
             strategy: 'embedded-json',
             content: plain,
             contentHtml: finalHtml,
-            image: bestImage,
-            title: bestTitle,
+            image: bestImage || fallbackImage,
+            title: bestTitle || fallbackTitle,
         };
     } catch {
         return null;
@@ -729,13 +767,16 @@ const extractEmbeddedJsonArticle = (
 
 // Strategy 3: Site-specific & generic DOM selector extractor
 const extractDomSelectorArticle = (
-    html: string,
+    docOrHtml: Document | string,
     url?: string | null,
     sourceId?: string | null,
-    pageTitle: string | null = null
+    pageTitle: string | null = null,
+    preferredSelector?: string | null
 ): ExtractedCandidate | null => {
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(html, 'text/html');
+    const doc =
+        typeof docOrHtml === 'string'
+            ? new DOMParser().parseFromString(docOrHtml, 'text/html')
+            : docOrHtml;
 
     // Hydrate lazy-loaded & <noscript> images before JUNK_SELECTORS removes <noscript>
     normalizeDomUrlsAndImages(doc, url);
@@ -746,7 +787,7 @@ const extractDomSelectorArticle = (
     // Also remove top-level h1 to avoid duplicating the modal header
     doc.querySelectorAll('h1').forEach((el) => el.remove());
 
-    const selectors = getSelectorsForRequest(url, sourceId);
+    const selectors = getSelectorsForRequest(url, sourceId, preferredSelector);
     let bestCandidate: ExtractedCandidate | null = null;
     let bestScore = -Infinity;
     let bestIsRelevant = false;
@@ -778,7 +819,7 @@ const extractDomSelectorArticle = (
                         const capText = caption ? caption.innerHTML : '';
                         galleryHtml += `
                             <figure class="qt-figure" style="margin-bottom: 2rem; border-bottom: 1px solid #eee; padding-bottom: 1rem;">
-                                <img src="${src}" style="width: 100%; height: auto; border-radius: 8px;" />
+                                <img src="${escapeHtml(src)}" style="width: 100%; height: auto; border-radius: 8px;" />
                                 ${capText ? `<figcaption style="margin-top: 0.5rem; font-style: italic; color: #666;">${capText}</figcaption>` : ''}
                             </figure>
                         `;
@@ -811,6 +852,7 @@ const extractDomSelectorArticle = (
                     strategy: 'dom-selector',
                     content: plain,
                     contentHtml,
+                    matchedSelector: selector,
                 };
             }
         }
@@ -826,13 +868,15 @@ const extractDomSelectorArticle = (
 
 // Strategy 4: Mozilla Readability on a clean hydrated DOM clone
 const extractReadabilityArticle = async (
-    html: string,
+    docOrHtml: Document | string,
     url?: string | null,
     pageTitle: string | null = null
 ): Promise<ExtractedCandidate | null> => {
     try {
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(html, 'text/html');
+        const doc =
+            typeof docOrHtml === 'string'
+                ? new DOMParser().parseFromString(docOrHtml, 'text/html')
+                : docOrHtml;
 
         // Inject <base> so Readability resolves relative links cleanly
         if (url && doc.head && !doc.querySelector('base')) {
@@ -926,12 +970,14 @@ const extractReadabilityArticle = async (
 
 // Strategy 5: Density-based heuristic container & paragraph cluster extractor
 const extractHeuristicArticle = (
-    html: string,
+    docOrHtml: Document | string,
     url?: string | null,
     pageTitle: string | null = null
 ): ExtractedCandidate | null => {
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(html, 'text/html');
+    const doc =
+        typeof docOrHtml === 'string'
+            ? new DOMParser().parseFromString(docOrHtml, 'text/html')
+            : docOrHtml;
 
     normalizeDomUrlsAndImages(doc, url);
     JUNK_SELECTORS.forEach((s) => doc.querySelectorAll(s).forEach((el) => el.remove()));
@@ -1165,10 +1211,15 @@ const deduplicateImages = (html: string, leadImageUrl: string | null | undefined
     const getImageSignature = (imgUrl: string | null | undefined): string => {
         if (!imgUrl) return '';
         try {
-            return imgUrl.split('?')[0].replace(/^https?:\/\//, '').replace(/\/$/, '');
+            return imgUrl.split('?')[0].replace(/^https?:\/\//, '').replace(/\/$/, '').toLowerCase();
         } catch {
-            return imgUrl;
+            return imgUrl.toLowerCase();
         }
+    };
+
+    const getImageBasename = (sig: string): string => {
+        const last = sig.split('/').pop() || '';
+        return last.replace(/\.(jpe?g|png|webp|avif|gif)$/i, '');
     };
 
     const isPhotoCaptionNode = (el: Element | null | undefined): boolean => {
@@ -1197,10 +1248,19 @@ const deduplicateImages = (html: string, leadImageUrl: string | null | undefined
 
         const isBbcFirst = (sourceId === 'bbc-bangla' || sourceId === 'channel-i') && index === 0 && leadImageUrl;
 
+        const leadBase = getImageBasename(leadSig);
+        const srcBase = getImageBasename(srcSig);
+        const sameAssetBasename = Boolean(
+            index === 0 &&
+            leadBase &&
+            srcBase &&
+            leadBase.length >= 12 &&
+            leadBase === srcBase
+        );
+
         const isMatch = (leadImageUrl && isBbcFirst) ||
             (leadSig && (srcSig === leadSig || dataSig === leadSig)) ||
-            (src && leadImageUrl && leadImageUrl.includes(src)) ||
-            (index === 0 && leadSig && srcSig.length > 20 && leadSig.includes(srcSig.slice(0, 20)));
+            sameAssetBasename;
 
         if (isMatch) {
             const parent = img.closest('figure, picture, .image-container, .wp-block-image, .css-1qn0xuy, .story-element-image');
@@ -1641,7 +1701,11 @@ const extractMicrodataArticle = (doc: Document, url?: string | null): ExtractedC
 };
 
 // Strategy 7: Nuxt 3 (#__NUXT_DATA__) & Remix (window.__remixContext) embedded SPA payloads
-const extractNuxtOrRemixArticle = (doc: Document, url?: string | null): ExtractedCandidate | null => {
+const extractNuxtOrRemixArticle = (
+    doc: Document,
+    url?: string | null,
+    pageTitle: string | null = null
+): ExtractedCandidate | null => {
     const collectLongHtmlOrText = (node: unknown, out: string[], depth = 0): void => {
         if (depth > 8 || node == null) return;
         if (typeof node === 'string') {
@@ -1702,9 +1766,23 @@ const extractNuxtOrRemixArticle = (doc: Document, url?: string | null): Extracte
 
     if (chunks.length === 0) return null;
 
-    // Pick the longest unique HTML/prose blocks
-    const unique = Array.from(new Set(chunks)).sort((a, b) => b.length - a.length);
-    const bestChunk = unique[0];
+    // Score unique chunks by title relevance (avoid picking a longer unrelated related-article payload)
+    const unique = Array.from(new Set(chunks));
+    let bestChunk = '';
+    let bestScore = -1;
+    for (const chunk of unique) {
+        const plainChunk = stripTags(chunk);
+        if (plainChunk.length < 150 || isFooterOrBoilerplate(plainChunk)) continue;
+        const relevance = analyzeTitleBodyRelevance(plainChunk, pageTitle);
+        const irrelevantPenalty = relevance.totalTokens >= 3 && !relevance.isRelevant ? -6000 : 0;
+        const score = computeTitleRelevanceBonus(plainChunk, pageTitle) * 2 + irrelevantPenalty + Math.min(plainChunk.length, 2500);
+        if (score > bestScore) {
+            bestScore = score;
+            bestChunk = chunk;
+        }
+    }
+    if (!bestChunk) return null;
+
     const hasHtmlTags = /<(p|div|br|h[2-6])\b/i.test(bestChunk);
     const contentHtml = hasHtmlTags
         ? bestChunk
@@ -1712,7 +1790,7 @@ const extractNuxtOrRemixArticle = (doc: Document, url?: string | null): Extracte
             .split(/\n{2,}/)
             .map((p) => p.trim())
             .filter(Boolean)
-            .map((p) => `<p>${p}</p>`)
+            .map((p) => `<p>${escapeHtml(p)}</p>`)
             .join('');
 
     const tempDoc = new DOMParser().parseFromString(`<div>${contentHtml}</div>`, 'text/html');
@@ -1856,6 +1934,8 @@ export const extractArticleFromHtml = async (
     if (!html) return null;
     const {
         expectedTitle = null,
+        finalUrl = null,
+        preferredSelector = null,
         learnedHashes = null,
         learnedProfile = null,
         recordFingerprints = false,
@@ -1866,33 +1946,34 @@ export const extractArticleFromHtml = async (
             : learnedProfile.learnedHashes)
         : learnedHashes;
 
+    // Parse HTML once and reuse across read-only extractors; clone only for mutating extractors
     const parser = new DOMParser();
     const metaDoc = parser.parseFromString(html, 'text/html');
-    const effectiveUrl = resolveDocumentBaseUrl(metaDoc, url) || url;
+    const effectiveUrl = resolveDocumentBaseUrl(metaDoc, url, finalUrl) || finalUrl || url;
     const meta = extractPageMetadata(metaDoc, effectiveUrl);
     const referenceTitle = expectedTitle || meta.title || null;
 
     const candidates: ExtractedCandidate[] = [];
 
-    const readabilityResult = await extractReadabilityArticle(html, effectiveUrl, referenceTitle);
+    const readabilityResult = await extractReadabilityArticle(metaDoc.cloneNode(true) as Document, effectiveUrl, referenceTitle);
     if (readabilityResult) candidates.push(readabilityResult);
 
-    const domResult = extractDomSelectorArticle(html, effectiveUrl, sourceId, referenceTitle);
+    const domResult = extractDomSelectorArticle(metaDoc.cloneNode(true) as Document, effectiveUrl, sourceId, referenceTitle, preferredSelector);
     if (domResult) candidates.push(domResult);
 
     const microdataResult = extractMicrodataArticle(metaDoc, effectiveUrl);
     if (microdataResult) candidates.push(microdataResult);
 
-    const jsonLdResult = extractJsonLdArticleBody(html, effectiveUrl, referenceTitle);
+    const jsonLdResult = extractJsonLdArticleBody(metaDoc, effectiveUrl, referenceTitle);
     if (jsonLdResult) candidates.push(jsonLdResult);
 
     const embeddedJsonResult = extractEmbeddedJsonArticle(metaDoc, effectiveUrl, referenceTitle);
     if (embeddedJsonResult) candidates.push(embeddedJsonResult);
 
-    const nuxtRemixResult = extractNuxtOrRemixArticle(metaDoc, effectiveUrl);
+    const nuxtRemixResult = extractNuxtOrRemixArticle(metaDoc, effectiveUrl, referenceTitle);
     if (nuxtRemixResult) candidates.push(nuxtRemixResult);
 
-    const heuristicResult = extractHeuristicArticle(html, effectiveUrl, referenceTitle);
+    const heuristicResult = extractHeuristicArticle(metaDoc.cloneNode(true) as Document, effectiveUrl, referenceTitle);
     if (heuristicResult) candidates.push(heuristicResult);
 
     if (candidates.length === 0) {
@@ -1935,7 +2016,7 @@ export const extractArticleFromHtml = async (
         }
 
         const isRelevant = !referenceTitle || isBodyRelevantToTitle(referenceTitle, cleanText);
-        const resultObj: ScrapedArticleResult = {
+        const resultObj: ScrapedArticleResult & { matchedSelector?: string | null } = {
             content: cleanText,
             contentHtml: processedHtml,
             image: leadImage,
@@ -1943,6 +2024,7 @@ export const extractArticleFromHtml = async (
             byline: candidate.byline || meta.byline || null,
             publishedTime: meta.publishedTime || null,
             strategy: candidate.strategy,
+            ...(candidate.matchedSelector ? { matchedSelector: candidate.matchedSelector } : {}),
         };
 
         if (isRelevant) {
@@ -2040,15 +2122,23 @@ export const scrapeArticle = async (
     const log = logger.createChildLogger({ correlationId, url, sourceId: sourceId ?? undefined });
     log.info('Starting article scrape');
 
-    const fetchHtml = fetcher || ((targetUrl: string, fetchSignal?: AbortSignal) =>
-        fetchResilientText(targetUrl, {
+    const fetchHtmlWithMeta = async (
+        targetUrl: string,
+        fetchSignal?: AbortSignal
+    ): Promise<{ text: string | null; finalUrl: string | null }> => {
+        if (fetcher) {
+            const text = await fetcher(targetUrl, fetchSignal);
+            return { text, finalUrl: targetUrl };
+        }
+        const res = await fetchResilientTextWithMeta(targetUrl, {
             signal: fetchSignal,
             correlationId,
             timeoutMs: 9000,
             proxyTimeoutMs: 7000,
             validate: isValidHtmlPayload,
-        })
-    );
+        });
+        return { text: res.text, finalUrl: res.finalUrl ?? null };
+    };
 
     const work = (async (): Promise<ScrapedArticleResult | null> => {
         try {
@@ -2063,12 +2153,14 @@ export const scrapeArticle = async (
                 : null;
             const extractOpts: ExtractArticleOptions = {
                 expectedTitle,
+                preferredSelector: domainProfile?.preferredSelector ?? null,
                 learnedProfile,
                 recordFingerprints: Boolean(effectiveSourceId && !fetcher),
             };
 
-            let best: ScrapedArticleResult | null = null;
+            let best: (ScrapedArticleResult & { matchedSelector?: string | null }) | null = null;
             let primary: ExtractArticleResult | null = null;
+            let effectivePageUrl = url;
             let usedWebview = false;
 
             // Fast-path: if adaptive profile learned this domain needs Tauri WebView rendering (or user verified it), try it first on desktop
@@ -2083,27 +2175,38 @@ export const scrapeArticle = async (
                 }
             }
 
-            const html = !best ? await fetchHtml(url, signal) : null;
+            const htmlMeta = !best ? await fetchHtmlWithMeta(url, signal) : { text: null, finalUrl: null };
+            const html = htmlMeta.text;
+            if (htmlMeta.finalUrl) {
+                effectivePageUrl = htmlMeta.finalUrl;
+            }
             if (signal?.aborted) return null;
 
             if (html) {
-                primary = await extractArticleFromHtml(html, url, sourceId, extractOpts);
+                primary = await extractArticleFromHtml(html, url, sourceId, {
+                    ...extractOpts,
+                    finalUrl: htmlMeta.finalUrl,
+                });
                 if (signal?.aborted) return null;
                 best = primary?.best || null;
 
                 // Multi-page article stitching (follow up to 2 same-origin rel="next" pages)
                 if (best && best.content.length >= 150) {
-                    const visitedPages = new Set<string>([url]);
+                    const visitedPages = new Set<string>([url, effectivePageUrl]);
                     let pageDoc = new DOMParser().parseFromString(html, 'text/html');
-                    let nextUrl = extractNextPageUrl(pageDoc, url);
+                    let nextUrl = extractNextPageUrl(pageDoc, effectivePageUrl);
                     let extraPages = 0;
 
                     while (nextUrl && !visitedPages.has(nextUrl) && extraPages < 2 && !signal?.aborted) {
                         visitedPages.add(nextUrl);
-                        const nextHtml = await fetchHtml(nextUrl, signal);
-                        if (!nextHtml || signal?.aborted) break;
-                        const nextExtracted = await extractArticleFromHtml(nextHtml, nextUrl, sourceId, {
+                        const nextMeta = await fetchHtmlWithMeta(nextUrl, signal);
+                        if (!nextMeta.text || signal?.aborted) break;
+                        const nextEffectiveUrl = nextMeta.finalUrl || nextUrl;
+                        visitedPages.add(nextEffectiveUrl);
+                        const nextExtracted = await extractArticleFromHtml(nextMeta.text, nextUrl, sourceId, {
                             expectedTitle,
+                            finalUrl: nextMeta.finalUrl,
+                            preferredSelector: domainProfile?.preferredSelector ?? null,
                             learnedProfile,
                             recordFingerprints: false,
                         });
@@ -2114,19 +2217,22 @@ export const scrapeArticle = async (
                                 contentHtml: `${best.contentHtml}\n${nextExtracted.best.contentHtml}`,
                             };
                         }
-                        pageDoc = new DOMParser().parseFromString(nextHtml, 'text/html');
-                        nextUrl = extractNextPageUrl(pageDoc, nextUrl);
+                        pageDoc = new DOMParser().parseFromString(nextMeta.text, 'text/html');
+                        nextUrl = extractNextPageUrl(pageDoc, nextEffectiveUrl);
                         extraPages += 1;
                     }
                 }
             }
 
             // Automatic AMP fallback if primary extraction is missing or suspiciously thin (< 350 chars)
-            if ((!best || best.content.length < 350) && primary?.ampUrl && primary.ampUrl !== url) {
+            if ((!best || best.content.length < 350) && primary?.ampUrl && primary.ampUrl !== url && primary.ampUrl !== effectivePageUrl) {
                 console.log(`⚡ Primary content thin/missing, trying AMP URL: ${primary.ampUrl}`);
-                const ampHtml = await fetchHtml(primary.ampUrl, signal);
-                if (ampHtml && !signal?.aborted) {
-                    const ampExtracted = await extractArticleFromHtml(ampHtml, primary.ampUrl, sourceId, extractOpts);
+                const ampMeta = await fetchHtmlWithMeta(primary.ampUrl, signal);
+                if (ampMeta.text && !signal?.aborted) {
+                    const ampExtracted = await extractArticleFromHtml(ampMeta.text, primary.ampUrl, sourceId, {
+                        ...extractOpts,
+                        finalUrl: ampMeta.finalUrl,
+                    });
                     if (ampExtracted?.best && (!best || ampExtracted.best.content.length > best.content.length)) {
                         best = {
                             ...ampExtracted.best,
@@ -2141,7 +2247,7 @@ export const scrapeArticle = async (
             // WordPress REST API fallback when HTML looks like WP or extraction is thin/missing
             const looksLikeWp = Boolean(html && /wp-content|wp-includes|wp-json/i.test(html));
             if ((!best || best.content.length < 280) && (looksLikeWp || domainProfile?.preferredStrategy === 'wp-rest') && !signal?.aborted) {
-                const wpResult = await tryWordPressSinglePostApi(url, signal, fetcher, {
+                const wpResult = await tryWordPressSinglePostApi(effectivePageUrl, signal, fetcher, {
                     sourceId: effectiveSourceId,
                     learnedProfile,
                     recordFingerprints: Boolean(effectiveSourceId && !fetcher),
@@ -2161,22 +2267,22 @@ export const scrapeArticle = async (
             // 2. Falls back to Jina Reader in browser mode (or if hidden WebView fails)
             const allowRenderedFallback = !fetcher || Boolean(renderedFetcher);
             if ((!best || best.content.length < 220) && allowRenderedFallback && !signal?.aborted) {
-                console.log(`🌐 Falling back to rendered-HTML reader for: ${url}`);
+                console.log(`🌐 Falling back to rendered-HTML reader for: ${effectivePageUrl}`);
                 let renderedHtml: string | null = null;
                 if (renderedFetcher) {
-                    renderedHtml = await renderedFetcher(url, signal);
+                    renderedHtml = await renderedFetcher(effectivePageUrl, signal);
                 } else {
                     if (isTauriDesktop() && !usedWebview) {
-                        renderedHtml = await scrapeRenderedHtml(url, signal);
+                        renderedHtml = await scrapeRenderedHtml(effectivePageUrl, signal);
                         if (renderedHtml) usedWebview = true;
                     }
                     if (!renderedHtml && !signal?.aborted) {
-                        renderedHtml = await fetchRenderedReaderHtml(url, signal);
+                        renderedHtml = await fetchRenderedReaderHtml(effectivePageUrl, signal);
                     }
                 }
 
                 if (renderedHtml && !signal?.aborted) {
-                    const renderedExtracted = await extractArticleFromHtml(renderedHtml, url, sourceId, extractOpts);
+                    const renderedExtracted = await extractArticleFromHtml(renderedHtml, effectivePageUrl, sourceId, extractOpts);
                     if (renderedExtracted?.best && (!best || renderedExtracted.best.content.length > best.content.length)) {
                         best = {
                             ...renderedExtracted.best,
@@ -2190,17 +2296,19 @@ export const scrapeArticle = async (
 
             if (best && best.content.length >= 100) {
                 if (!fetcher) {
-                    recordDomainScraperOutcome(url, {
+                    recordDomainScraperOutcome(effectivePageUrl, {
                         success: true,
                         strategy: best.strategy,
+                        selector: best.matchedSelector ?? null,
                         usedWebview,
                     }).catch(() => {});
                 }
-                return best;
+                const { matchedSelector: _ignoredSelector, ...cleanResult } = best;
+                return cleanResult;
             }
 
             if (!fetcher) {
-                recordDomainScraperOutcome(url, { success: false }).catch(() => {});
+                recordDomainScraperOutcome(effectivePageUrl, { success: false }).catch(() => {});
             }
             return null;
         } catch (error) {

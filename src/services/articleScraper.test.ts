@@ -542,6 +542,100 @@ describe('articleScraper multi-strategy extraction', () => {
         expect(result!.content).toContain('রোহিঙ্গা সংকট');
         expect(result!.content).not.toContain('বিচার বিভাগীয় কর্মকর্তাদের বেতন');
     });
+
+    it('preserves Bengali slash pairs, mid-article emails, and words like প্রকাশ/আপডেট in postProcessContent', () => {
+        const jagoHtml =
+            '<p>ঢাকা/চট্টগ্রাম রুটে ছাত্র/ছাত্রী ও ব্যাংক/বীমা কর্মীদের উপস্থিতি প্রকাশ করেছেন কর্মকর্তারা।</p>' +
+            '<p>অভিযোগ পাঠাতে info@example.gov.bd ঠিকানায় যোগাযোগ করুন।</p>' +
+            '<p>আপডেট কার্যক্রম শেষে ফলাফল জানানো হবে।</p>' +
+            '<p>প্রকাশ: ১২:৩০, ২২ ডিসেম্বর ২০২৬</p>' +
+            '<p>বিস্তারিত তথ্য শীঘ্রই আসছে। এসএনআর/এএসএম</p>';
+
+        const processed = postProcessContent(jagoHtml, 'jago-news');
+        expect(processed).toContain('ঢাকা/চট্টগ্রাম');
+        expect(processed).toContain('ছাত্র/ছাত্রী');
+        expect(processed).toContain('ব্যাংক/বীমা');
+        expect(processed).toContain('প্রকাশ করেছেন');
+        expect(processed).toContain('আপডেট কার্যক্রম');
+        expect(processed).toContain('info@example.gov.bd');
+        expect(processed).not.toContain('প্রকাশ: ১২:৩০');
+        expect(processed).not.toContain('এসএনআর/এএসএম');
+    });
+
+    it('does not delete the first inline image on the same CDN as the lead image', async () => {
+        const para = 'দেশের অর্থনীতি ও বাণিজ্য খাতে নতুন সম্ভাবনার সৃষ্টি হয়েছে বলে বিশ্লেষকরা মত দিয়েছেন। '.repeat(4);
+        const html = `
+        <html>
+          <head>
+            <meta property="og:image" content="https://cdn.prothomalo.com/prothomalo-bangla/2026-12/lead-hero-111111.jpg" />
+          </head>
+          <body>
+            <article class="story-content">
+              <p>${para}</p>
+              <figure>
+                <img src="https://cdn.prothomalo.com/prothomalo-bangla/2026-12/inline-photo-222222.jpg" alt="Inline photo" />
+                <figcaption>ভিন্ন একটি ছবি</figcaption>
+              </figure>
+              <p>${para}</p>
+            </article>
+          </body>
+        </html>`;
+
+        const extracted = await extractArticleFromHtml(html, 'https://www.prothomalo.com/business/test', 'prothom-alo');
+        expect(extracted?.best).toBeTruthy();
+        expect(extracted!.best!.contentHtml).toContain('inline-photo-222222.jpg');
+    });
+
+    it('keeps Quintype story-elements grouped per story instead of concatenating unrelated stories', async () => {
+        const expectedTitle = 'ঢাকায় মেট্রোরেলের নতুন সময়সূচি ঘোষণা';
+        const targetText = 'ঢাকায় মেট্রোরেলের নতুন সময়সূচি ঘোষণা করেছে কর্তৃপক্ষ। সকাল থেকে রাত পর্যন্ত প্রতি আট মিনিট পরপর ট্রেন চলাচল করবে বলে জানানো হয়েছে এবং যাত্রীদের সুবিধা বাড়াতে অতিরিক্ত কোচ যুক্ত করার পরিকল্পনা নেওয়া হয়েছে।';
+        const unrelatedText = 'সিলেটে চা বাগানের শ্রমিকদের মজুরি বৃদ্ধি নিয়ে দীর্ঘদিন ধরে আলোচনা চলছে এবং নতুন প্রস্তাবনা পেশ করা হয়েছে। বাগান মালিকদের সঙ্গে বৈঠকে একাধিক শর্ত তুলে ধরা হয়েছে এবং আগামী সপ্তাহে চূড়ান্ত সিদ্ধান্ত আসতে পারে।';
+        const nextData = {
+            props: {
+                pageProps: {
+                    story: {
+                        headline: expectedTitle,
+                        'story-elements': [{ type: 'text', text: `<p>${targetText}</p>` }],
+                    },
+                    otherCard: {
+                        headline: 'সিলেটে চা শ্রমিকদের মজুরি বৃদ্ধি',
+                        'story-elements': [{ type: 'text', text: `<p>${unrelatedText}</p>` }],
+                    },
+                },
+            },
+        };
+        const html = `<html><head><title>${expectedTitle}</title><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(nextData)}</script></head><body></body></html>`;
+
+        const extracted = await extractArticleFromHtml(html, 'https://www.prothomalo.com/bangladesh/metro', 'prothom-alo', { expectedTitle });
+        expect(extracted?.best).toBeTruthy();
+        expect(extracted!.best!.content).toContain('মেট্রোরেলের নতুন সময়সূচি');
+        expect(extracted!.best!.content).not.toContain('চা বাগানের শ্রমিকদের');
+    });
+
+    it('prefers title-relevant Nuxt payload chunk and escapes plain text HTML', async () => {
+        const expectedTitle = 'পদ্মা সেতুতে নতুন টোল আদায় ব্যবস্থা চালু';
+        const matchingChunk = 'পদ্মা সেতুতে নতুন টোল আদায় ব্যবস্থা চালু করা হয়েছে আজ সকাল থেকে। যানবাহন চালকরা এখন দ্রুত ও সহজে স্বয়ংক্রিয় পদ্ধতিতে টোল পরিশোধ করতে পারবেন বলে কর্তৃপক্ষ জানিয়েছে এবং এতে সেতু এলাকায় যানজট অনেকটাই কমবে।';
+        const unrelatedLonger = 'কক্সবাজার সমুদ্র সৈকতে পর্যটকদের ভিড় বেড়েছে এবং হোটেল-মোটেলগুলোতে বুকিং সম্পূর্ণ হয়েছে। '.repeat(4);
+        const jsonPayload = JSON.stringify([unrelatedLonger, matchingChunk]).replace(/<\/script>/gi, '<\\/script>');
+        const html = `<html><head><title>${expectedTitle}</title></head><body><div id="__nuxt"></div><script id="__NUXT_DATA__" type="application/json">${jsonPayload}</script></body></html>`;
+
+        const extracted = await extractArticleFromHtml(html, 'https://nuxt.example.com/padma', null, { expectedTitle });
+        expect(extracted?.best).toBeTruthy();
+        expect(extracted!.best!.strategy).toBe('nuxt-remix');
+        expect(extracted!.best!.content).toContain('পদ্মা সেতুতে নতুন টোল');
+        expect(extracted!.best!.content).not.toContain('কক্সবাজার সমুদ্র সৈকতে');
+    });
+
+    it('does not double-escape HTML entities in JSON-LD articleBody', async () => {
+        const body = 'তিনি বলেন, &quot;দেশের অর্থনীতি শক্তিশালী হচ্ছে&quot; এবং রপ্তানি আয় বেড়েছে। এটি আমাদের জন্য একটি বড় সাফল্য এবং আগামী দিনে আরও অগ্রগতি আশা করা হচ্ছে।';
+        const jsonLd = JSON.stringify({ '@type': 'NewsArticle', headline: 'অর্থনীতি আপডেট', articleBody: body });
+        const html = `<html><head><script type="application/ld+json">${jsonLd}</script></head><body></body></html>`;
+
+        const extracted = await extractArticleFromHtml(html, 'https://ld.example.com/eco');
+        expect(extracted?.best).toBeTruthy();
+        expect(extracted!.best!.contentHtml).not.toContain('&amp;quot;');
+        expect(extracted!.best!.content).toContain('"দেশের অর্থনীতি শক্তিশালী হচ্ছে"');
+    });
 });
 
 describe('imageScraper enhanced extraction', () => {
@@ -551,5 +645,16 @@ describe('imageScraper enhanced extraction', () => {
 
         const html2 = `<html><head><script type="application/ld+json">{"@type":"NewsArticle","image":{"url":"/ld/photo.webp"}}</script></head><body></body></html>`;
         expect(extractImageFromHtml(html2, 'https://portal.bd/news/2')).toBe('https://portal.bd/ld/photo.webp');
+    });
+
+    it('skips tiny avatar/icon images when falling back to article DOM images', () => {
+        const html = `
+        <html><body>
+          <article>
+            <img src="/uploads/author-avatar.jpg" width="48" height="48" />
+            <img src="/uploads/real-hero-photo.jpg" width="800" height="450" />
+          </article>
+        </body></html>`;
+        expect(extractImageFromHtml(html, 'https://portal.bd/news/3')).toBe('https://portal.bd/uploads/real-hero-photo.jpg');
     });
 });

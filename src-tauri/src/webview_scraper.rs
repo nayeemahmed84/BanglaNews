@@ -225,15 +225,45 @@ pub async fn scrape_rendered_html(
                     pushNext();
                 }} catch (e) {{}}
             }}
-            function checkReady() {{
-                var textLen = (document.body && document.body.innerText) ? document.body.innerText.trim().length : 0;
-                if (textLen >= 350 || (Date.now() - started) >= 3500) {{
-                    sendHtml();
-                }} else {{
-                    setTimeout(checkReady, 350);
-                }}
+            var bodySettledSince = 0;
+            function looksLikeChallenge() {{
+                try {{
+                    var title = (document.title || '').trim();
+                    if (/^(just a moment|attention required|checking your browser|access denied|ddos-guard|verify you are human)/i.test(title)) {{
+                        return true;
+                    }}
+                    if (document.querySelector('#challenge-running, #challenge-stage, #cf-challenge-running, .cf-browser-verification, #cf-wrapper')) {{
+                        return true;
+                    }}
+                }} catch (_) {{}}
+                return false;
             }}
-            setTimeout(checkReady, 600);
+            function checkReady() {{
+                var elapsed = Date.now() - started;
+                if (looksLikeChallenge() && elapsed < 5000) {{
+                    bodySettledSince = 0;
+                    setTimeout(checkReady, 400);
+                    return;
+                }}
+                var articleEl = document.querySelector('article, main, [itemprop="articleBody"], .story-content, .news-details, .dp2-body, .newsArticle, .jw_article_body, .dtl_content_block');
+                var articleLen = (articleEl && articleEl.innerText) ? articleEl.innerText.trim().length : 0;
+                var textLen = (document.body && document.body.innerText) ? document.body.innerText.trim().length : 0;
+                if (articleLen >= 220 || elapsed >= 4500) {{
+                    sendHtml();
+                    return;
+                }}
+                if (textLen >= 350) {{
+                    if (!bodySettledSince) bodySettledSince = Date.now();
+                    if ((Date.now() - bodySettledSince) >= 900) {{
+                        sendHtml();
+                        return;
+                    }}
+                }} else {{
+                    bodySettledSince = 0;
+                }}
+                setTimeout(checkReady, 300);
+            }}
+            setTimeout(checkReady, 500);
         }})();"#,
         prefix_json = serde_json::to_string(&prefix).unwrap_or_else(|_| "\"__BN_HTML__:\"".to_string())
     );

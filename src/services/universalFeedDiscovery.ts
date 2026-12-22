@@ -213,7 +213,7 @@ export function parseNewsSitemapXml(
         const link = resolveUrl(getTagText(node, ['loc']), source.homepage || source.url);
         if (!link || isNonArticleMediaUrl(link)) continue;
 
-        let title = stripHtmlTags(getTagText(node, ['news:title', 'title']));
+        let title = stripHtmlTags(getTagText(node, ['news:title', 'title', 'image:caption', 'caption']));
         if (!title) {
             // Only use URL slug fallback if it looks like a readable news slug (at least 3 words)
             try {
@@ -277,7 +277,45 @@ export async function fetchWordPressFeed(
 }
 
 /**
- * Discovers and parses Google News Sitemaps from `robots.txt` and common paths.
+ * Extracts child sitemap URLs from a `<sitemapindex>` XML document, prioritizing
+ * news/daily sitemaps and the newest `<lastmod>` / filename dates first.
+ */
+export function parseSitemapIndexXml(xmlText: string, baseUrl?: string | null): string[] {
+    if (!xmlText || !/<sitemapindex\b/i.test(xmlText)) return [];
+
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(xmlText, 'text/xml');
+    const sitemapNodes = Array.from(doc.getElementsByTagName('sitemap'));
+    if (sitemapNodes.length === 0) return [];
+
+    const entries: Array<{ url: string; priority: number; timestamp: number }> = [];
+    for (const node of sitemapNodes) {
+        const rawLoc = node.getElementsByTagName('loc')[0]?.textContent?.trim();
+        const loc = resolveUrl(rawLoc, baseUrl);
+        if (!loc) continue;
+        // Skip static/section/archive-year index files when hunting fresh news articles
+        if (/(static-pages|section|category|tag|author|archive)\b/i.test(loc)) continue;
+
+        const rawMod = node.getElementsByTagName('lastmod')[0]?.textContent?.trim() || '';
+        let timestamp = rawMod ? Date.parse(rawMod) : NaN;
+        if (!Number.isFinite(timestamp)) {
+            const dateMatch = loc.match(/(20\d{2})[-_](\d{2})[-_](\d{2})/);
+            timestamp = dateMatch ? Date.parse(`${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}T00:00:00Z`) : 0;
+        }
+        const priority = /news/i.test(loc) ? 3 : /daily|post|article|story/i.test(loc) ? 2 : 1;
+        entries.push({ url: loc, priority, timestamp });
+    }
+
+    entries.sort((a, b) => {
+        if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp;
+        return b.priority - a.priority;
+    });
+    return entries.map((e) => e.url);
+}
+
+/**
+ * Discovers and parses Google News Sitemaps (and `<sitemapindex>` daily sitemaps)
+ * from `robots.txt` and common paths.
  */
 export async function fetchNewsSitemapFeed(
     origin: string,
@@ -286,13 +324,10 @@ export async function fetchNewsSitemapFeed(
 ): Promise<{ sitemapUrl: string; items: NewsArticle[] } | null> {
     if (options.signal?.aborted) throw createAbortError();
     const cleanOrigin = origin.replace(/\/$/, '');
-    const candidates = new Set<string>([
-        `${cleanOrigin}/news-sitemap.xml`,
-        `${cleanOrigin}/sitemap_news.xml`,
-        `${cleanOrigin}/google-news-sitemap.xml`,
-    ]);
+    const robotsNewsMaps: string[] = [];
+    const robotsOtherMaps: string[] = [];
 
-    // Check robots.txt for declared Sitemap URLs (prioritizing news sitemaps)
+    // Check robots.txt first so declared sitemaps take priority over blind guesses
     try {
         const robotsTxt = await fetchResilientText(`${cleanOrigin}/robots.txt`, {
             signal: options.signal,
@@ -304,32 +339,52 @@ export async function fetchNewsSitemapFeed(
         });
         if (robotsTxt) {
             const matches = robotsTxt.matchAll(/^\s*Sitemap:\s*(https?:\/\/\S+)/gim);
-            const newsMaps: string[] = [];
-            const otherMaps: string[] = [];
             for (const m of matches) {
                 const smUrl = m[1].trim();
-                if (/news/i.test(smUrl)) newsMaps.push(smUrl);
-                else otherMaps.push(smUrl);
-            }
-            for (const sm of [...newsMaps, ...otherMaps.slice(0, 2)]) {
-                candidates.add(sm);
+                if (/news/i.test(smUrl)) robotsNewsMaps.push(smUrl);
+                else if (!/\/(19|20)\d{2}\.xml$/i.test(smUrl)) robotsOtherMaps.push(smUrl);
             }
         }
     } catch (err) {
         if (options.signal?.aborted) throw err;
     }
 
-    for (const sitemapUrl of Array.from(candidates).slice(0, 5)) {
+    const candidates = new Set<string>([
+        ...robotsNewsMaps,
+        `${cleanOrigin}/news_sitemap.xml`,
+        `${cleanOrigin}/news-sitemap.xml`,
+        `${cleanOrigin}/sitemap_news.xml`,
+        `${cleanOrigin}/google-news-sitemap.xml`,
+        ...robotsOtherMaps.slice(0, 2),
+        `${cleanOrigin}/sitemap.xml`,
+    ]);
+
+    const visited = new Set<string>();
+    const queue = Array.from(candidates).slice(0, 7);
+
+    while (queue.length > 0 && visited.size < 8) {
         if (options.signal?.aborted) throw createAbortError();
+        const sitemapUrl = queue.shift()!;
+        if (visited.has(sitemapUrl)) continue;
+        visited.add(sitemapUrl);
+
         const xml = await fetchResilientText(sitemapUrl, {
             signal: options.signal,
             timeoutMs: options.timeoutMs || 5000,
             accept: 'application/xml, text/xml, */*',
-            validate: (payload) => /<urlset\b/i.test(payload),
+            validate: (payload) => /<(urlset|sitemapindex)\b/i.test(payload),
             retries: 0,
             fetchImpl: options.fetchImpl,
         });
         if (!xml) continue;
+
+        if (/<sitemapindex\b/i.test(xml)) {
+            const children = parseSitemapIndexXml(xml, sitemapUrl).slice(0, 2);
+            // Check newest child sitemaps immediately ahead of remaining guesses
+            queue.unshift(...children.filter((c) => !visited.has(c)));
+            continue;
+        }
+
         const items = parseNewsSitemapXml(xml, source, { allowOld: options.allowOld, maxAgeDays: options.maxAgeDays });
         if (items.length > 0) {
             return { sitemapUrl, items };

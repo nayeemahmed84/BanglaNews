@@ -3,6 +3,7 @@ import {
     parseJsonFeed,
     parseWordPressPostsJson,
     parseNewsSitemapXml,
+    parseSitemapIndexXml,
 } from './universalFeedDiscovery';
 import {
     extractArticleFromHtml,
@@ -12,6 +13,7 @@ import {
 import {
     setCustomProxyUrl,
     getCustomProxyUrl,
+    getBrowserHeaders,
     fetchResilientTextWithMeta,
     resetProxyHealth,
     isChallengeHtml,
@@ -111,6 +113,50 @@ describe('Universal Feed Discovery', () => {
         expect(items[0].title).toBe('সারা দেশে ভারী বৃষ্টির পূর্বাভাস আবহাওয়া অফিসের');
         expect(items[0].link).toBe('https://testportal.example.com/national/rain-alert');
         expect(items[0].image).toBe('https://testportal.example.com/img/rain.jpg');
+    });
+
+    it('expands sitemapindex newest-first and uses image:caption headlines when news:title is absent', () => {
+        const indexXml = `<?xml version="1.0" encoding="UTF-8"?>
+        <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+            <sitemap><loc>https://bangla.bdnews24.com/sitemap/sitemap-static-pages.xml</loc></sitemap>
+            <sitemap><loc>https://bangla.bdnews24.com/sitemap/sitemap-section.xml</loc></sitemap>
+            <sitemap><loc>https://bangla.bdnews24.com/sitemap/sitemap-daily-2026-12-20.xml</loc><lastmod>2026-12-20T23:59:59Z</lastmod></sitemap>
+            <sitemap><loc>https://bangla.bdnews24.com/sitemap/sitemap-daily-2026-12-22.xml</loc><lastmod>2026-12-22T14:00:00Z</lastmod></sitemap>
+        </sitemapindex>`;
+        const childUrls = parseSitemapIndexXml(indexXml, 'https://bangla.bdnews24.com/sitemap.xml');
+        expect(childUrls).toEqual([
+            'https://bangla.bdnews24.com/sitemap/sitemap-daily-2026-12-22.xml',
+            'https://bangla.bdnews24.com/sitemap/sitemap-daily-2026-12-20.xml',
+        ]);
+
+        const recentIso = new Date(Date.now() - 3600 * 1000).toISOString();
+        const dailyXml = `<?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+                xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+            <url>
+                <loc>https://bangla.bdnews24.com/tech/0b30wm7wdq</loc>
+                <image:image>
+                    <image:loc>https://media.assettype.com/bdnews24/photo.jpg</image:loc>
+                    <image:caption><![CDATA[সব তথ্য না মুছে একটি সাইটের ক্যাশ ও কুকি মুছবেন যেভাবে]]></image:caption>
+                </image:image>
+                <lastmod>${recentIso}</lastmod>
+            </url>
+        </urlset>`;
+        const items = parseNewsSitemapXml(dailyXml, {
+            ...sampleSource,
+            homepage: 'https://bangla.bdnews24.com',
+        });
+        expect(items).toHaveLength(1);
+        expect(items[0].title).toBe('সব তথ্য না মুছে একটি সাইটের ক্যাশ ও কুকি মুছবেন যেভাবে');
+        expect(items[0].image).toBe('https://media.assettype.com/bdnews24/photo.jpg');
+    });
+
+    it('uses an honest desktop reader User-Agent on attempt 0 and rotates to a browser UA on retry', () => {
+        const first = getBrowserHeaders(undefined, 0)['User-Agent'];
+        const second = getBrowserHeaders(undefined, 1)['User-Agent'];
+        expect(first).toContain('BanglaNews/');
+        expect(first).not.toContain('Chrome/');
+        expect(second).toContain('Mozilla/5.0');
     });
 });
 

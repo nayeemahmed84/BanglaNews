@@ -53,6 +53,11 @@ describe('googleNewsResolver', () => {
         expect(parseBatchExecuteDecodedUrl(rpcResponse)).toBe(
             'https://somoynews.com.bd/news/sports/8ae255eed2a0'
         );
+
+        const escapedRpc = `)]}'\n\n[["wrb.fr","Fbv4je","[\\"garturlres\\",\\"https:\\\\/\\\\/portal.com.bd\\\\/news\\\\/1\\u003fa\\u003d1\\u0026b\\u003d2\\",1]",null,null,null,"generic"]]`;
+        expect(parseBatchExecuteDecodedUrl(escapedRpc)).toBe(
+            'https://portal.com.bd/news/1?a=1&b=2'
+        );
     });
 
     it('resolves modern AU_yqL Google News URLs via batchexecute RPC', async () => {

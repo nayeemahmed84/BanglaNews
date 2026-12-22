@@ -155,14 +155,17 @@ export const PROXY_PROVIDERS: ProxyProvider[] = [
     },
     {
         id: 'thingproxy',
-        buildUrl: (targetUrl: string) => `https://thingproxy.freeboard.io/fetch/${encodeURIComponent(targetUrl)}`,
+        buildUrl: (targetUrl: string) => `https://thingproxy.freeboard.io/fetch/${targetUrl}`,
         extractText: async (response: Response) => response.text(),
     },
 ];
 
 const USER_AGENTS = [
+    // Honest desktop reader UA first: many Cloudflare-fronted news sites (e.g. bdnews24)
+    // challenge spoofed Chrome UAs whose TLS fingerprint/Client Hints don't match,
+    // while allowing standard HTTP readers straight through.
+    'BanglaNews/1.0 (+desktop news reader)',
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15',
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0',
 ];
 
@@ -419,6 +422,9 @@ const fetchDirectTauri = async (
             const headers: Record<string, string> = { ...getBrowserHeaders(accept, attempt) };
             if (etag) headers['If-None-Match'] = etag;
             if (lastModified) headers['If-Modified-Since'] = lastModified;
+            if (etag || lastModified) {
+                delete headers['Cache-Control'];
+            }
 
             const response = await tauriFetch(url, {
                 method: 'GET',
@@ -451,27 +457,38 @@ const fetchDirectTauri = async (
                         finalUrl: resolvedFinalUrl,
                     };
                 }
+                // Blocked/invalid content -> if attempt 0 hit a challenge, allow 1 retry with alternate UA
                 if (isChallengeHtml(text)) {
                     markHostChallengeDetected(url);
+                    if (attempt >= 1 || attempt >= retries) {
+                        return null;
+                    }
                 }
-                // Blocked/invalid content on first attempt -> retry with rotated UA
             } else {
                 const cfMitigated = (response.headers?.get?.('cf-mitigated') || '').toLowerCase();
                 const serverHeader = (response.headers?.get?.('server') || '').toLowerCase();
+                let challengeHit = false;
                 if (
                     cfMitigated.includes('challenge') ||
                     ((response.status === 403 || response.status === 503) && serverHeader.includes('cloudflare'))
                 ) {
                     markHostChallengeDetected(url);
+                    challengeHit = true;
                 } else if (response.status === 403 || response.status === 503) {
                     try {
                         const errBody = await decodeResponseText(response);
                         if (isChallengeHtml(errBody)) {
                             markHostChallengeDetected(url);
+                            challengeHit = true;
                         }
                     } catch {
                         // ignore body read error
                     }
+                }
+                // On attempt 0, allow switching from honest reader UA -> browser UA (or vice versa)
+                // once before short-circuiting a WAF challenge.
+                if (challengeHit && (attempt >= 1 || attempt >= retries)) {
+                    return null;
                 }
                 if (!RETRYABLE_STATUSES.has(response.status) && response.status !== 403) {
                     return null;
@@ -535,8 +552,14 @@ const fetchViaProxyRace = async (
     for (const batch of batches) {
         if (signal?.aborted) throw createAbortError();
 
+        const raceAbortController = new AbortController();
+        const onExternalAbort = () => raceAbortController.abort();
+        if (signal) {
+            signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+
         const attempts = batch.map(async (provider) => {
-            const { controller, cleanup } = createLinkedController(signal, timeoutMs);
+            const { controller, cleanup } = createLinkedController(raceAbortController.signal, timeoutMs);
             try {
                 const proxyUrl = provider.buildUrl(url);
                 const reqHeaders: Record<string, string> = {};
@@ -589,10 +612,17 @@ const fetchViaProxyRace = async (
         });
 
         try {
-            return await Promise.any(attempts);
+            const winner = await Promise.any(attempts);
+            // Cancel losing in-flight proxy requests immediately to free sockets and bandwidth
+            raceAbortController.abort();
+            return winner;
         } catch {
             if (signal?.aborted) throw createAbortError();
             // Try next batch
+        } finally {
+            if (signal) {
+                signal.removeEventListener('abort', onExternalAbort);
+            }
         }
     }
 
@@ -722,7 +752,11 @@ export const resolveUrl = (candidate: string | null | undefined, baseUrl?: strin
         return null;
     }
     if (trimmed.startsWith('//')) {
-        return `https:${trimmed}`;
+        try {
+            return new URL(`https:${trimmed}`).href;
+        } catch {
+            return null;
+        }
     }
     try {
         return baseUrl ? new URL(trimmed, baseUrl).href : new URL(trimmed).href;
