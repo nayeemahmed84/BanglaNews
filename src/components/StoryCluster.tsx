@@ -23,6 +23,7 @@ interface StoryClusterProps {
     isBookmarked?: boolean;
     onToggleBookmark?: (e: React.MouseEvent<HTMLButtonElement>) => void;
     onArticleClick: (article: NewsArticle) => void;
+    onOpenPhotoCard?: (article: NewsArticle) => void;
     onMarkAllRead?: (cluster: NewsCluster) => void;
 }
 
@@ -33,6 +34,7 @@ const StoryCluster = ({
     isBookmarked,
     onToggleBookmark,
     onArticleClick,
+    onOpenPhotoCard,
     onMarkAllRead
 }: StoryClusterProps) => {
     const [isExpanded, setIsExpanded] = useState(true);
@@ -182,6 +184,7 @@ const StoryCluster = ({
                     isRead={isPrimaryRead}
                     isBookmarked={isBookmarked}
                     onToggleBookmark={onToggleBookmark}
+                    onOpenPhotoCard={onOpenPhotoCard}
                     onClick={() => onArticleClick(primary)}
                     topAction={markAllReadButton}
                 />

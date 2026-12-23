@@ -15,6 +15,52 @@ const TRACKING_PARAMS = new Set([
 ]);
 
 /**
+ * Detects unresolved Google News RSS redirect wrapper URLs that produce
+ * overly dense QR codes and hide the publisher's real domain.
+ */
+export function isUnresolvedGoogleNewsUrl(rawUrl: unknown): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return (
+      /(^|\.)news\.google\.com$/i.test(parsed.hostname) &&
+      /^\/(rss\/)?articles\//i.test(parsed.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export interface QrQualityWarning {
+  code: 'google-redirect' | 'dense-matrix';
+  message: string;
+}
+
+/**
+ * Returns a concise Bangla warning when a QR code may be hard to scan
+ * or points to an unresolved Google News redirect link.
+ */
+export function getQrQualityWarning(
+  matrix: QrMatrixData | null,
+  ratioId?: string
+): QrQualityWarning | null {
+  if (!matrix) return null;
+  if (isUnresolvedGoogleNewsUrl(matrix.url)) {
+    return {
+      code: 'google-redirect',
+      message: 'এটি Google News রিডাইরেক্ট লিংক—কিউআর কোডটি ঘন হতে পারে। মূল সাইটের লিংক পেলে স্ক্যান করা সহজ হবে।'
+    };
+  }
+  if (matrix.size >= 49 || (ratioId === 'landscape' && matrix.size >= 41)) {
+    return {
+      code: 'dense-matrix',
+      message: 'লিংকটি বেশ বড় হওয়ায় কিউআর কোড ঘন হয়েছে। ১:১ বা ৯:১৬ ফরম্যাটে স্ক্যান করা সবচেয়ে ভালো।'
+    };
+  }
+  return null;
+}
+
+/**
  * Validates and cleans a news article URL for QR code encoding.
  * Strips noisy tracking parameters so the QR matrix stays less dense and scans faster.
  */

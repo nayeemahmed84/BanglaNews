@@ -6,8 +6,16 @@ import {
     parseHeadlineSegments,
     getHeadlineFontSize,
     getSummaryFontSize,
-    resolveImageToDataUrl
+    resolveImageToDataUrl,
+    clampPhotoPan,
+    getMinimumZoomForPan,
+    buildSocialCaption,
+    fastContentHash,
+    getContrastInk,
+    extractKeyPoints,
+    getStorySafeZoneInsets
 } from '../utils/photoCardUtils';
+import { createQrMatrix, getQrQualityWarning, isUnresolvedGoogleNewsUrl } from '../utils/qrCodeUtils';
 
 const mockCanvasToBlob = vi.fn((cb: (blob: Blob | null) => void, type = 'image/jpeg') => {
     cb(new Blob(['jpg-bytes'], { type }));
@@ -264,6 +272,7 @@ describe('ShareCard Studio', () => {
         expect(container.querySelector('.pc-summary')).toBeNull();
 
         // Clicking AI মূল পয়েন্ট regenerates and shows the summary without overwriting the headline
+        fireEvent.click(getByRole('tab', { name: 'টেক্সট ও রঙ' }));
         fireEvent.click(getByRole('button', { name: /AI মূল পয়েন্ট/ }));
         await waitFor(() => {
             expect(container.querySelector('.pc-summary')?.textContent?.trim().length).toBeGreaterThan(20);
@@ -278,10 +287,11 @@ describe('ShareCard Studio', () => {
 
             fireEvent.click(first.getByRole('radio', { name: /সম্পাদকীয়/ }));
             fireEvent.click(first.getByRole('radio', { name: /৪:৫ পোর্ট্রেট/ }));
-            fireEvent.click(first.getByRole('radio', { name: /নিচে/ }));
             fireEvent.click(first.getByRole('button', { name: /হাইলাইট/ }));
             fireEvent.click(first.getByRole('button', { name: /সারাংশ/ }));
             fireEvent.click(first.getByRole('button', { name: /ফুটার বার্তা/ }));
+            fireEvent.click(first.getByRole('tab', { name: 'ছবি' }));
+            fireEvent.click(first.getByRole('radio', { name: 'নিচে' }));
 
             await waitFor(() => {
                 expect(first.container.querySelector('.pc-tpl-editorial')).not.toBeNull();
@@ -294,11 +304,14 @@ describe('ShareCard Studio', () => {
             await waitFor(() => {
                 expect(second.container.querySelector('.pc-tpl-editorial')).not.toBeNull();
                 expect(second.container.querySelector('.pc-ratio-portrait')).not.toBeNull();
-                expect(second.getByRole('radio', { name: /নিচে/ }).getAttribute('aria-checked')).toBe('true');
                 expect(second.getByRole('button', { name: /হাইলাইট/ }).getAttribute('aria-pressed')).toBe('false');
                 expect(second.getByRole('button', { name: /সারাংশ/ }).getAttribute('aria-pressed')).toBe('false');
                 expect(second.getByRole('button', { name: /ফুটার বার্তা/ }).getAttribute('aria-pressed')).toBe('false');
                 expect(second.getByRole('button', { name: /ক্যাটাগরি/ }).getAttribute('aria-pressed')).toBe('true');
+            });
+            fireEvent.click(second.getByRole('tab', { name: 'ছবি' }));
+            await waitFor(() => {
+                expect(second.getByRole('radio', { name: 'নিচে' }).getAttribute('aria-checked')).toBe('true');
             });
         } finally {
             await teardownTestDatabase();
@@ -310,6 +323,7 @@ describe('ShareCard Studio', () => {
             <ShareCard news={sampleNews} onClose={() => {}} />
         );
 
+        fireEvent.click(getByRole('tab', { name: 'ছবি' }));
         const caricatureBtn = getByRole('button', { name: /ক্যারিকেচার/ });
         expect(caricatureBtn.getAttribute('aria-pressed')).toBe('false');
 
@@ -350,8 +364,8 @@ describe('ShareCard Studio', () => {
             <ShareCard news={sampleNews} onClose={() => {}} />
         );
 
-        // Open inline text editor
-        fireEvent.click(getByRole('button', { name: /টেক্সট এডিট/ }));
+        // Open text & color tab
+        fireEvent.click(getByRole('tab', { name: 'টেক্সট ও রঙ' }));
 
         const headlineInput = getByLabelText('শিরোনাম');
         const summaryInput = getByLabelText('সারাংশ');
@@ -388,7 +402,8 @@ describe('ShareCard Studio', () => {
             <ShareCard news={sampleNews} onClose={() => {}} />
         );
 
-        // Upload a custom PNG file
+        // Switch to Photo tab & upload a custom PNG file
+        fireEvent.click(getByRole('tab', { name: 'ছবি' }));
         const fileInput = getByLabelText('কাস্টম ছবি আপলোড') as HTMLInputElement;
         const fakeFile = new File(['fake-png-content'], 'satire.png', { type: 'image/png' });
         fireEvent.change(fileInput, { target: { files: [fakeFile] } });
@@ -480,5 +495,140 @@ describe('ShareCard Studio', () => {
         expect(qrToggle.getAttribute('aria-pressed')).toBe('false');
         expect(container.querySelector('[data-pc-qr="true"]')).toBeNull();
         expect(container.querySelector('.pc-quote-attribution')?.textContent).toContain('জাগো নিউজ ২৪');
+    });
+
+    it('clamps pan safely to zoom, computes minimum zoom for smart frame, builds captions, hashes content, and flags Google News QR links', () => {
+        expect(clampPhotoPan(25, 1)).toBe(0);
+        expect(clampPhotoPan(25, 1.2)).toBe(10);
+        expect(clampPhotoPan(-40, 1.6)).toBe(-30);
+        expect(getMinimumZoomForPan(22, 10)).toBeGreaterThanOrEqual(1.44);
+
+        const caption = buildSocialCaption({
+            title: '**ব্রেকিং:** ঢাকায় বৃষ্টি',
+            summary: 'আবহাওয়া অফিস সতর্কবার্তা দিয়েছে।',
+            source: 'প্রথম আলো',
+            category: 'জাতীয়',
+            link: 'https://www.prothomalo.com/bangladesh/123'
+        });
+        expect(caption).toContain('ব্রেকিং: ঢাকায় বৃষ্টি');
+        expect(caption).not.toContain('**');
+        expect(caption).toContain('#জাতীয়');
+        expect(caption).toContain('https://www.prothomalo.com/bangladesh/123');
+
+        expect(fastContentHash('jpeg-a-content')).not.toBe(fastContentHash('jpeg-b-content'));
+
+        const gnewsUrl = 'https://news.google.com/rss/articles/CBMiWWh0dHBzOi8vZXhhbXBsZS5jb20vYXJ0aWNsZS1vbmU?oc=5';
+        expect(isUnresolvedGoogleNewsUrl(gnewsUrl)).toBe(true);
+        expect(isUnresolvedGoogleNewsUrl('https://www.prothomalo.com/bangladesh/123')).toBe(false);
+        const warning = getQrQualityWarning(createQrMatrix(gnewsUrl), 'square');
+        expect(warning?.code).toBe('google-redirect');
+    });
+
+    it('supports custom branding, accent color override, PNG export format, and caption copy', async () => {
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText }
+        });
+
+        const { container, getByRole, getByLabelText } = render(
+            <ShareCard news={{ ...sampleNews, link: 'https://www.prothomalo.com/bangladesh/123' }} onClose={() => {}} />
+        );
+
+        // Open text & color tab
+        fireEvent.click(getByRole('tab', { name: 'টেক্সট ও রঙ' }));
+        fireEvent.click(getByRole('radio', { name: 'সবুজ' }));
+        fireEvent.change(getByLabelText('ব্র্যান্ডের নাম'), { target: { value: 'আমার নিউজ' } });
+        fireEvent.change(getByLabelText('ফুটার বার্তা (CTA)'), { target: { value: 'আরও পড়ুন ওয়েবসাইটে' } });
+        fireEvent.click(getByRole('radio', { name: 'PNG' }));
+
+        expect(container.querySelector('.pc-brand-name')?.textContent).toBe('আমার নিউজ');
+        expect(container.querySelector('.pc-tv-cta')?.textContent).toBe('আরও পড়ুন ওয়েবসাইটে');
+
+        // Export passes PNG MIME type, custom brand, accent color, and CTA
+        fireEvent.click(getByRole('button', { name: /ডাউনলোড/ }));
+        await waitFor(() => {
+            expect(mockRenderPhotoCardToCanvas).toHaveBeenCalledTimes(1);
+        });
+        const [options] = mockRenderPhotoCardToCanvas.mock.calls[0] as [
+            { brandName?: string; ctaText?: string; sourceColor?: string; showBrand?: boolean }
+        ];
+        expect(options.brandName).toBe('আমার নিউজ');
+        expect(options.ctaText).toBe('আরও পড়ুন ওয়েবসাইটে');
+        expect(options.sourceColor).toBe('#006a4e');
+        expect(options.showBrand).toBe(true);
+        expect(mockCanvasToBlob).toHaveBeenCalledWith(expect.any(Function), 'image/png', 1);
+
+        // Copy caption button copies formatted post text
+        fireEvent.click(getByRole('button', { name: /ক্যাপশন/ }));
+        await waitFor(() => {
+            expect(writeText).toHaveBeenCalledTimes(1);
+        });
+        expect(writeText.mock.calls[0][0]).toContain(sampleNews.title);
+        expect(writeText.mock.calls[0][0]).toContain('https://www.prothomalo.com/bangladesh/123');
+    });
+
+    it('supports visual upgrades: new templates, highlight styles, photo moods, auto-contrast, key-points, and Story safe zone', async () => {
+        expect(getContrastInk('#facc15')).toBe('#0f172a');
+        expect(getContrastInk('#0f172a')).toBe('#ffffff');
+        expect(getStorySafeZoneInsets('story').top).toBeGreaterThan(50);
+        expect(getStorySafeZoneInsets('square').top).toBe(0);
+        expect(extractKeyPoints('প্রথম গুরুত্বপূর্ণ পয়েন্ট এখানে। দ্বিতীয় পয়েন্ট এখানে। তৃতীয় পয়েন্ট এখানে। চতুর্থ।', 3)).toHaveLength(3);
+
+        const { container, getByRole } = render(
+            <ShareCard
+                news={{
+                    ...sampleNews,
+                    summary: 'প্রথম গুরুত্বপূর্ণ তথ্য এখানে দেওয়া হলো। দ্বিতীয় গুরুত্বপূর্ণ তথ্য। তৃতীয় তথ্য।',
+                    link: 'https://www.prothomalo.com/bangladesh/123'
+                }}
+                onClose={() => {}}
+            />
+        );
+
+        // Switch to new Split, Glass, and Key Points templates
+        fireEvent.click(getByRole('radio', { name: /স্প্লিট/ }));
+        expect(container.querySelector('.pc-tpl-split')).not.toBeNull();
+
+        fireEvent.click(getByRole('radio', { name: /গ্লাস কার্ড/ }));
+        expect(container.querySelector('.pc-tpl-glass')).not.toBeNull();
+
+        fireEvent.click(getByRole('radio', { name: /পয়েন্ট কার্ড/ }));
+        expect(container.querySelector('.pc-tpl-keypoints')).not.toBeNull();
+        expect(container.querySelectorAll('.pc-kp-item').length).toBeGreaterThanOrEqual(2);
+
+        // Switch highlight style to Marker Pill & verify class
+        fireEvent.click(getByRole('radio', { name: 'মার্কার' }));
+        expect(container.querySelector('.pc-hl-pill')).not.toBeNull();
+
+        // Bump headline size & switch to 9:16 Story to toggle safe zone guide
+        fireEvent.click(getByRole('button', { name: 'শিরোনাম বড় করুন' }));
+        fireEvent.click(getByRole('radio', { name: /৯:১৬ স্টোরি/ }));
+        fireEvent.click(getByRole('button', { name: 'সেফ জোন' }));
+        expect(container.querySelector('.sc-safe-zone-guide')).not.toBeNull();
+
+        // Switch to Editorial Light & set QR placement to footer
+        fireEvent.click(getByRole('radio', { name: /সম্পাদকীয়/ }));
+        fireEvent.click(getByRole('radio', { name: 'ফুটার' }));
+        expect(container.querySelector('.pc-editorial-footer--qr')).not.toBeNull();
+
+        // Switch to Photo tab & select B&W photo mood
+        fireEvent.click(getByRole('tab', { name: 'ছবি' }));
+        fireEvent.click(getByRole('radio', { name: 'সাদাকালো' }));
+        const photoEl = container.querySelector('[data-pc-photo="true"]') as HTMLElement | null;
+        expect(photoEl?.style.filter).toContain('grayscale(1)');
+
+        // Export passes new visual options to Canvas renderer
+        fireEvent.click(getByRole('button', { name: /ডাউনলোড/ }));
+        await waitFor(() => {
+            expect(mockRenderPhotoCardToCanvas).toHaveBeenCalledTimes(1);
+        });
+        const [options] = mockRenderPhotoCardToCanvas.mock.calls[0] as [
+            { highlightStyle?: string; photoMood?: string; qrPlacement?: string; headlineScale?: number }
+        ];
+        expect(options.highlightStyle).toBe('pill');
+        expect(options.photoMood).toBe('bw');
+        expect(options.qrPlacement).toBe('footer');
+        expect(options.headlineScale).toBe(1);
     });
 });

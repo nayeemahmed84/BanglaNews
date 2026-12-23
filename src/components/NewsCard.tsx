@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Clock, Bookmark, TrendingUp, RotateCcw, Check, AlertTriangle, Sparkles } from 'lucide-react';
+import { Clock, Bookmark, TrendingUp, RotateCcw, Check, AlertTriangle, Sparkles, Image as ImageIcon } from 'lucide-react';
 import { estimateReadingTime } from '../utils/readingTime';
 import { formatPublicationDate } from '../utils/dateUtils';
 import { analyzeArticleIntelligence } from '../utils/feedIntelligence';
@@ -28,11 +28,12 @@ interface NewsCardProps {
     isFocused?: boolean;
     onToggleBookmark?: (e: React.MouseEvent<HTMLButtonElement>) => void;
     onMarkAsRead?: (e: React.MouseEvent<HTMLButtonElement>) => void;
+    onOpenPhotoCard?: (article: NewsArticle) => void;
     onClick?: () => void;
     topAction?: React.ReactNode;
 }
 
-const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onMarkAsRead, onClick, topAction }: NewsCardProps) => {
+const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onMarkAsRead, onOpenPhotoCard, onClick, topAction }: NewsCardProps) => {
     const { title, pubDate, isDateUnknown, image, source, sourceColor, category, isNew, isCached, sentiment, content } = news;
     const articleKey = String(news.id || news.link || '');
     const [lazySummary, setLazySummary] = useState('');
@@ -227,12 +228,30 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
         }
     };
 
+    const handlePhotoCardClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
+        if (typeof onOpenPhotoCard === 'function') {
+            onOpenPhotoCard(news);
+        }
+    };
+
     const coverageCount = news.coverageCount ?? 0;
 
     return (
         <article ref={cardRef} className={classes.join(' ')}>
             <div className="card-top-actions">
                 {topAction}
+                {typeof onOpenPhotoCard === 'function' && (
+                    <button
+                        type="button"
+                        className="photo-card-quick-btn"
+                        onClick={handlePhotoCardClick}
+                        title="ফটো কার্ড তৈরি করুন"
+                        aria-label="ফটো কার্ড তৈরি করুন"
+                    >
+                        <ImageIcon size={16} />
+                    </button>
+                )}
                 {!topAction && typeof onMarkAsRead === 'function' && (
                     <button
                         type="button"

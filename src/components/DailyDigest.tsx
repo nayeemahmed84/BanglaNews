@@ -1,8 +1,11 @@
 import { useState, useRef, useMemo } from 'react';
-import { X, Printer, Share2, ArrowUpRight, Newspaper, Clock, Sparkles, Loader2, RefreshCw } from 'lucide-react';
+import { X, Printer, Share2, ArrowUpRight, Newspaper, Clock, Sparkles, Loader2, RefreshCw, Image as ImageIcon } from 'lucide-react';
 import { useModalFocusTrap } from '../utils/useModalFocusTrap';
 import { getCategoryLabel } from '../utils/categories';
 import { buildDigestSharePayload } from '../utils/digestShare';
+import { renderDigestPhotoCardToCanvas } from '../utils/photoCardRenderer';
+import { resolveImageToDataUrl } from '../utils/photoCardUtils';
+import { downloadBlob } from '../utils/downloadBlob';
 import { compareByPubDateDesc, formatPublicationTime } from '../utils/dateUtils';
 import {
     generateDailyEditionBriefing,
@@ -89,6 +92,7 @@ const DailyDigest = ({ isOpen, onClose, onSelectArticle, news = [], categories =
     const [activeCategory, setActiveCategory] = useState<string>('ALL');
     const [aiBriefing, setAiBriefing] = useState<DailyBriefingPayload | null>(null);
     const [aiBriefingLoading, setAiBriefingLoading] = useState(false);
+    const [digestCardLoading, setDigestCardLoading] = useState(false);
     const modalRef = useRef<HTMLDivElement>(null);
     useModalFocusTrap(isOpen, modalRef, onClose);
 
@@ -178,6 +182,59 @@ const DailyDigest = ({ isOpen, onClose, onSelectArticle, news = [], categories =
         onSelectArticle(article);
     };
 
+    const handleDownloadDigestCard = async () => {
+        if (digestCardLoading || visibleGroups.length === 0) return;
+        setDigestCardLoading(true);
+        setShareStatus(null);
+        try {
+            if (document.fonts?.ready) {
+                await document.fonts.ready;
+            }
+            const headlines = visibleGroups.slice(0, 5).map((group) => ({
+                category: getCategoryLabel(group.category),
+                title: group.articles[0].title,
+                source: group.articles[0].source
+            }));
+            const rawLeadImage = visibleGroups[0]?.articles[0]?.image || null;
+            const leadImageUrl = rawLeadImage
+                ? await resolveImageToDataUrl(rawLeadImage).catch(() => null)
+                : null;
+            const canvas = await renderDigestPhotoCardToCanvas({
+                editionLabel: issueLabel,
+                dateLabel: today,
+                headlines,
+                leadImageUrl
+            });
+            const blob = await new Promise<Blob>((resolve, reject) => {
+                canvas.toBlob(
+                    (b) => (b ? resolve(b) : reject(new Error('ছবি তৈরি করা যায়নি'))),
+                    'image/jpeg',
+                    0.95
+                );
+            });
+            const filename = `bangla-news-digest-${Date.now()}.jpg`;
+            if ((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
+                const { save } = await import('@tauri-apps/plugin-dialog');
+                const { writeFile } = await import('@tauri-apps/plugin-fs');
+                const filePath = await save({
+                    defaultPath: filename,
+                    filters: [{ name: 'JPEG Image', extensions: ['jpg', 'jpeg'] }]
+                });
+                if (filePath) {
+                    await writeFile(filePath, new Uint8Array(await blob.arrayBuffer()));
+                    setShareStatus({ type: 'success', message: 'ডাইজেস্ট ফটো কার্ড সংরক্ষণ করা হয়েছে।' });
+                }
+            } else {
+                downloadBlob(blob, filename);
+                setShareStatus({ type: 'success', message: 'ডাইজেস্ট ফটো কার্ড ডাউনলোড করা হয়েছে।' });
+            }
+        } catch {
+            setShareStatus({ type: 'error', message: 'ডাইজেস্ট ফটো কার্ড তৈরি করা যায়নি।' });
+        } finally {
+            setDigestCardLoading(false);
+        }
+    };
+
     const handleShare = async () => {
         const payload = buildDigestSharePayload(visibleGroups, today);
         setShareStatus(null);
@@ -256,6 +313,15 @@ const DailyDigest = ({ isOpen, onClose, onSelectArticle, news = [], categories =
                             )}
                         </div>
                         <div className="header-actions">
+                            <button
+                                type="button"
+                                onClick={handleDownloadDigestCard}
+                                disabled={digestCardLoading || visibleGroups.length === 0}
+                                title="শীর্ষ শিরোনাম দিয়ে ফটো কার্ড তৈরি করুন"
+                            >
+                                {digestCardLoading ? <Loader2 size={18} className="spin" /> : <ImageIcon size={18} />}
+                                <span className="action-text">ফটো কার্ড</span>
+                            </button>
                             <button type="button" onClick={() => window.print()} title="প্রিন্ট করুন">
                                 <Printer size={18} />
                                 <span className="action-text">প্রিন্ট</span>

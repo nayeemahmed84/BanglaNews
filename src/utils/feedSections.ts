@@ -65,9 +65,10 @@ export interface PartitionAndSortOptions<T extends FeedEntry> {
  * By default both arrays are sorted by latest publication date first; an optional
  * `unreadComparator` can be supplied (e.g. dynamic user-interest ranking).
  *
- * A clustered card is placed in `read` only when all articles in that card
- * have been marked as read (so users can still see remaining unread sources
- * or use the card's "Mark all as read" action).
+ * A clustered card is placed in `read` when its primary (displayed) article
+ * has been marked as read (or when all articles in the card are read), so
+ * already-read cards never remain in the Unread section with a "পড়া হয়েছে" badge.
+ * Users can still expand related sources from the Read section.
  */
 export function partitionAndSortFeedEntries<T extends FeedEntry>(
   entries: T[] | null | undefined,
@@ -88,19 +89,22 @@ export function partitionAndSortFeedEntries<T extends FeedEntry>(
     );
 
   for (const entry of list) {
+    const primary = getEntryArticle(entry);
     const articles = getEntryArticles(entry);
     const validArticles = articles.filter(
       (article): article is FeedArticleLike =>
         Boolean(article && article.id !== undefined && article.id !== null)
     );
 
+    const isPrimaryRead = Boolean(primary && isArticleRead(primary));
     const isEntryRead =
-      validArticles.length > 0
+      isPrimaryRead ||
+      (validArticles.length > 0
         ? validArticles.every((article) => isArticleRead(article))
         : Boolean(
             (entry?.id !== undefined && entry?.id !== null && readSet.has(entry.id)) ||
               ('isRead' in (entry || {}) && (entry as FeedArticleLike).isRead === true)
-          );
+          ));
 
     if (isEntryRead) {
       read.push(entry);

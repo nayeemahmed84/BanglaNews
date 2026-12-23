@@ -88,8 +88,9 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    flex: 1 1 160px;
+    flex: 1 1 0;
     min-width: 0;
+    overflow: hidden;
     padding: 4px 0;
     background: transparent;
     border: none;
@@ -103,18 +104,29 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    min-width: 0;
+    max-width: 100%;
     background: var(--primary);
     color: white;
-    padding: 3px 12px;
+    padding: 3px 10px;
     border-radius: 20px;
-    font-size: 0.75rem;
+    font-size: 0.74rem;
     font-weight: 800;
-    flex-shrink: 0;
+    flex-shrink: 1;
+    overflow: hidden;
     box-shadow: 0 0 10px rgba(var(--primary-rgb), 0.3);
 }
 
 .cluster-badge svg {
+    flex-shrink: 0;
     filter: drop-shadow(0 0 2px rgba(255, 255, 255, 0.5));
+}
+
+.cluster-badge span {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .cluster-sources {

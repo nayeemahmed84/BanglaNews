@@ -13,21 +13,23 @@ import {
     AlertCircle,
     Loader2,
     Smile,
-    Pencil,
     Upload,
     RotateCcw,
     ZoomIn,
     Move,
     QrCode,
-    ScanFace
+    ScanFace,
+    FileText
 } from 'lucide-react';
 import { detectSmartFrame } from '../utils/smartFraming';
+import { loadLocalAiConfig } from '../services/localAi/config';
 import {
     getPhotoCardSummaryLimits,
     summarizeWholeArticleLocally,
 } from '../services/localAi/aiFeatures';
 import {
     createQrMatrix,
+    getQrQualityWarning,
     isFinderModule,
     isInCenterCutout,
     isModuleDark,
@@ -54,11 +56,31 @@ import {
 import { getArticleById } from '../services/database/repositories/articlesRepository';
 import {
     PHOTO_CARD_TEMPLATES,
+    PHOTO_CARD_ACCENT_PRESETS,
+    HIGHLIGHT_STYLES,
+    PHOTO_MOODS,
+    QR_PLACEMENTS,
     ASPECT_RATIOS,
     FOCAL_POSITIONS,
+    EXPORT_FORMATS,
+    DEFAULT_BRAND_NAME,
+    type ExportFormatId,
+    type HighlightStyleId,
+    type PhotoMoodId,
+    type QrPlacementId,
     parseHeadlineSegments,
     getHeadlineFontSize,
     getSummaryFontSize,
+    getPhotoFrameHeightRatio,
+    getPhotoMoodFilter,
+    getContrastInk,
+    hexToRgba,
+    extractKeyPoints,
+    resolveFocalPosition,
+    clampPhotoPan,
+    getMinimumZoomForPan,
+    buildSocialCaption,
+    fastContentHash,
     escapeCssUrl,
     resolveImageToDataUrl
 } from '../utils/photoCardUtils';
@@ -80,10 +102,20 @@ interface PhotoCardPrefs {
     ratioId: string;
     focalId: string;
     highlightEnabled: boolean;
+    highlightStyle: HighlightStyleId;
+    photoMood: PhotoMoodId;
+    qrPlacement: QrPlacementId;
+    headlineScale: number;
     showCategory: boolean;
     showSummary: boolean;
     showCta: boolean;
     showQr: boolean;
+    showBrand: boolean;
+    brandName: string;
+    ctaText: string;
+    accentColorOverride: string;
+    exportFormat: ExportFormatId;
+    exportQuality: number;
 }
 
 interface PhotoCardSurfaceProps {
@@ -98,14 +130,20 @@ interface PhotoCardSurfaceProps {
     photoZoom: number;
     photoPanX: number;
     photoPanY: number;
+    photoMood: PhotoMoodId;
     source: string;
     sourceColor: string;
     category: string;
     formattedDate: string;
     highlightEnabled: boolean;
+    highlightStyle: HighlightStyleId;
+    qrPlacement: QrPlacementId;
+    headlineScale: number;
     showCategory: boolean;
     showCta: boolean;
     ctaText: string;
+    showBrand: boolean;
+    brandName: string;
     qrMatrix: QrMatrixData | null;
 }
 
@@ -248,6 +286,76 @@ function PhotoCardQrBadge({ matrix, size, sourceName, accentColor, theme, classN
     );
 }
 
+function TemplateWireframe({ templateId }: { templateId: string }) {
+    return (
+        <span className={`sc-wf sc-wf--${templateId}`} aria-hidden="true">
+            {templateId === 'tv-dark' && (
+                <>
+                    <span className="sc-wf-pill sc-wf-pill--accent" />
+                    <span className="sc-wf-lines">
+                        <span className="sc-wf-line sc-wf-line--yellow" />
+                        <span className="sc-wf-line sc-wf-line--light" />
+                    </span>
+                    <span className="sc-wf-bar sc-wf-bar--accent" />
+                </>
+            )}
+            {templateId === 'editorial-light' && (
+                <>
+                    <span className="sc-wf-bar sc-wf-bar--accent sc-wf-bar--top" />
+                    <span className="sc-wf-media sc-wf-media--light" />
+                    <span className="sc-wf-lines">
+                        <span className="sc-wf-line sc-wf-line--dark" />
+                        <span className="sc-wf-line sc-wf-line--muted" />
+                    </span>
+                </>
+            )}
+            {templateId === 'breaking-band' && (
+                <>
+                    <span className="sc-wf-pill sc-wf-pill--accent" />
+                    <span className="sc-wf-media sc-wf-media--dark" />
+                    <span className="sc-wf-lines">
+                        <span className="sc-wf-line sc-wf-line--yellow" />
+                    </span>
+                    <span className="sc-wf-bar sc-wf-bar--accent sc-wf-bar--thick" />
+                </>
+            )}
+            {templateId === 'quote-card' && (
+                <span className="sc-wf-quote-box">
+                    <span className="sc-wf-quote-mark">“</span>
+                    <span className="sc-wf-line sc-wf-line--yellow sc-wf-line--center" />
+                    <span className="sc-wf-line sc-wf-line--light sc-wf-line--center sc-wf-line--short" />
+                </span>
+            )}
+            {templateId === 'split-magazine' && (
+                <>
+                    <span className="sc-wf-split-top" />
+                    <span className="sc-wf-split-accent" />
+                    <span className="sc-wf-split-bot">
+                        <span className="sc-wf-line sc-wf-line--light" />
+                        <span className="sc-wf-line sc-wf-line--yellow sc-wf-line--short" />
+                    </span>
+                </>
+            )}
+            {templateId === 'glass-overlay' && (
+                <>
+                    <span className="sc-wf-glass-sheet">
+                        <span className="sc-wf-line sc-wf-line--yellow" />
+                        <span className="sc-wf-line sc-wf-line--light sc-wf-line--short" />
+                    </span>
+                </>
+            )}
+            {templateId === 'key-points' && (
+                <>
+                    <span className="sc-wf-kp-head" />
+                    <span className="sc-wf-kp-row" />
+                    <span className="sc-wf-kp-row" />
+                    <span className="sc-wf-kp-row" />
+                </>
+            )}
+        </span>
+    );
+}
+
 function PhotoCardSurface({
     template,
     ratio,
@@ -260,18 +368,25 @@ function PhotoCardSurface({
     photoZoom,
     photoPanX,
     photoPanY,
+    photoMood,
     source,
     sourceColor,
     category,
     formattedDate,
     highlightEnabled,
+    highlightStyle,
+    qrPlacement,
+    headlineScale,
     showCategory,
     showCta,
     ctaText,
+    showBrand,
+    brandName,
     qrMatrix
 }: PhotoCardSurfaceProps) {
     const trimmedSummary = showSummary ? (summary || '').trim() : '';
     const hasSummary = trimmedSummary.length > 0;
+    const trimmedBrand = brandName.trim() || DEFAULT_BRAND_NAME;
 
     const headlineSegments = useMemo(
         () => parseHeadlineSegments(title, highlightEnabled),
@@ -279,8 +394,8 @@ function PhotoCardSurface({
     );
 
     const headlineFontSize = useMemo(
-        () => getHeadlineFontSize(title, template, ratio.id, hasSummary),
-        [title, template, ratio.id, hasSummary]
+        () => getHeadlineFontSize(title, template, ratio.id, hasSummary, headlineScale),
+        [title, template, ratio.id, hasSummary, headlineScale]
     );
 
     const summaryFontSize = useMemo(
@@ -289,23 +404,29 @@ function PhotoCardSurface({
     );
 
     const safeAccent = sourceColor || '#dc2626';
-    const hasPhotoTransform = photoZoom !== 1 || photoPanX !== 0 || photoPanY !== 0;
+    const accentInk = getContrastInk(safeAccent);
+    const moodFilter = getPhotoMoodFilter(photoMood);
+    const safePanX = clampPhotoPan(photoPanX, photoZoom);
+    const safePanY = clampPhotoPan(photoPanY, photoZoom);
+    const hasPhotoTransform = photoZoom !== 1 || safePanX !== 0 || safePanY !== 0;
     const photoStyle: React.CSSProperties | undefined = hasUsableImage
         ? {
               backgroundImage: `url("${escapeCssUrl(imageUrl || '')}")`,
               backgroundSize: 'cover',
               backgroundPosition: focalCssValue,
               backgroundRepeat: 'no-repeat',
+              filter: moodFilter !== 'none' ? moodFilter : undefined,
               transform: hasPhotoTransform
-                  ? `translate(${photoPanX}%, ${photoPanY}%) scale(${photoZoom})`
+                  ? `translate(${safePanX}%, ${safePanY}%) scale(${photoZoom})`
                   : undefined,
               transformOrigin: 'center center'
           }
         : undefined;
 
+    const hlModifier = highlightEnabled ? ` pc-hl-${highlightStyle}` : '';
     const renderHeadline = () => (
         <h2
-            className="pc-headline"
+            className={`pc-headline${hlModifier}`}
             style={{ fontSize: `${headlineFontSize}px` }}
         >
             {headlineSegments.map((seg: { text: string; highlight?: boolean }, idx: number) =>
@@ -320,17 +441,18 @@ function PhotoCardSurface({
         </h2>
     );
 
-    const renderBrandMark = (variant = 'light') => (
-        <div className={`pc-brand pc-brand--${variant}`}>
-            <img
-                src="/icon.png"
-                alt=""
-                className="pc-brand-icon"
-                aria-hidden="true"
-            />
-            <span className="pc-brand-name">বাংলার খবর</span>
-        </div>
-    );
+    const renderBrandMark = (variant = 'light') =>
+        showBrand ? (
+            <div className={`pc-brand pc-brand--${variant}`}>
+                <img
+                    src="/icon.png"
+                    alt=""
+                    className="pc-brand-icon"
+                    aria-hidden="true"
+                />
+                <span className="pc-brand-name">{trimmedBrand}</span>
+            </div>
+        ) : null;
 
     const renderSummary = () =>
         hasSummary ? (
@@ -341,6 +463,7 @@ function PhotoCardSurface({
 
     const summaryModifier = hasSummary ? ' pc-has-summary' : '';
     const qrModifier = qrMatrix ? ' pc-has-qr' : '';
+    const qrFooterModifier = qrMatrix && qrPlacement === 'footer' ? ' pc-qr-footer' : '';
     const isLargeQrRatio = ratio.id === 'landscape' || ratio.id === 'story';
     const tvQrSize = isLargeQrRatio ? 100 : 92;
     const bodyQrSize = isLargeQrRatio ? 98 : 90;
@@ -349,14 +472,18 @@ function PhotoCardSurface({
     const canvasStyle = {
         width: `${ratio.width}px`,
         height: `${ratio.height}px`,
-        '--pc-accent': safeAccent
+        '--pc-accent': safeAccent,
+        '--pc-accent-ink': accentInk,
+        '--pc-accent-glow': hexToRgba(safeAccent, 0.24)
     } as React.CSSProperties;
 
     if (template === 'editorial-light') {
-        const showEditorialFooter = !qrMatrix || showCta;
+        const useFooterQr = Boolean(qrMatrix && qrPlacement === 'footer');
+        const useCornerQr = Boolean(qrMatrix && !useFooterQr);
+        const showEditorialFooter = !qrMatrix || showCta || useFooterQr;
         return (
             <div
-                className={`pc-canvas pc-tpl-editorial pc-ratio-${ratio.id}${summaryModifier}${qrModifier}`}
+                className={`pc-canvas pc-tpl-editorial pc-ratio-${ratio.id}${summaryModifier}${qrModifier}${qrFooterModifier}`}
                 style={canvasStyle}
             >
                 <div className="pc-editorial-top-rule" />
@@ -364,6 +491,7 @@ function PhotoCardSurface({
                     {renderBrandMark('dark')}
                     <span className="pc-editorial-date">{formattedDate}</span>
                 </div>
+                <div className="pc-editorial-double-rule" aria-hidden="true" />
 
                 <div className="pc-editorial-media-wrap">
                     <div className="pc-media-clip-frame pc-editorial-media-frame">
@@ -373,11 +501,11 @@ function PhotoCardSurface({
                             </div>
                         ) : (
                             <div className="pc-photo-fallback pc-photo-fallback--light">
-                                <span>{source || 'বাংলার খবর'}</span>
+                                <span>{source || trimmedBrand}</span>
                             </div>
                         )}
                     </div>
-                    {qrMatrix && (
+                    {useCornerQr && qrMatrix && (
                         <PhotoCardQrBadge
                             matrix={qrMatrix}
                             size={bodyQrSize}
@@ -390,7 +518,7 @@ function PhotoCardSurface({
                 </div>
 
                 <div className="pc-editorial-body">
-                    {qrMatrix && (
+                    {useCornerQr && qrMatrix && (
                         <div
                             className="pc-qr-float-spacer"
                             style={{
@@ -411,13 +539,22 @@ function PhotoCardSurface({
                 </div>
 
                 {showEditorialFooter && (
-                    <div className="pc-editorial-footer">
+                    <div className={`pc-editorial-footer${useFooterQr ? ' pc-editorial-footer--qr' : ''}`}>
                         {!qrMatrix && (
                             <span className="pc-editorial-cta">
                                 {source ? `সংবাদ সূত্র: ${source}` : 'বাংলা সংবাদ সংগ্রাহক'}
                             </span>
                         )}
                         {showCta && <span className="pc-editorial-cta">{ctaText}</span>}
+                        {useFooterQr && qrMatrix && (
+                            <PhotoCardQrBadge
+                                matrix={qrMatrix}
+                                size={72}
+                                sourceName={source}
+                                accentColor={safeAccent}
+                                theme="light"
+                            />
+                        )}
                     </div>
                 )}
             </div>
@@ -425,9 +562,11 @@ function PhotoCardSurface({
     }
 
     if (template === 'breaking-band') {
+        const useFooterQr = Boolean(qrMatrix && qrPlacement === 'footer');
+        const useCornerQr = Boolean(qrMatrix && !useFooterQr);
         return (
             <div
-                className={`pc-canvas pc-tpl-breaking pc-ratio-${ratio.id}${summaryModifier}${qrModifier}`}
+                className={`pc-canvas pc-tpl-breaking pc-ratio-${ratio.id}${summaryModifier}${qrModifier}${qrFooterModifier}`}
                 style={canvasStyle}
             >
                 <div className="pc-breaking-corner-stripes" aria-hidden="true" />
@@ -447,12 +586,12 @@ function PhotoCardSurface({
                             </div>
                         ) : (
                             <div className="pc-photo-fallback pc-photo-fallback--dark">
-                                <span>{source || 'বাংলার খবর'}</span>
+                                <span>{source || trimmedBrand}</span>
                             </div>
                         )}
                         <div className="pc-breaking-photo-accent" />
                     </div>
-                    {qrMatrix && (
+                    {useCornerQr && qrMatrix && (
                         <PhotoCardQrBadge
                             matrix={qrMatrix}
                             size={bodyQrSize}
@@ -465,7 +604,7 @@ function PhotoCardSurface({
                 </div>
 
                 <div className="pc-breaking-body">
-                    {qrMatrix && (
+                    {useCornerQr && qrMatrix && (
                         <div
                             className="pc-qr-float-spacer"
                             style={{
@@ -480,10 +619,172 @@ function PhotoCardSurface({
                     {showCta && <p className="pc-breaking-cta">{ctaText}</p>}
                 </div>
 
-                <div className="pc-breaking-footer">
+                <div className={`pc-breaking-footer${useFooterQr ? ' pc-breaking-footer--qr' : ''}`}>
+                    {renderBrandMark(accentInk === '#0f172a' ? 'dark' : 'light')}
+                    {useFooterQr && qrMatrix ? (
+                        <PhotoCardQrBadge
+                            matrix={qrMatrix}
+                            size={68}
+                            sourceName={source}
+                            accentColor={safeAccent}
+                            theme="dark"
+                        />
+                    ) : (
+                        source && !qrMatrix && (
+                            <span className="pc-breaking-source">সূত্র: {source}</span>
+                        )
+                    )}
+                </div>
+            </div>
+        );
+    }
+
+    if (template === 'split-magazine') {
+        const isLandscape = ratio.id === 'landscape';
+        return (
+            <div
+                className={`pc-canvas pc-tpl-split pc-ratio-${ratio.id}${summaryModifier}${qrModifier}`}
+                style={canvasStyle}
+            >
+                <div className="pc-split-media">
+                    {hasUsableImage ? (
+                        <div className="pc-photo-box pc-photo-clip">
+                            <div className="pc-photo-layer" data-pc-photo="true" style={photoStyle} />
+                        </div>
+                    ) : (
+                        <div className="pc-photo-fallback pc-photo-fallback--dark">
+                            <span>{source || trimmedBrand}</span>
+                        </div>
+                    )}
+                </div>
+                <div className="pc-split-divider" aria-hidden="true" />
+                <div className="pc-split-panel">
+                    <div className="pc-split-glow" aria-hidden="true" />
+                    <div className="pc-split-topbar">
+                        <span className="pc-split-badge">
+                            {showCategory && category ? category : 'বিশেষ প্রতিবেদন'}
+                        </span>
+                        <span className="pc-split-date">{formattedDate}</span>
+                    </div>
+                    <div className="pc-split-content">
+                        {renderHeadline()}
+                        {renderSummary()}
+                        {showCta && <p className="pc-split-cta">{ctaText}</p>}
+                    </div>
+                    <div className="pc-split-footer">
+                        {renderBrandMark('light')}
+                        {qrMatrix ? (
+                            <PhotoCardQrBadge
+                                matrix={qrMatrix}
+                                size={isLandscape ? 78 : 80}
+                                sourceName={source}
+                                accentColor={safeAccent}
+                                theme="dark"
+                            />
+                        ) : (
+                            source && <span className="pc-split-source">সূত্র: {source}</span>
+                        )}
+                    </div>
+                </div>
+            </div>
+        );
+    }
+
+    if (template === 'glass-overlay') {
+        return (
+            <div
+                className={`pc-canvas pc-tpl-glass pc-ratio-${ratio.id}${summaryModifier}${qrModifier}`}
+                style={canvasStyle}
+            >
+                {hasUsableImage ? (
+                    <div className="pc-tv-bg-photo pc-photo-clip">
+                        <div className="pc-photo-layer" data-pc-photo="true" style={photoStyle} />
+                    </div>
+                ) : (
+                    <div className="pc-tv-bg-fallback" />
+                )}
+                <div className="pc-glass-top-scrim" aria-hidden="true" />
+                <div className="pc-glass-topbar">
+                    <span className="pc-glass-badge">
+                        {showCategory && category ? category : 'সংবাদ'}
+                    </span>
+                    <span className="pc-glass-date">{formattedDate}</span>
+                </div>
+                <div className="pc-glass-sheet-wrap">
+                    <div className="pc-glass-sheet">
+                        <div className="pc-glass-sheet-col">
+                            {renderHeadline()}
+                            {renderSummary()}
+                            {showCta && <p className="pc-glass-cta">{ctaText}</p>}
+                            <div className="pc-glass-footer">
+                                {renderBrandMark('light')}
+                                {source && !qrMatrix && (
+                                    <span className="pc-glass-source">সূত্র: {source}</span>
+                                )}
+                            </div>
+                        </div>
+                        {qrMatrix && (
+                            <PhotoCardQrBadge
+                                matrix={qrMatrix}
+                                size={isLargeQrRatio ? 92 : 84}
+                                sourceName={source}
+                                accentColor={safeAccent}
+                                theme="dark"
+                            />
+                        )}
+                    </div>
+                </div>
+            </div>
+        );
+    }
+
+    if (template === 'key-points') {
+        const points = extractKeyPoints(trimmedSummary || title, 3);
+        const bnDigits = ['০', '১', '২', '৩'];
+        return (
+            <div
+                className={`pc-canvas pc-tpl-keypoints pc-ratio-${ratio.id}${qrModifier}`}
+                style={canvasStyle}
+            >
+                <div className="pc-kp-banner">
+                    {hasUsableImage ? (
+                        <div className="pc-tv-bg-photo pc-photo-clip">
+                            <div className="pc-photo-layer" data-pc-photo="true" style={photoStyle} />
+                        </div>
+                    ) : (
+                        <div className="pc-tv-bg-fallback" />
+                    )}
+                    <div className="pc-kp-banner-scrim" aria-hidden="true" />
+                    <div className="pc-kp-topbar">
+                        <span className="pc-kp-badge">
+                            {showCategory && category ? `${category} • মূল পয়েন্ট` : 'একনজরে মূল পয়েন্ট'}
+                        </span>
+                        <span className="pc-kp-date">{formattedDate}</span>
+                    </div>
+                    <div className="pc-kp-headline-wrap">{renderHeadline()}</div>
+                </div>
+                <div className="pc-kp-list">
+                    {points.map((pt, idx) => (
+                        <div key={idx} className="pc-kp-item">
+                            <span className="pc-kp-num">{bnDigits[idx + 1] || idx + 1}</span>
+                            <p className="pc-kp-text" style={{ fontSize: `${summaryFontSize}px` }}>
+                                {pt}
+                            </p>
+                        </div>
+                    ))}
+                </div>
+                <div className="pc-kp-footer">
                     {renderBrandMark('light')}
-                    {source && !qrMatrix && (
-                        <span className="pc-breaking-source">সূত্র: {source}</span>
+                    {qrMatrix ? (
+                        <PhotoCardQrBadge
+                            matrix={qrMatrix}
+                            size={72}
+                            sourceName={source}
+                            accentColor={safeAccent}
+                            theme="dark"
+                        />
+                    ) : (
+                        source && <span className="pc-kp-source">সূত্র: {source}</span>
                     )}
                 </div>
             </div>
@@ -502,7 +803,12 @@ function PhotoCardSurface({
                     </div>
                 )}
                 <div className="pc-quote-bg-overlay" aria-hidden="true" />
+                <div className="pc-quote-watermark" aria-hidden="true">“</div>
                 <div className="pc-quote-frame">
+                    <span className="pc-corner-bracket pc-cb-tl" aria-hidden="true" />
+                    <span className="pc-corner-bracket pc-cb-tr" aria-hidden="true" />
+                    <span className="pc-corner-bracket pc-cb-bl" aria-hidden="true" />
+                    <span className="pc-corner-bracket pc-cb-br" aria-hidden="true" />
                     <div className="pc-quote-topbar">
                         {showCategory && category ? (
                             <span className="pc-quote-category">{category}</span>
@@ -569,6 +875,7 @@ function PhotoCardSurface({
                 <div className="pc-tv-bg-fallback" />
             )}
             <div className="pc-tv-scrim" aria-hidden="true" />
+            <div className="pc-tv-vignette" aria-hidden="true" />
 
             <div className="pc-tv-topbar">
                 {showCategory && category ? (
@@ -631,6 +938,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
 
     const modalRef = useRef<HTMLDivElement>(null);
     const previewStageRef = useRef<HTMLDivElement>(null);
+    const previewFrameRef = useRef<HTMLDivElement>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const dragStateRef = useRef<{
         startX: number;
@@ -644,10 +952,23 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const [ratioId, setRatioId] = useState('square');
     const [focalId, setFocalId] = useState('top');
     const [highlightEnabled, setHighlightEnabled] = useState(true);
+    const [highlightStyle, setHighlightStyle] = useState<HighlightStyleId>('color');
+    const [photoMood, setPhotoMood] = useState<PhotoMoodId>('natural');
+    const [qrPlacement, setQrPlacement] = useState<QrPlacementId>('auto');
+    const [headlineScale, setHeadlineScale] = useState(0);
+    const [showSafeZoneGuide, setShowSafeZoneGuide] = useState(false);
+    const [activeStudioTab, setActiveStudioTab] = useState<'design' | 'photo' | 'export'>('design');
     const [showCategory, setShowCategory] = useState(true);
     const [showSummary, setShowSummary] = useState(true);
     const [showCta, setShowCta] = useState(true);
     const [showQr, setShowQr] = useState(true);
+    const [showBrand, setShowBrand] = useState(true);
+    const [brandName, setBrandName] = useState(DEFAULT_BRAND_NAME);
+    const [ctaText, setCtaText] = useState(DEFAULT_CTA_TEXT);
+    const [accentColorOverride, setAccentColorOverride] = useState('');
+    const [exportFormat, setExportFormat] = useState<ExportFormatId>('jpg');
+    const [exportQuality, setExportQuality] = useState(0.96);
+    const [imageNaturalDims, setImageNaturalDims] = useState<{ width: number; height: number } | null>(null);
     const [fullSummary, setFullSummary] = useState('');
     const [fullArticleBody, setFullArticleBody] = useState('');
     const [summaryProvider, setSummaryProvider] = useState<string | null>(null);
@@ -663,7 +984,6 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const [customTitle, setCustomTitle] = useState<string | null>(null);
     const [customSummary, setCustomSummary] = useState<string | null>(null);
     const [customCategory, setCustomCategory] = useState<string | null>(null);
-    const [isEditingText, setIsEditingText] = useState(false);
     const [caricatureStyle, setCaricatureStyle] = useState<CaricatureStyleId>('none');
     const [caricatureImageUrl, setCaricatureImageUrl] = useState<string | null>(null);
     const [caricatureLoading, setCaricatureLoading] = useState(false);
@@ -672,15 +992,27 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const caricatureCacheRef = useRef<Map<string, string>>(new Map());
     const imageDataUrlPromiseRef = useRef<Promise<string | null> | null>(null);
     const userModifiedPrefsRef = useRef(false);
+    const userModifiedFramingRef = useRef(false);
+    const autoFramedKeyRef = useRef<string | null>(null);
     const latestPrefsRef = useRef<PhotoCardPrefs>({
         template: image ? 'tv-dark' : 'quote-card',
         ratioId: 'square',
         focalId: 'top',
         highlightEnabled: true,
+        highlightStyle: 'color',
+        photoMood: 'natural',
+        qrPlacement: 'auto',
+        headlineScale: 0,
         showCategory: true,
         showSummary: true,
         showCta: true,
-        showQr: true
+        showQr: true,
+        showBrand: true,
+        brandName: DEFAULT_BRAND_NAME,
+        ctaText: DEFAULT_CTA_TEXT,
+        accentColorOverride: '',
+        exportFormat: 'jpg',
+        exportQuality: 0.96
     });
 
     const articleKey = String(news?.id || news?.link || '');
@@ -861,6 +1193,25 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                     next.highlightEnabled = saved.highlightEnabled;
                     setHighlightEnabled(saved.highlightEnabled);
                 }
+                const validHlStyles = new Set(HIGHLIGHT_STYLES.map((h) => h.id));
+                if (typeof saved.highlightStyle === 'string' && validHlStyles.has(saved.highlightStyle as HighlightStyleId)) {
+                    next.highlightStyle = saved.highlightStyle as HighlightStyleId;
+                    setHighlightStyle(saved.highlightStyle as HighlightStyleId);
+                }
+                const validMoods = new Set(PHOTO_MOODS.map((m) => m.id));
+                if (typeof saved.photoMood === 'string' && validMoods.has(saved.photoMood as PhotoMoodId)) {
+                    next.photoMood = saved.photoMood as PhotoMoodId;
+                    setPhotoMood(saved.photoMood as PhotoMoodId);
+                }
+                const validPlacements = new Set(QR_PLACEMENTS.map((p) => p.id));
+                if (typeof saved.qrPlacement === 'string' && validPlacements.has(saved.qrPlacement as QrPlacementId)) {
+                    next.qrPlacement = saved.qrPlacement as QrPlacementId;
+                    setQrPlacement(saved.qrPlacement as QrPlacementId);
+                }
+                if (typeof saved.headlineScale === 'number' && saved.headlineScale >= -4 && saved.headlineScale <= 6) {
+                    next.headlineScale = saved.headlineScale;
+                    setHeadlineScale(saved.headlineScale);
+                }
                 if (typeof saved.showCategory === 'boolean') {
                     next.showCategory = saved.showCategory;
                     setShowCategory(saved.showCategory);
@@ -876,6 +1227,31 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                 if (typeof saved.showQr === 'boolean') {
                     next.showQr = saved.showQr;
                     setShowQr(saved.showQr);
+                }
+                if (typeof saved.showBrand === 'boolean') {
+                    next.showBrand = saved.showBrand;
+                    setShowBrand(saved.showBrand);
+                }
+                if (typeof saved.brandName === 'string' && saved.brandName.trim()) {
+                    next.brandName = saved.brandName;
+                    setBrandName(saved.brandName);
+                }
+                if (typeof saved.ctaText === 'string') {
+                    next.ctaText = saved.ctaText;
+                    setCtaText(saved.ctaText);
+                }
+                if (typeof saved.accentColorOverride === 'string') {
+                    next.accentColorOverride = saved.accentColorOverride;
+                    setAccentColorOverride(saved.accentColorOverride);
+                }
+                const validFormats = new Set(EXPORT_FORMATS.map((f) => f.id));
+                if (typeof saved.exportFormat === 'string' && validFormats.has(saved.exportFormat as ExportFormatId)) {
+                    next.exportFormat = saved.exportFormat as ExportFormatId;
+                    setExportFormat(saved.exportFormat as ExportFormatId);
+                }
+                if (typeof saved.exportQuality === 'number' && saved.exportQuality >= 0.5 && saved.exportQuality <= 1) {
+                    next.exportQuality = saved.exportQuality;
+                    setExportQuality(saved.exportQuality);
                 }
                 latestPrefsRef.current = next;
             } catch {
@@ -907,11 +1283,20 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     }, [persistPhotoCardPrefs]);
 
     const handleFocalChange = useCallback((nextFocalId: string) => {
+        userModifiedFramingRef.current = true;
         setFocalId(nextFocalId);
         setPhotoPanX(0);
         setPhotoPanY(0);
         persistPhotoCardPrefs({ focalId: nextFocalId });
     }, [persistPhotoCardPrefs]);
+
+    const handleZoomChange = useCallback((nextZoom: number) => {
+        const clampedZoom = Math.round(Math.max(1, Math.min(2.5, nextZoom)) * 100) / 100;
+        userModifiedFramingRef.current = true;
+        setPhotoZoom(clampedZoom);
+        setPhotoPanX((prev) => clampPhotoPan(prev, clampedZoom));
+        setPhotoPanY((prev) => clampPhotoPan(prev, clampedZoom));
+    }, []);
 
     const handleToggleHighlight = useCallback(() => {
         setHighlightEnabled((prev) => {
@@ -919,6 +1304,27 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
             persistPhotoCardPrefs({ highlightEnabled: next });
             return next;
         });
+    }, [persistPhotoCardPrefs]);
+
+    const handleHighlightStyleChange = useCallback((nextStyle: HighlightStyleId) => {
+        setHighlightStyle(nextStyle);
+        persistPhotoCardPrefs({ highlightStyle: nextStyle });
+    }, [persistPhotoCardPrefs]);
+
+    const handlePhotoMoodChange = useCallback((nextMood: PhotoMoodId) => {
+        setPhotoMood(nextMood);
+        persistPhotoCardPrefs({ photoMood: nextMood });
+    }, [persistPhotoCardPrefs]);
+
+    const handleQrPlacementChange = useCallback((nextPlacement: QrPlacementId) => {
+        setQrPlacement(nextPlacement);
+        persistPhotoCardPrefs({ qrPlacement: nextPlacement });
+    }, [persistPhotoCardPrefs]);
+
+    const handleHeadlineScaleChange = useCallback((nextScale: number) => {
+        const clamped = Math.max(-4, Math.min(6, nextScale));
+        setHeadlineScale(clamped);
+        persistPhotoCardPrefs({ headlineScale: clamped });
     }, [persistPhotoCardPrefs]);
 
     const handleToggleCategory = useCallback(() => {
@@ -953,11 +1359,55 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         });
     }, [persistPhotoCardPrefs]);
 
+    const handleToggleBrand = useCallback(() => {
+        setShowBrand((prev) => {
+            const next = !prev;
+            persistPhotoCardPrefs({ showBrand: next });
+            return next;
+        });
+    }, [persistPhotoCardPrefs]);
+
+    const handleBrandNameChange = useCallback((val: string) => {
+        setBrandName(val);
+        persistPhotoCardPrefs({ brandName: val });
+    }, [persistPhotoCardPrefs]);
+
+    const handleCtaTextChange = useCallback((val: string) => {
+        setCtaText(val);
+        persistPhotoCardPrefs({ ctaText: val });
+    }, [persistPhotoCardPrefs]);
+
+    const handleAccentColorChange = useCallback((val: string) => {
+        setAccentColorOverride(val);
+        persistPhotoCardPrefs({ accentColorOverride: val });
+    }, [persistPhotoCardPrefs]);
+
+    const handleExportFormatChange = useCallback((nextFormat: ExportFormatId) => {
+        setExportFormat(nextFormat);
+        persistPhotoCardPrefs({ exportFormat: nextFormat });
+    }, [persistPhotoCardPrefs]);
+
+    const handleExportQualityChange = useCallback((nextQuality: number) => {
+        const clamped = Math.max(0.5, Math.min(1, nextQuality));
+        setExportQuality(clamped);
+        persistPhotoCardPrefs({ exportQuality: clamped });
+    }, [persistPhotoCardPrefs]);
+
     const articleQrMatrix = useMemo(() => createQrMatrix(link), [link]);
     const activeQrMatrix = showQr ? articleQrMatrix : null;
+    const qrWarning = useMemo(
+        () => (showQr ? getQrQualityWarning(articleQrMatrix, ratioId) : null),
+        [articleQrMatrix, ratioId, showQr]
+    );
+    const activeExportFormat = useMemo(
+        () => EXPORT_FORMATS.find((f) => f.id === exportFormat) || EXPORT_FORMATS[0],
+        [exportFormat]
+    );
+    const effectiveAccentColor = accentColorOverride.trim() || sourceColor || '#dc2626';
+    const effectiveCtaText = ctaText.trim() || DEFAULT_CTA_TEXT;
 
     const [previewScale, setPreviewScale] = useState(0.65);
-    const [exportingAction, setExportingAction] = useState<'download' | 'copy' | 'share' | null>(null);
+    const [exportingAction, setExportingAction] = useState<'download' | 'copy' | 'share' | 'caption' | null>(null);
     const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
     useModalFocusTrap(true, modalRef, onClose);
@@ -968,11 +1418,14 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     );
 
     const activeFocal = useMemo(
-        () => FOCAL_POSITIONS.find((f) => f.id === focalId) || FOCAL_POSITIONS[0],
+        () => resolveFocalPosition(focalId),
         [focalId]
     );
 
     const hasUsableImage = Boolean(customImageUrl || (image && !imageBroken));
+    const isLowResImage = Boolean(
+        hasUsableImage && imageNaturalDims && imageNaturalDims.width > 0 && imageNaturalDims.width < 600
+    );
 
     const formattedDate = useMemo(() => {
         const primary = !news?.isDateUnknown ? parsePublicationDate(pubDate) : null;
@@ -998,11 +1451,13 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         setCustomSummary(null);
         setCustomCategory(null);
         setFullArticleBody('');
-        setIsEditingText(false);
         setCaricatureStyle('none');
         setCaricatureImageUrl(null);
         setCaricatureLoading(false);
         setSmartFrameNote(null);
+        setImageNaturalDims(null);
+        userModifiedFramingRef.current = false;
+        autoFramedKeyRef.current = null;
         caricatureCacheRef.current.clear();
         imageDataUrlPromiseRef.current = null;
 
@@ -1027,13 +1482,23 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         const img = new window.Image();
         img.crossOrigin = 'anonymous';
         img.onload = () => {
-            if (!cancelled) setImageBroken(false);
+            if (!cancelled) {
+                setImageBroken(false);
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                    setImageNaturalDims({ width: img.naturalWidth, height: img.naturalHeight });
+                }
+            }
         };
         img.onerror = () => {
             // Retry without crossOrigin in case CDN blocks anonymous CORS header
             const fallbackImg = new window.Image();
             fallbackImg.onload = () => {
-                if (!cancelled) setImageBroken(false);
+                if (!cancelled) {
+                    setImageBroken(false);
+                    if (fallbackImg.naturalWidth > 0 && fallbackImg.naturalHeight > 0) {
+                        setImageNaturalDims({ width: fallbackImg.naturalWidth, height: fallbackImg.naturalHeight });
+                    }
+                }
             };
             fallbackImg.onerror = () => {
                 dataUrlPromise.then((resolved) => {
@@ -1047,6 +1512,46 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
             cancelled = true;
         };
     }, [image]);
+
+    // Auto-run Smart Face/Subject Framing when enabled in Local AI Settings (default true)
+    useEffect(() => {
+        const frameKey = `${articleKey}|${customImageUrl || exportImageUrl || ''}`;
+        if (!hasUsableImage || (!customImageUrl && !exportImageUrl) || autoFramedKeyRef.current === frameKey) {
+            return undefined;
+        }
+        let cancelled = false;
+        (async () => {
+            try {
+                const cfg = await loadLocalAiConfig();
+                if (cancelled || !cfg.autoSmartFramePhotoCards || userModifiedFramingRef.current) {
+                    return;
+                }
+                autoFramedKeyRef.current = frameKey;
+                const safeSrc = customImageUrl || exportImageUrl;
+                if (!safeSrc) return;
+                const res = await detectSmartFrame(safeSrc);
+                if (cancelled || !res || userModifiedFramingRef.current || res.confidence < 0.45) {
+                    return;
+                }
+                const neededZoom = getMinimumZoomForPan(res.panX, res.panY, 2.5);
+                const nextZoom = Math.max(1, neededZoom);
+                setFocalId(res.focalId);
+                setPhotoZoom(nextZoom);
+                setPhotoPanX(clampPhotoPan(res.panX, nextZoom));
+                setPhotoPanY(clampPhotoPan(res.panY, nextZoom));
+                setSmartFrameNote(
+                    res.faceCount > 0
+                        ? `স্বয়ংক্রিয়ভাবে ${res.faceCount}টি মুখ শনাক্ত করে ফ্রেম করা হয়েছে`
+                        : 'স্বয়ংক্রিয়ভাবে মূল বিষয়বস্তু ফ্রেম করা হয়েছে'
+                );
+            } catch {
+                // Non-fatal: keep default focal crop
+            }
+        })();
+        return () => {
+            cancelled = true;
+        };
+    }, [articleKey, customImageUrl, exportImageUrl, hasUsableImage]);
 
     // Keep live preview crisply scaled to the available preview pane
     useEffect(() => {
@@ -1114,7 +1619,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                 return;
             }
 
-            const cacheKey = `${finalSource.slice(0, 64)}|${finalSource.length}|${activeStyle}|${focalId}`;
+            const cacheKey = `${fastContentHash(finalSource)}|${activeStyle}|${focalId}`;
             const cached = caricatureCacheRef.current.get(cacheKey);
             if (cached) {
                 setCaricatureImageUrl(cached);
@@ -1175,7 +1680,16 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                     setPhotoPanX(0);
                     setPhotoPanY(0);
                     setCaricatureImageUrl(null);
+                    setSmartFrameNote(null);
+                    userModifiedFramingRef.current = false;
                     caricatureCacheRef.current.clear();
+                    const probe = new window.Image();
+                    probe.onload = () => {
+                        if (probe.naturalWidth > 0 && probe.naturalHeight > 0) {
+                            setImageNaturalDims({ width: probe.naturalWidth, height: probe.naturalHeight });
+                        }
+                    };
+                    probe.src = reader.result;
                     flashStatus('success', successMessage);
                 } else {
                     flashStatus('error', 'ছবিটি পড়া যায়নি।');
@@ -1246,6 +1760,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     const handlePreviewPointerDown = useCallback(
         (e: React.PointerEvent<HTMLDivElement>) => {
             if (!hasUsableImage || e.button !== 0) return;
+            userModifiedFramingRef.current = true;
             e.currentTarget.setPointerCapture?.(e.pointerId);
             dragStateRef.current = {
                 startX: e.clientX,
@@ -1263,14 +1778,18 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
             const drag = dragStateRef.current;
             if (!drag) return;
             const safeScale = Math.max(0.15, previewScale);
+            const hasActiveSummary = showSummary && effectiveSummary.trim().length > 0;
+            const frameHeightRatio = getPhotoFrameHeightRatio(template, ratioId, hasActiveSummary);
+            const photoBoxW = activeRatio.width;
+            const photoBoxH = Math.max(120, activeRatio.height * frameHeightRatio);
             const dxCard = (e.clientX - drag.startX) / safeScale;
             const dyCard = (e.clientY - drag.startY) / safeScale;
-            const nextPanX = Math.max(-50, Math.min(50, drag.originPanX + (dxCard / activeRatio.width) * 100));
-            const nextPanY = Math.max(-50, Math.min(50, drag.originPanY + (dyCard / activeRatio.height) * 100));
-            setPhotoPanX(Math.round(nextPanX * 10) / 10);
-            setPhotoPanY(Math.round(nextPanY * 10) / 10);
+            const rawPanX = drag.originPanX + (dxCard / photoBoxW) * 100;
+            const rawPanY = drag.originPanY + (dyCard / photoBoxH) * 100;
+            setPhotoPanX(clampPhotoPan(rawPanX, photoZoom));
+            setPhotoPanY(clampPhotoPan(rawPanY, photoZoom));
         },
-        [activeRatio.height, activeRatio.width, previewScale]
+        [activeRatio.height, activeRatio.width, effectiveSummary, photoZoom, previewScale, ratioId, showSummary, template]
     );
 
     const handlePreviewPointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
@@ -1280,117 +1799,177 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         e.currentTarget.releasePointerCapture?.(e.pointerId);
     }, []);
 
-    const captureCardBlob = useCallback(async (mimeType: 'image/jpeg' | 'image/png' = 'image/jpeg'): Promise<Blob> => {
-        if (document.fonts?.ready) {
-            await document.fonts.ready;
-        }
+    // Lock background page scroll while Photo Card Studio is open (preserving any outer modal lock)
+    useEffect(() => {
+        const bodyStyle = document.body.style;
+        const htmlStyle = document.documentElement.style;
+        const prevBodyOverflow = bodyStyle.overflow;
+        const prevBodyOverscroll = bodyStyle.overscrollBehavior;
+        const prevHtmlOverscroll = htmlStyle.overscrollBehavior;
 
-        // Wait for CORS-safe local data: URL so Canvas 2D never taints on cross-origin photos
-        let safePhotoUrl =
-            caricatureStyle !== 'none' && caricatureImageUrl
-                ? caricatureImageUrl
-                : customImageUrl || exportImageUrl;
-        if (!safePhotoUrl && hasUsableImage && imageDataUrlPromiseRef.current) {
-            safePhotoUrl = await Promise.race([
-                imageDataUrlPromiseRef.current,
-                new Promise<string | null>((resolve) => setTimeout(() => resolve(null), 6000))
-            ]);
-            if (caricatureStyle !== 'none' && safePhotoUrl) {
-                const generated = await generateCaricatureDataUrl(safePhotoUrl, {
-                    style: caricatureStyle,
-                    focalId
-                });
-                if (generated) {
-                    safePhotoUrl = generated;
+        bodyStyle.overflow = 'hidden';
+        bodyStyle.overscrollBehavior = 'none';
+        htmlStyle.overscrollBehavior = 'none';
+
+        return () => {
+            bodyStyle.overflow = prevBodyOverflow;
+            bodyStyle.overscrollBehavior = prevBodyOverscroll;
+            htmlStyle.overscrollBehavior = prevHtmlOverscroll;
+        };
+    }, []);
+
+    const photoZoomRef = useRef(photoZoom);
+    photoZoomRef.current = photoZoom;
+
+    // Attach a non-passive wheel listener on the preview frame so zoom prevents background scrolling cleanly
+    useEffect(() => {
+        const el = previewFrameRef.current;
+        if (!el) return undefined;
+        const onNativeWheel = (e: WheelEvent) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!hasUsableImage) return;
+            const delta = e.deltaY < 0 ? 0.1 : -0.1;
+            handleZoomChange(photoZoomRef.current + delta);
+        };
+        el.addEventListener('wheel', onNativeWheel, { passive: false });
+        return () => el.removeEventListener('wheel', onNativeWheel);
+    }, [handleZoomChange, hasUsableImage]);
+
+    const captureCardBlob = useCallback(
+        async (
+            mimeType: 'image/jpeg' | 'image/png' | 'image/webp' = activeExportFormat.mimeType,
+            qualityOverride?: number
+        ): Promise<Blob> => {
+            if (document.fonts?.ready) {
+                await document.fonts.ready;
+            }
+
+            // Wait for CORS-safe local data: URL so Canvas 2D never taints on cross-origin photos
+            let safePhotoUrl =
+                caricatureStyle !== 'none' && caricatureImageUrl
+                    ? caricatureImageUrl
+                    : customImageUrl || exportImageUrl;
+            if (!safePhotoUrl && hasUsableImage && imageDataUrlPromiseRef.current) {
+                safePhotoUrl = await Promise.race([
+                    imageDataUrlPromiseRef.current,
+                    new Promise<string | null>((resolve) => setTimeout(() => resolve(null), 6000))
+                ]);
+                if (caricatureStyle !== 'none' && safePhotoUrl) {
+                    const generated = await generateCaricatureDataUrl(safePhotoUrl, {
+                        style: caricatureStyle,
+                        focalId
+                    });
+                    if (generated) {
+                        safePhotoUrl = generated;
+                    }
                 }
             }
-        }
 
-        const timeoutPromise = new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('কার্ড তৈরি করতে সময় বেশি লেগেছে')), 12000)
-        );
+            const timeoutPromise = new Promise<never>((_, reject) =>
+                setTimeout(() => reject(new Error('কার্ড তৈরি করতে সময় বেশি লেগেছে')), 12000)
+            );
 
-        const outputCanvas = await Promise.race([
-            renderPhotoCardToCanvas({
-                template,
-                ratio: activeRatio,
-                title: effectiveTitle,
-                summary: effectiveSummary,
-                showSummary,
-                imageUrl: safePhotoUrl || image,
-                hasUsableImage,
-                focalId,
-                photoZoom,
-                photoPanX,
-                photoPanY,
-                source,
-                sourceColor,
-                category: effectiveCategory,
-                formattedDate,
-                highlightEnabled,
-                showCategory,
-                showCta,
-                ctaText: DEFAULT_CTA_TEXT,
-                articleUrl: link,
-                showQr
-            }),
-            timeoutPromise
-        ]);
+            const outputCanvas = await Promise.race([
+                renderPhotoCardToCanvas({
+                    template,
+                    ratio: activeRatio,
+                    title: effectiveTitle,
+                    summary: effectiveSummary,
+                    showSummary,
+                    imageUrl: safePhotoUrl || image,
+                    hasUsableImage,
+                    focalId,
+                    photoZoom,
+                    photoPanX: clampPhotoPan(photoPanX, photoZoom),
+                    photoPanY: clampPhotoPan(photoPanY, photoZoom),
+                    photoMood,
+                    source,
+                    sourceColor: effectiveAccentColor,
+                    category: effectiveCategory,
+                    formattedDate,
+                    highlightEnabled,
+                    highlightStyle,
+                    qrPlacement,
+                    headlineScale,
+                    showCategory,
+                    showCta,
+                    ctaText: effectiveCtaText,
+                    articleUrl: link,
+                    showQr,
+                    showBrand,
+                    brandName
+                }),
+                timeoutPromise
+            ]);
 
-        const quality = mimeType === 'image/jpeg' ? 0.96 : 1.0;
+            const quality =
+                mimeType === 'image/png' ? 1.0 : Math.max(0.5, Math.min(1, qualityOverride ?? exportQuality));
 
-        return new Promise<Blob>((resolve, reject) => {
-            try {
-                outputCanvas.toBlob((blob) => {
-                    if (blob) resolve(blob);
-                    else reject(new Error('ছবি তৈরি করা যায়নি'));
-                }, mimeType, quality);
-            } catch (err) {
-                reject(err);
-            }
-        });
-    }, [
-        activeRatio,
-        caricatureImageUrl,
-        caricatureStyle,
-        customImageUrl,
-        effectiveCategory,
-        effectiveSummary,
-        effectiveTitle,
-        exportImageUrl,
-        focalId,
-        formattedDate,
-        hasUsableImage,
-        highlightEnabled,
-        image,
-        photoPanX,
-        photoPanY,
-        photoZoom,
-        showCategory,
-        showCta,
-        showQr,
-        showSummary,
-        source,
-        sourceColor,
-        template,
-        link
-    ]);
+            return new Promise<Blob>((resolve, reject) => {
+                try {
+                    outputCanvas.toBlob((blob) => {
+                        if (blob) resolve(blob);
+                        else reject(new Error('ছবি তৈরি করা যায়নি'));
+                    }, mimeType, quality);
+                } catch (err) {
+                    reject(err);
+                }
+            });
+        },
+        [
+            activeExportFormat.mimeType,
+            activeRatio,
+            brandName,
+            caricatureImageUrl,
+            caricatureStyle,
+            customImageUrl,
+            effectiveAccentColor,
+            effectiveCategory,
+            effectiveCtaText,
+            effectiveSummary,
+            effectiveTitle,
+            exportImageUrl,
+            exportQuality,
+            focalId,
+            formattedDate,
+            hasUsableImage,
+            headlineScale,
+            highlightEnabled,
+            highlightStyle,
+            image,
+            photoMood,
+            photoPanX,
+            photoPanY,
+            photoZoom,
+            qrPlacement,
+            showBrand,
+            showCategory,
+            showCta,
+            showQr,
+            showSummary,
+            source,
+            template,
+            link
+        ]
+    );
 
     const handleSmartAutoFrame = useCallback(async () => {
         const src = customImageUrl || exportImageUrl || image;
         if (!src || smartFramingLoading) return;
+        userModifiedFramingRef.current = true;
         setSmartFramingLoading(true);
         setSmartFrameNote(null);
         try {
             const safeSrc = customImageUrl || exportImageUrl || (await imageDataUrlPromiseRef.current) || src;
             const res = await detectSmartFrame(safeSrc);
             if (res) {
+                const neededZoom = getMinimumZoomForPan(res.panX, res.panY, 2.5);
+                const nextZoom = Math.max(photoZoom, neededZoom);
                 setFocalId(res.focalId);
-                setPhotoPanX(res.panX);
-                setPhotoPanY(res.panY);
-                if (photoZoom < 1.06 && (Math.abs(res.panX) > 4 || Math.abs(res.panY) > 4)) {
-                    setPhotoZoom(1.1);
-                }
+                setPhotoZoom(nextZoom);
+                setPhotoPanX(clampPhotoPan(res.panX, nextZoom));
+                setPhotoPanY(clampPhotoPan(res.panY, nextZoom));
                 setSmartFrameNote(
                     res.faceCount > 0
                         ? `${res.faceCount}টি মুখ শনাক্ত করে ফ্রেম করা হয়েছে`
@@ -1455,14 +2034,15 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
     }, [activeRatio.id, activeSummary, aiSummaryLoading, articleKey, flashStatus, link, resolveArticleBodyForAi, source, title]);
 
     const saveBlobToDisk = useCallback(async (blob: Blob) => {
-        const filename = `bangla-news-${template}-${ratioId}-${Date.now()}.jpg`;
+        const fmt = activeExportFormat;
+        const filename = `bangla-news-${template}-${ratioId}-${Date.now()}.${fmt.extension}`;
         if ((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
             const { save } = await import('@tauri-apps/plugin-dialog');
             const { writeFile } = await import('@tauri-apps/plugin-fs');
 
             const filePath = await save({
                 defaultPath: filename,
-                filters: [{ name: 'JPEG Image', extensions: ['jpg', 'jpeg'] }]
+                filters: [{ name: `${fmt.label} Image`, extensions: [fmt.extension] }]
             });
 
             if (filePath) {
@@ -1475,13 +2055,13 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
 
         downloadBlob(blob, filename);
         return true;
-    }, [ratioId, template]);
+    }, [activeExportFormat, ratioId, template]);
 
     const handleDownload = async () => {
         if (exportingAction) return;
         setExportingAction('download');
         try {
-            const blob = await captureCardBlob('image/jpeg');
+            const blob = await captureCardBlob(activeExportFormat.mimeType, exportQuality);
             const saved = await saveBlobToDisk(blob);
             if (saved) {
                 flashStatus('success', 'ফটো কার্ড সফলভাবে সংরক্ষণ করা হয়েছে!');
@@ -1489,6 +2069,31 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         } catch (error) {
             console.error('Download failed:', error);
             flashStatus('error', `সংরক্ষণ ব্যর্থ হয়েছে: ${(error as { message?: string } | null)?.message || 'অজানা ত্রুটি'}`);
+        } finally {
+            setExportingAction(null);
+        }
+    };
+
+    const handleCopyCaption = async () => {
+        if (exportingAction) return;
+        setExportingAction('caption');
+        try {
+            const caption = buildSocialCaption({
+                title: effectiveTitle,
+                summary: showSummary ? effectiveSummary : '',
+                source,
+                category: effectiveCategory,
+                link,
+                brandName
+            });
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await navigator.clipboard.writeText(caption);
+                flashStatus('success', 'পোস্ট ক্যাপশন ক্লিপবোর্ডে কপি হয়েছে!');
+            } else {
+                flashStatus('error', 'এই পরিবেশে ক্লিপবোর্ড কপি সমর্থিত নয়।');
+            }
+        } catch {
+            flashStatus('error', 'ক্যাপশন কপি করা যায়নি।');
         } finally {
             setExportingAction(null);
         }
@@ -1571,14 +2176,20 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         photoZoom,
         photoPanX,
         photoPanY,
+        photoMood,
         source,
-        sourceColor,
+        sourceColor: effectiveAccentColor,
         category: effectiveCategory,
         formattedDate,
         highlightEnabled,
+        highlightStyle,
+        qrPlacement,
+        headlineScale,
         showCategory,
         showCta,
-        ctaText: DEFAULT_CTA_TEXT,
+        ctaText: effectiveCtaText,
+        showBrand,
+        brandName,
         qrMatrix: activeQrMatrix
     };
 
@@ -1591,6 +2202,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
             onClick={(e) => {
                 if (e.target === e.currentTarget) onClose?.();
             }}
+            onWheel={(e) => e.stopPropagation()}
         >
             <div
                 className="share-card-studio"
@@ -1608,7 +2220,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                 ফটো কার্ড স্টুডিও
                             </h3>
                             <p className="share-card-subtitle">
-                                {activeRatio.width * activeRatio.exportScale} × {activeRatio.height * activeRatio.exportScale} px • হাই-রেজোলিউশন JPG
+                                {activeRatio.width * activeRatio.exportScale} × {activeRatio.height * activeRatio.exportScale} px • হাই-রেজোলিউশন {activeExportFormat.label}
                             </p>
                         </div>
                     </div>
@@ -1624,8 +2236,14 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
 
                 <div className="share-card-body">
                     {/* Live Preview Column */}
-                    <div className="share-card-stage" ref={previewStageRef}>
+                    <div
+                        className="share-card-stage"
+                        ref={previewStageRef}
+                        style={{ '--stage-glow': hexToRgba(effectiveAccentColor, 0.18) } as React.CSSProperties}
+                    >
+                        <div className="sc-stage-glow" aria-hidden="true" />
                         <div
+                            ref={previewFrameRef}
                             className={`share-card-scaled-frame ${hasUsableImage ? 'is-pannable' : ''} ${isDraggingPhoto ? 'is-dragging' : ''}`}
                             style={{
                                 width: `${scaledWidth}px`,
@@ -1635,7 +2253,8 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                             onPointerMove={handlePreviewPointerMove}
                             onPointerUp={handlePreviewPointerUp}
                             onPointerCancel={handlePreviewPointerUp}
-                            title={hasUsableImage ? 'ড্র্যাগ করে ছবির অবস্থান পরিবর্তন করুন' : undefined}
+                            onDoubleClick={hasUsableImage ? handleResetPhotoFraming : undefined}
+                            title={hasUsableImage ? 'ড্র্যাগ করে সরান • হুইল দিয়ে জুম • ডাবল-ক্লিকে রিসেট' : undefined}
                         >
                             <div
                                 className="share-card-scaled-inner"
@@ -1647,12 +2266,26 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                             >
                                 <PhotoCardSurface {...cardProps} />
                             </div>
+                            {isDraggingPhoto && (
+                                <div className="sc-thirds-grid" aria-hidden="true">
+                                    <span className="sc-tg-v sc-tg-v1" />
+                                    <span className="sc-tg-v sc-tg-v2" />
+                                    <span className="sc-tg-h sc-tg-h1" />
+                                    <span className="sc-tg-h sc-tg-h2" />
+                                </div>
+                            )}
+                            {showSafeZoneGuide && ratioId === 'story' && (
+                                <div className="sc-safe-zone-guide" aria-hidden="true">
+                                    <div className="sc-sz-top"><span>স্টোরি UI জোন</span></div>
+                                    <div className="sc-sz-bottom"><span>রিপ্লাই / শেয়ার বার</span></div>
+                                </div>
+                            )}
                         </div>
                         <p className="sc-stage-hint">
                             <Move size={12} />
                             <span>
                                 {hasUsableImage
-                                    ? 'ড্র্যাগ করে ছবি সরান • Ctrl+V দিয়ে নতুন ছবি পেস্ট করুন'
+                                    ? 'ড্র্যাগ করে সরান • স্ক্রল জুম • ডাবল-ক্লিক রিসেট • Ctrl+V নতুন ছবি'
                                     : 'Ctrl+V দিয়ে ক্লিপবোর্ড থেকে ছবি পেস্ট করুন'}
                             </span>
                         </p>
@@ -1660,7 +2293,39 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
 
                     {/* Controls Column */}
                     <div className="share-card-controls">
+                        <div className="sc-studio-tabs" role="tablist" aria-label="স্টুডিও ট্যাব">
+                            <button
+                                type="button"
+                                role="tab"
+                                aria-selected={activeStudioTab === 'design'}
+                                className={`sc-studio-tab ${activeStudioTab === 'design' ? 'active' : ''}`}
+                                onClick={() => setActiveStudioTab('design')}
+                            >
+                                ডিজাইন
+                            </button>
+                            <button
+                                type="button"
+                                role="tab"
+                                aria-selected={activeStudioTab === 'photo'}
+                                className={`sc-studio-tab ${activeStudioTab === 'photo' ? 'active' : ''}`}
+                                onClick={() => setActiveStudioTab('photo')}
+                            >
+                                ছবি
+                            </button>
+                            <button
+                                type="button"
+                                role="tab"
+                                aria-selected={activeStudioTab === 'export'}
+                                className={`sc-studio-tab ${activeStudioTab === 'export' ? 'active' : ''}`}
+                                onClick={() => setActiveStudioTab('export')}
+                            >
+                                টেক্সট ও রঙ
+                            </button>
+                        </div>
+
                         <div className="sc-controls-scroll">
+                        {activeStudioTab === 'design' && (
+                        <>
                         {/* Template Picker */}
                         <div className="sc-control-group sc-section-card">
                             <span className="sc-control-label">টেমপ্লেট</span>
@@ -1674,7 +2339,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                         className={`sc-template-btn ${template === tpl.id ? 'active' : ''}`}
                                         onClick={() => handleTemplateChange(tpl.id)}
                                     >
-                                        <span className={`sc-template-swatch sc-swatch--${tpl.id}`} aria-hidden="true" />
+                                        <TemplateWireframe templateId={tpl.id} />
                                         <span className="sc-template-text">
                                             <span className="sc-template-name">{tpl.label}</span>
                                             <span className="sc-template-desc">{tpl.description}</span>
@@ -1686,7 +2351,19 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
 
                         {/* Aspect Ratio Picker */}
                         <div className="sc-control-group sc-section-card">
-                            <span className="sc-control-label">সাইজ (ফরম্যাট)</span>
+                            <div className="sc-control-label-row">
+                                <span className="sc-control-label">সাইজ (ফরম্যাট)</span>
+                                {ratioId === 'story' && (
+                                    <button
+                                        type="button"
+                                        aria-pressed={showSafeZoneGuide}
+                                        className={`sc-mini-btn ${showSafeZoneGuide ? 'sc-mini-btn--accent active' : ''}`}
+                                        onClick={() => setShowSafeZoneGuide((p) => !p)}
+                                    >
+                                        <span>সেফ জোন</span>
+                                    </button>
+                                )}
+                            </div>
                             <div className="sc-segmented sc-segmented--4" role="radiogroup" aria-label="সাইজ নির্বাচন">
                                 {ASPECT_RATIOS.map((ratio) => (
                                     <button
@@ -1703,6 +2380,153 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                             </div>
                         </div>
 
+                        {/* Display Options */}
+                        <div className="sc-control-group sc-section-card">
+                            <span className="sc-control-label">প্রদর্শন ও স্টাইল</span>
+                            <div className="sc-toggles">
+                                <button
+                                    type="button"
+                                    aria-pressed={highlightEnabled}
+                                    className={`sc-chip-toggle ${highlightEnabled ? 'active' : ''}`}
+                                    onClick={handleToggleHighlight}
+                                >
+                                    <Sparkles size={13} />
+                                    <span>হাইলাইট</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    aria-pressed={showCategory}
+                                    className={`sc-chip-toggle ${showCategory ? 'active' : ''}`}
+                                    onClick={handleToggleCategory}
+                                >
+                                    <span>ক্যাটাগরি</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    aria-pressed={showSummary}
+                                    className={`sc-chip-toggle ${showSummary ? 'active' : ''}`}
+                                    onClick={handleToggleSummary}
+                                >
+                                    {summaryLoading && showSummary && !activeSummary ? (
+                                        <Loader2 size={13} className="sc-spin" />
+                                    ) : (
+                                        <AlignLeft size={13} />
+                                    )}
+                                    <span>সারাংশ</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    aria-pressed={showCta}
+                                    className={`sc-chip-toggle ${showCta ? 'active' : ''}`}
+                                    onClick={handleToggleCta}
+                                >
+                                    <span>ফুটার বার্তা</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    aria-pressed={showBrand}
+                                    className={`sc-chip-toggle ${showBrand ? 'active' : ''}`}
+                                    onClick={handleToggleBrand}
+                                >
+                                    <span>ব্র্যান্ড</span>
+                                </button>
+                                {articleQrMatrix && (
+                                    <button
+                                        type="button"
+                                        aria-pressed={showQr}
+                                        className={`sc-chip-toggle ${showQr ? 'active' : ''}`}
+                                        onClick={handleToggleQr}
+                                        title="মূল সংবাদের লিংকের কিউআর কোড দেখান"
+                                    >
+                                        <QrCode size={13} />
+                                        <span>কিউআর কোড</span>
+                                    </button>
+                                )}
+                            </div>
+                            {highlightEnabled && (
+                                <div className="sc-editor-field">
+                                    <span className="sc-editor-field-label">হাইলাইট স্টাইল</span>
+                                    <div className="sc-segmented" role="radiogroup" aria-label="হাইলাইট স্টাইল">
+                                        {HIGHLIGHT_STYLES.map((hs) => (
+                                            <button
+                                                key={hs.id}
+                                                type="button"
+                                                role="radio"
+                                                aria-checked={highlightStyle === hs.id}
+                                                className={`sc-seg-btn ${highlightStyle === hs.id ? 'active' : ''}`}
+                                                onClick={() => handleHighlightStyleChange(hs.id)}
+                                            >
+                                                {hs.label}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+                            <div className="sc-editor-field">
+                                <div className="sc-control-label-row">
+                                    <span className="sc-editor-field-label">শিরোনাম আকার</span>
+                                    <span className="sc-zoom-value">{headlineScale > 0 ? `+${headlineScale}` : headlineScale}px</span>
+                                </div>
+                                <div className="sc-size-stepper">
+                                    <button
+                                        type="button"
+                                        className="sc-seg-btn"
+                                        onClick={() => handleHeadlineScaleChange(headlineScale - 1)}
+                                        disabled={headlineScale <= -4}
+                                        aria-label="শিরোনাম ছোট করুন"
+                                    >
+                                        A−
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="sc-seg-btn"
+                                        onClick={() => handleHeadlineScaleChange(0)}
+                                        disabled={headlineScale === 0}
+                                    >
+                                        ডিফল্ট
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="sc-seg-btn"
+                                        onClick={() => handleHeadlineScaleChange(headlineScale + 1)}
+                                        disabled={headlineScale >= 6}
+                                        aria-label="শিরোনাম বড় করুন"
+                                    >
+                                        A+
+                                    </button>
+                                </div>
+                            </div>
+                            {articleQrMatrix && showQr && (template === 'editorial-light' || template === 'breaking-band') && (
+                                <div className="sc-editor-field">
+                                    <span className="sc-editor-field-label">কিউআর অবস্থান</span>
+                                    <div className="sc-segmented sc-segmented--2" role="radiogroup" aria-label="কিউআর অবস্থান">
+                                        {QR_PLACEMENTS.map((pl) => (
+                                            <button
+                                                key={pl.id}
+                                                type="button"
+                                                role="radio"
+                                                aria-checked={qrPlacement === pl.id}
+                                                className={`sc-seg-btn ${qrPlacement === pl.id ? 'active' : ''}`}
+                                                onClick={() => handleQrPlacementChange(pl.id)}
+                                            >
+                                                {pl.label}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+                            {qrWarning && (
+                                <div className="sc-guard-warning" role="status">
+                                    <AlertCircle size={13} />
+                                    <span>{qrWarning.message}</span>
+                                </div>
+                            )}
+                        </div>
+                        </>
+                        )}
+
+                        {activeStudioTab === 'photo' && (
+                        <>
                         {/* Custom Photo Upload, Focal Point & Zoom */}
                         <div className="sc-control-group sc-section-card">
                             <div className="sc-control-label-row">
@@ -1752,17 +2576,19 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                             </div>
                             {hasUsableImage && (
                                 <>
-                                    <div className="sc-segmented" role="radiogroup" aria-label="ছবির ফোকাস">
+                                    <div className="sc-focal-grid" role="radiogroup" aria-label="ছবির ফোকাস">
                                         {FOCAL_POSITIONS.map((pos) => (
                                             <button
                                                 key={pos.id}
                                                 type="button"
                                                 role="radio"
                                                 aria-checked={focalId === pos.id}
-                                                className={`sc-seg-btn ${focalId === pos.id ? 'active' : ''}`}
+                                                aria-label={pos.label}
+                                                title={pos.label}
+                                                className={`sc-focal-cell ${focalId === pos.id ? 'active' : ''}`}
                                                 onClick={() => handleFocalChange(pos.id)}
                                             >
-                                                {pos.label}
+                                                <span className="sc-focal-dot" aria-hidden="true" />
                                             </button>
                                         ))}
                                     </div>
@@ -1774,7 +2600,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                             max={2.5}
                                             step={0.05}
                                             value={photoZoom}
-                                            onChange={(e) => setPhotoZoom(Number(e.target.value))}
+                                            onChange={(e) => handleZoomChange(Number(e.target.value))}
                                             className="sc-zoom-slider"
                                             style={{
                                                 '--zoom-pct': `${Math.round(((photoZoom - 1) / 1.5) * 100)}%`
@@ -1800,120 +2626,102 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                             <span>{smartFrameNote}</span>
                                         </div>
                                     )}
+                                    {isLowResImage && imageNaturalDims && (
+                                        <div className="sc-guard-warning" role="status">
+                                            <AlertCircle size={13} />
+                                            <span>
+                                                মূল ছবির রেজোলিউশন কম ({imageNaturalDims.width}×{imageNaturalDims.height}px) — এক্সপোর্টে কিছুটা ঝাপসা হতে পারে।
+                                            </span>
+                                        </div>
+                                    )}
                                 </>
                             )}
                         </div>
 
-                        {/* Display Options */}
-                        <div className="sc-control-group sc-section-card">
-                            <span className="sc-control-label">প্রদর্শন অপশন</span>
-                            <div className="sc-toggles">
-                                <button
-                                    type="button"
-                                    aria-pressed={highlightEnabled}
-                                    className={`sc-chip-toggle ${highlightEnabled ? 'active' : ''}`}
-                                    onClick={handleToggleHighlight}
-                                >
-                                    <Sparkles size={13} />
-                                    <span>হাইলাইট</span>
-                                </button>
-                                <button
-                                    type="button"
-                                    aria-pressed={showCategory}
-                                    className={`sc-chip-toggle ${showCategory ? 'active' : ''}`}
-                                    onClick={handleToggleCategory}
-                                >
-                                    <span>ক্যাটাগরি</span>
-                                </button>
-                                <button
-                                    type="button"
-                                    aria-pressed={showSummary}
-                                    className={`sc-chip-toggle ${showSummary ? 'active' : ''}`}
-                                    onClick={handleToggleSummary}
-                                >
-                                    {summaryLoading && showSummary && !activeSummary ? (
-                                        <Loader2 size={13} className="sc-spin" />
-                                    ) : (
-                                        <AlignLeft size={13} />
-                                    )}
-                                    <span>সারাংশ</span>
-                                </button>
-                                <button
-                                    type="button"
-                                    aria-pressed={showCta}
-                                    className={`sc-chip-toggle ${showCta ? 'active' : ''}`}
-                                    onClick={handleToggleCta}
-                                >
-                                    <span>ফুটার বার্তা</span>
-                                </button>
-                                {articleQrMatrix && (
-                                    <button
-                                        type="button"
-                                        aria-pressed={showQr}
-                                        className={`sc-chip-toggle ${showQr ? 'active' : ''}`}
-                                        onClick={handleToggleQr}
-                                        title="মূল সংবাদের লিংকের কিউআর কোড দেখান"
-                                    >
-                                        <QrCode size={13} />
-                                        <span>কিউআর কোড</span>
-                                    </button>
-                                )}
+                        {hasUsableImage && (
+                            <div className="sc-control-group sc-section-card">
+                                <span className="sc-control-label">ছবির মুড (ফিল্টার)</span>
+                                <div className="sc-segmented sc-segmented--4" role="radiogroup" aria-label="ছবির মুড">
+                                    {PHOTO_MOODS.map((mood) => (
+                                        <button
+                                            key={mood.id}
+                                            type="button"
+                                            role="radio"
+                                            aria-checked={photoMood === mood.id}
+                                            className={`sc-seg-btn ${photoMood === mood.id ? 'active' : ''}`}
+                                            onClick={() => handlePhotoMoodChange(mood.id)}
+                                        >
+                                            {mood.label}
+                                        </button>
+                                    ))}
+                                </div>
                             </div>
-                        </div>
+                        )}
 
-                        {/* Smart Tools */}
-                        <div className="sc-control-group sc-section-card">
-                            <span className="sc-control-label">টুলস ও সম্পাদনা</span>
-                            <div className="sc-tools-grid">
+                        {hasUsableImage && (
+                            <div className="sc-control-group sc-section-card">
+                                <span className="sc-control-label">স্যাটায়ার ও কার্টুন</span>
                                 <button
                                     type="button"
-                                    className="sc-tool-btn sc-tool-btn--ai"
-                                    onClick={handleAiSummaryRefresh}
-                                    disabled={aiSummaryLoading}
-                                    title="সম্পূর্ণ প্রতিবেদন থেকে লোকাল AI দিয়ে মূল পয়েন্ট তৈরি করুন (শিরোনাম অপরিবর্তিত থাকবে)"
+                                    aria-pressed={caricatureStyle !== 'none'}
+                                    className={`sc-tool-btn sc-chip-caricature ${caricatureStyle !== 'none' ? 'active' : ''}`}
+                                    onClick={handleToggleCaricature}
+                                    disabled={caricatureLoading}
+                                    title="স্যাটায়ার সংবাদের জন্য ছবিকে মজার ক্যারিকেচারে রূপান্তর করুন"
                                 >
-                                    {aiSummaryLoading ? (
+                                    {caricatureLoading ? (
                                         <Loader2 size={14} className="sc-spin" />
                                     ) : (
-                                        <Sparkles size={14} />
+                                        <Smile size={14} />
                                     )}
-                                    <span>AI মূল পয়েন্ট</span>
+                                    <span>ক্যারিকেচার</span>
                                 </button>
-                                {hasUsableImage && (
+                                {caricatureStyle !== 'none' && (
+                                    <div className="sc-caricature-panel">
+                                        <div
+                                            className="sc-segmented"
+                                            role="radiogroup"
+                                            aria-label="ক্যারিকেচার স্টাইল"
+                                        >
+                                            {CARICATURE_STYLES.map((styleOpt) => (
+                                                <button
+                                                    key={styleOpt.id}
+                                                    type="button"
+                                                    role="radio"
+                                                    aria-checked={caricatureStyle === styleOpt.id}
+                                                    className={`sc-seg-btn ${caricatureStyle === styleOpt.id ? 'active' : ''}`}
+                                                    onClick={() => setCaricatureStyle(styleOpt.id)}
+                                                    disabled={caricatureLoading}
+                                                    title={styleOpt.description}
+                                                >
+                                                    {styleOpt.label}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                        </>
+                        )}
+
+                        {activeStudioTab === 'export' && (
+                        <>
+                        {/* AI Summary + Inline Text Editor */}
+                        <div className="sc-control-group sc-section-card">
+                            <div className="sc-control-label-row">
+                                <span className="sc-control-label">টেক্সট সম্পাদনা</span>
+                                <div className="sc-photo-action-btns">
                                     <button
                                         type="button"
-                                        aria-pressed={caricatureStyle !== 'none'}
-                                        className={`sc-tool-btn sc-chip-caricature ${caricatureStyle !== 'none' ? 'active' : ''}`}
-                                        onClick={handleToggleCaricature}
-                                        disabled={caricatureLoading}
-                                        title="স্যাটায়ার সংবাদের জন্য ছবিকে মজার ক্যারিকেচারে রূপান্তর করুন"
+                                        className="sc-mini-btn sc-tool-btn--ai"
+                                        onClick={handleAiSummaryRefresh}
+                                        disabled={aiSummaryLoading}
+                                        title="সম্পূর্ণ প্রতিবেদন থেকে লোকাল AI দিয়ে মূল পয়েন্ট তৈরি করুন (শিরোনাম অপরিবর্তিত থাকবে)"
                                     >
-                                        {caricatureLoading ? (
-                                            <Loader2 size={14} className="sc-spin" />
-                                        ) : (
-                                            <Smile size={14} />
-                                        )}
-                                        <span>ক্যারিকেচার</span>
+                                        {aiSummaryLoading ? <Loader2 size={12} className="sc-spin" /> : <Sparkles size={12} />}
+                                        <span>AI মূল পয়েন্ট</span>
                                     </button>
-                                )}
-                                <button
-                                    type="button"
-                                    aria-pressed={isEditingText}
-                                    className={`sc-tool-btn ${isEditingText || hasCustomText ? 'active' : ''}`}
-                                    onClick={() => setIsEditingText((prev) => !prev)}
-                                    title="শিরোনাম, সারাংশ বা ক্যাটাগরি সম্পাদনা করুন"
-                                >
-                                    <Pencil size={14} />
-                                    <span>টেক্সট এডিট</span>
-                                </button>
-                            </div>
-                        </div>
-
-                        {/* Inline Text Editor Panel */}
-                        {isEditingText && (
-                            <div className="sc-control-group sc-text-editor-panel">
-                                <div className="sc-control-label-row">
-                                    <span className="sc-control-label">টেক্সট সম্পাদনা</span>
                                     {hasCustomText && (
                                         <button
                                             type="button"
@@ -1925,75 +2733,140 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                         </button>
                                     )}
                                 </div>
-                                <label className="sc-editor-field">
-                                    <span className="sc-editor-field-label">শিরোনাম</span>
-                                    <textarea
-                                        rows={2}
-                                        className="sc-editor-textarea"
-                                        value={effectiveTitle}
-                                        onChange={(e) => setCustomTitle(e.target.value)}
-                                        placeholder="ফটো কার্ডের শিরোনাম লিখুন..."
-                                    />
-                                </label>
-                                <div className="sc-editor-field">
-                                    <div className="sc-editor-label-row">
-                                        <label htmlFor="sc-summary-textarea" className="sc-editor-field-label">সারাংশ</label>
-                                        {summaryProvider && customSummary === null && (
-                                            <span className="sc-summary-provider-tag">{summaryProvider}</span>
-                                        )}
-                                    </div>
-                                    <textarea
-                                        id="sc-summary-textarea"
-                                        rows={3}
-                                        className="sc-editor-textarea"
-                                        value={effectiveSummary}
-                                        onChange={(e) => {
-                                            setCustomSummary(e.target.value);
-                                            if (!showSummary && e.target.value.trim()) {
-                                                setShowSummary(true);
-                                            }
-                                        }}
-                                        placeholder="সংক্ষিপ্ত সারাংশ বা স্যাটায়ার ক্যাপশন..."
+                            </div>
+                            <label className="sc-editor-field">
+                                <span className="sc-editor-field-label">শিরোনাম</span>
+                                <textarea
+                                    rows={2}
+                                    className="sc-editor-textarea"
+                                    value={effectiveTitle}
+                                    onChange={(e) => setCustomTitle(e.target.value)}
+                                    placeholder="ফটো কার্ডের শিরোনাম লিখুন..."
+                                />
+                            </label>
+                            <div className="sc-editor-field">
+                                <div className="sc-editor-label-row">
+                                    <label htmlFor="sc-summary-textarea" className="sc-editor-field-label">সারাংশ</label>
+                                    {summaryProvider && customSummary === null && (
+                                        <span className="sc-summary-provider-tag">{summaryProvider}</span>
+                                    )}
+                                </div>
+                                <textarea
+                                    id="sc-summary-textarea"
+                                    rows={3}
+                                    className="sc-editor-textarea"
+                                    value={effectiveSummary}
+                                    onChange={(e) => {
+                                        setCustomSummary(e.target.value);
+                                        if (!showSummary && e.target.value.trim()) {
+                                            setShowSummary(true);
+                                        }
+                                    }}
+                                    placeholder="সংক্ষিপ্ত সারাংশ বা স্যাটায়ার ক্যাপশন..."
+                                />
+                            </div>
+                            <label className="sc-editor-field">
+                                <span className="sc-editor-field-label">ক্যাটাগরি / ট্যাগ</span>
+                                <input
+                                    type="text"
+                                    className="sc-editor-input"
+                                    value={effectiveCategory}
+                                    onChange={(e) => setCustomCategory(e.target.value)}
+                                    placeholder="যেমন: ব্যঙ্গসংবাদ, ব্রেকিং..."
+                                />
+                            </label>
+                        </div>
+
+                        {/* Branding, Accent Color & Export Format */}
+                        <div className="sc-control-group sc-section-card">
+                            <span className="sc-control-label">রঙ, ব্র্যান্ডিং ও ফরম্যাট</span>
+                            <div className="sc-editor-field">
+                                <span className="sc-editor-field-label">অ্যাকসেন্ট রঙ</span>
+                                <div className="sc-swatch-row" role="radiogroup" aria-label="অ্যাকসেন্ট রঙ">
+                                    {PHOTO_CARD_ACCENT_PRESETS.map((preset) => {
+                                        const isSelected = accentColorOverride === preset.color;
+                                        return (
+                                            <button
+                                                key={preset.id}
+                                                type="button"
+                                                role="radio"
+                                                aria-checked={isSelected}
+                                                aria-label={preset.label}
+                                                title={preset.label}
+                                                className={`sc-color-swatch ${isSelected ? 'active' : ''} ${preset.id === 'auto' ? 'sc-color-swatch--auto' : ''}`}
+                                                style={preset.color ? { backgroundColor: preset.color } : undefined}
+                                                onClick={() => handleAccentColorChange(preset.color)}
+                                            />
+                                        );
+                                    })}
+                                    <input
+                                        type="color"
+                                        className="sc-color-input"
+                                        value={/^#[0-9a-f]{6}$/i.test(effectiveAccentColor) ? effectiveAccentColor : '#dc2626'}
+                                        onChange={(e) => handleAccentColorChange(e.target.value)}
+                                        aria-label="কাস্টম অ্যাকসেন্ট রঙ"
+                                        title="কাস্টম রঙ নির্বাচন করুন"
                                     />
                                 </div>
-                                <label className="sc-editor-field">
-                                    <span className="sc-editor-field-label">ক্যাটাগরি / ট্যাগ</span>
-                                    <input
-                                        type="text"
-                                        className="sc-editor-input"
-                                        value={effectiveCategory}
-                                        onChange={(e) => setCustomCategory(e.target.value)}
-                                        placeholder="যেমন: ব্যঙ্গসংবাদ, ব্রেকিং..."
-                                    />
-                                </label>
                             </div>
-                        )}
-
-                        {/* Caricature Style Picker (shown when Caricature mode is active) */}
-                        {hasUsableImage && caricatureStyle !== 'none' && (
-                            <div className="sc-control-group sc-caricature-panel">
-                                <span className="sc-control-label">ক্যারিকেচার স্টাইল (স্যাটায়ার)</span>
-                                <div
-                                    className="sc-segmented"
-                                    role="radiogroup"
-                                    aria-label="ক্যারিকেচার স্টাইল"
-                                >
-                                    {CARICATURE_STYLES.map((styleOpt) => (
+                            <label className="sc-editor-field">
+                                <span className="sc-editor-field-label">ব্র্যান্ডের নাম</span>
+                                <input
+                                    type="text"
+                                    className="sc-editor-input"
+                                    value={brandName}
+                                    onChange={(e) => handleBrandNameChange(e.target.value)}
+                                    placeholder={DEFAULT_BRAND_NAME}
+                                />
+                            </label>
+                            <label className="sc-editor-field">
+                                <span className="sc-editor-field-label">ফুটার বার্তা (CTA)</span>
+                                <input
+                                    type="text"
+                                    className="sc-editor-input"
+                                    value={ctaText}
+                                    onChange={(e) => handleCtaTextChange(e.target.value)}
+                                    placeholder={DEFAULT_CTA_TEXT}
+                                />
+                            </label>
+                            <div className="sc-editor-field">
+                                <span className="sc-editor-field-label">এক্সপোর্ট ফরম্যাট</span>
+                                <div className="sc-segmented" role="radiogroup" aria-label="এক্সপোর্ট ফরম্যাট">
+                                    {EXPORT_FORMATS.map((fmt) => (
                                         <button
-                                            key={styleOpt.id}
+                                            key={fmt.id}
                                             type="button"
                                             role="radio"
-                                            aria-checked={caricatureStyle === styleOpt.id}
-                                            className={`sc-seg-btn ${caricatureStyle === styleOpt.id ? 'active' : ''}`}
-                                            onClick={() => setCaricatureStyle(styleOpt.id)}
-                                            disabled={caricatureLoading}
-                                            title={styleOpt.description}
+                                            aria-checked={exportFormat === fmt.id}
+                                            className={`sc-seg-btn ${exportFormat === fmt.id ? 'active' : ''}`}
+                                            onClick={() => handleExportFormatChange(fmt.id)}
                                         >
-                                            {styleOpt.label}
+                                            {fmt.label}
                                         </button>
                                     ))}
                                 </div>
                             </div>
+                            {activeExportFormat.supportsQuality && (
+                                <div className="sc-zoom-row">
+                                    <span className="sc-editor-field-label">কোয়ালিটি</span>
+                                    <input
+                                        type="range"
+                                        min={0.6}
+                                        max={1}
+                                        step={0.02}
+                                        value={exportQuality}
+                                        onChange={(e) => handleExportQualityChange(Number(e.target.value))}
+                                        className="sc-zoom-slider"
+                                        style={{
+                                            '--zoom-pct': `${Math.round(((exportQuality - 0.6) / 0.4) * 100)}%`
+                                        } as React.CSSProperties}
+                                        aria-label="এক্সপোর্ট কোয়ালিটি"
+                                    />
+                                    <span className="sc-zoom-value">{Math.round(exportQuality * 100)}%</span>
+                                </div>
+                            )}
+                        </div>
+                        </>
                         )}
 
                         {/* Status banner */}
@@ -2013,7 +2886,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                         </div>
 
                         {/* Sticky Export Actions Footer */}
-                        <div className="share-card-actions">
+                        <div className="share-card-actions share-card-actions--3">
                             <button
                                 type="button"
                                 className="btn-download"
@@ -2025,7 +2898,7 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                 ) : (
                                     <Download size={18} />
                                 )}
-                                <span>ডাউনলোড</span>
+                                <span>ডাউনলোড ({activeExportFormat.label})</span>
                             </button>
 
                             <button
@@ -2035,11 +2908,26 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                 disabled={Boolean(exportingAction)}
                             >
                                 {exportingAction === 'copy' ? (
-                                    <Loader2 size={18} className="sc-spin" />
+                                    <Loader2 size={16} className="sc-spin" />
                                 ) : (
-                                    <Copy size={18} />
+                                    <Copy size={16} />
                                 )}
                                 <span>কপি করুন</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                className="btn-copy"
+                                onClick={handleCopyCaption}
+                                disabled={Boolean(exportingAction)}
+                                title="শিরোনাম, সারাংশ, লিংক ও হ্যাশট্যাগসহ পোস্ট ক্যাপশন কপি করুন"
+                            >
+                                {exportingAction === 'caption' ? (
+                                    <Loader2 size={16} className="sc-spin" />
+                                ) : (
+                                    <FileText size={16} />
+                                )}
+                                <span>ক্যাপশন</span>
                             </button>
 
                             <button
@@ -2049,9 +2937,9 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                 disabled={Boolean(exportingAction)}
                             >
                                 {exportingAction === 'share' ? (
-                                    <Loader2 size={18} className="sc-spin" />
+                                    <Loader2 size={16} className="sc-spin" />
                                 ) : (
-                                    <Share2 size={18} />
+                                    <Share2 size={16} />
                                 )}
                                 <span>শেয়ার</span>
                             </button>

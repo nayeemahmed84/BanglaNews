@@ -628,9 +628,109 @@ function loadImageElement(src: string, timeoutMs = 6000): Promise<HTMLImageEleme
     });
 }
 
+let caricatureWorker: Worker | null = null;
+let caricatureWorkerFailed = false;
+let nextCaricatureJobId = 1;
+const pendingCaricatureJobs = new Map<
+    number,
+    { resolve: (data: ImageData) => void; reject: (err: unknown) => void }
+>();
+
+function getCaricatureWorker(): Worker | null {
+    if (caricatureWorkerFailed || typeof Worker === 'undefined') return null;
+    if (caricatureWorker) return caricatureWorker;
+    try {
+        const worker = new Worker(new URL('../workers/caricatureWorker.ts', import.meta.url), {
+            type: 'module'
+        });
+        worker.onmessage = (
+            event: MessageEvent<{ id: number; buffer: ArrayBuffer; width: number; height: number }>
+        ) => {
+            const { id, buffer, width, height } = event.data;
+            const job = pendingCaricatureJobs.get(id);
+            if (!job) return;
+            pendingCaricatureJobs.delete(id);
+            const pixels = new Uint8ClampedArray(buffer);
+            const out: ImageData =
+                typeof ImageData !== 'undefined'
+                    ? new ImageData(pixels, width, height)
+                    : ({ data: pixels, width, height, colorSpace: 'srgb' } as ImageData);
+            job.resolve(out);
+        };
+        worker.onerror = (err) => {
+            caricatureWorkerFailed = true;
+            for (const [, job] of pendingCaricatureJobs) {
+                job.reject(err);
+            }
+            pendingCaricatureJobs.clear();
+            try {
+                worker.terminate();
+            } catch {
+                // ignore
+            }
+            caricatureWorker = null;
+        };
+        caricatureWorker = worker;
+        return worker;
+    } catch {
+        caricatureWorkerFailed = true;
+        return null;
+    }
+}
+
+async function runCaricatureOffThread(
+    imageData: ImageData,
+    options: CaricatureOptions,
+    preDetectedFace: FaceRegion | null
+): Promise<ImageData> {
+    const worker = getCaricatureWorker();
+    if (!worker) {
+        return applyCaricatureToImageData(imageData, options, preDetectedFace);
+    }
+
+    const id = nextCaricatureJobId++;
+    const copyBuffer = imageData.data.buffer.slice(
+        imageData.data.byteOffset,
+        imageData.data.byteOffset + imageData.data.byteLength
+    ) as ArrayBuffer;
+
+    try {
+        return await new Promise<ImageData>((resolve, reject) => {
+            const timer = setTimeout(() => {
+                pendingCaricatureJobs.delete(id);
+                reject(new Error('Caricature worker timeout'));
+            }, 8000);
+            pendingCaricatureJobs.set(id, {
+                resolve: (data) => {
+                    clearTimeout(timer);
+                    resolve(data);
+                },
+                reject: (err) => {
+                    clearTimeout(timer);
+                    reject(err);
+                }
+            });
+            worker.postMessage(
+                {
+                    id,
+                    buffer: copyBuffer,
+                    width: imageData.width,
+                    height: imageData.height,
+                    options,
+                    preDetectedFace
+                },
+                [copyBuffer]
+            );
+        });
+    } catch {
+        // Fallback cleanly to main thread if worker fails or times out
+        return applyCaricatureToImageData(imageData, options, preDetectedFace);
+    }
+}
+
 /**
  * Converts a photo (preferably a CORS-safe data: URL) into a satire caricature data: URL
- * 100% client-side and offline using Canvas 2D.
+ * 100% client-side and offline using Canvas 2D + Web Worker processing.
  */
 export async function generateCaricatureDataUrl(
     imageUrl: string,
@@ -663,7 +763,7 @@ export async function generateCaricatureDataUrl(
     }
 
     const nativeFace = await tryNativeFaceDetector(canvas);
-    const caricatureData = applyCaricatureToImageData(imageData, options, nativeFace);
+    const caricatureData = await runCaricatureOffThread(imageData, options, nativeFace);
     ctx.putImageData(caricatureData, 0, 0);
 
     return canvas.toDataURL('image/jpeg', 0.92);

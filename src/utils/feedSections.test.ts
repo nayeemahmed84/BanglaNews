@@ -72,7 +72,7 @@ describe('feedSections partitioning and sorting', () => {
     expect(plain.map(p => p.id)).toEqual(['p2', 'p1']);
   });
 
-  it('keeps a clustered card in unread until all articles in the cluster are marked read', () => {
+  it('moves a clustered card to read once its primary article is read, while keeping unread-primary clusters in unread', () => {
     const clusterEntry = {
       id: 'c1',
       primary: { id: 'c1', title: 'Primary', pubDate: '2026-11-30T12:00:00Z', isDateUnknown: false },
@@ -84,12 +84,17 @@ describe('feedSections partitioning and sorting', () => {
       isCluster: true,
     };
 
-    // Only primary read -> still unread because related sources are unread
-    const partial = partitionAndSortFeedEntries([clusterEntry], new Set(['c1']));
-    expect(partial.unread.map(e => e.id)).toEqual(['c1']);
-    expect(partial.read).toEqual([]);
+    // Only a related article read while primary is unread -> stays in unread
+    const relatedOnly = partitionAndSortFeedEntries([clusterEntry], new Set(['c2']));
+    expect(relatedOnly.unread.map(e => e.id)).toEqual(['c1']);
+    expect(relatedOnly.read).toEqual([]);
 
-    // All articles in cluster read -> moves to read section
+    // Primary read -> moves to read section so no "পড়া হয়েছে" card shows in unread
+    const primaryRead = partitionAndSortFeedEntries([clusterEntry], new Set(['c1']));
+    expect(primaryRead.unread).toEqual([]);
+    expect(primaryRead.read.map(e => e.id)).toEqual(['c1']);
+
+    // All articles in cluster read -> stays in read section
     const allRead = partitionAndSortFeedEntries([clusterEntry], new Set(['c1', 'c2', 'c3']));
     expect(allRead.unread).toEqual([]);
     expect(allRead.read.map(e => e.id)).toEqual(['c1']);

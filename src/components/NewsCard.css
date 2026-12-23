@@ -76,7 +76,8 @@
     z-index: 10;
 }
 
-.bookmark-btn {
+.bookmark-btn,
+.photo-card-quick-btn {
     background: rgba(255, 255, 255, 0.68);
     backdrop-filter: var(--glass-blur-pill);
     -webkit-backdrop-filter: var(--glass-blur-pill);
@@ -93,13 +94,15 @@
     color: #334155;
 }
 
-.bookmark-btn:hover {
+.bookmark-btn:hover,
+.photo-card-quick-btn:hover {
     transform: scale(1.08);
     color: var(--primary);
     background: rgba(255, 255, 255, 0.92);
 }
 
 .bookmark-btn:active,
+.photo-card-quick-btn:active,
 .mark-read-btn:active:not(:disabled) {
     transform: scale(0.94);
 }
@@ -110,7 +113,8 @@
     box-shadow: 0 4px 16px rgba(var(--primary-rgb), 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.95);
 }
 
-[data-theme='dark'] .bookmark-btn {
+[data-theme='dark'] .bookmark-btn,
+[data-theme='dark'] .photo-card-quick-btn {
     background: rgba(15, 23, 42, 0.62);
     border-color: rgba(255, 255, 255, 0.2);
     color: #e2e8f0;
@@ -118,6 +122,7 @@
 }
 
 [data-theme='dark'] .bookmark-btn:hover,
+[data-theme='dark'] .photo-card-quick-btn:hover,
 [data-theme='dark'] .bookmark-btn.active {
     background: rgba(30, 41, 59, 0.88);
     color: #ff4d54;

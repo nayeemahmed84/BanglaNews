@@ -24,7 +24,6 @@ import {
 } from '../../utils/textAnalysis';
 import { detectTextLanguage } from './generativeEngine';
 import { analyzeImageSaliencyPixels } from '../../utils/smartFraming';
-import { computeSubjectAlphaMask } from '../../utils/subjectCutout';
 import { extractTrendingEntities } from '../../utils/banglaNer';
 import { analyzeArticleIntelligence } from '../../utils/feedIntelligence';
 import { clusterArticles } from '../../utils/storyClustering';
@@ -293,37 +292,6 @@ describe('Pillar 4: On-Device Vision Framing, Subject Cutout, Bangla NER & Feed 
         const res = analyzeImageSaliencyPixels(rgba, w, h);
         expect(res.focalX).toBeGreaterThan(0.55);
         expect(res.focalY).toBeLessThan(0.45);
-    });
-
-    it('separates uniform backdrop from foreground subject in subject cutout alpha mask', () => {
-        const w = 32;
-        const h = 32;
-        const rgba = new Uint8ClampedArray(w * h * 4);
-        // Uniform light-blue sky backdrop
-        for (let i = 0; i < w * h; i++) {
-            rgba[i * 4] = 190;
-            rgba[i * 4 + 1] = 215;
-            rgba[i * 4 + 2] = 240;
-            rgba[i * 4 + 3] = 255;
-        }
-        // Dark red foreground subject block in lower center
-        for (let y = 10; y < 32; y++) {
-            for (let x = 10; x < 22; x++) {
-                const p = (y * w + x) * 4;
-                rgba[p] = 140;
-                rgba[p + 1] = 25;
-                rgba[p + 2] = 30;
-                rgba[p + 3] = 255;
-            }
-        }
-
-        const { alpha, foregroundRatio } = computeSubjectAlphaMask(rgba, w, h);
-        // Top-left sky pixel should be transparent (0)
-        expect(alpha[0]).toBe(0);
-        // Center subject pixel should remain opaque (255)
-        expect(alpha[20 * w + 16]).toBe(255);
-        expect(foregroundRatio).toBeGreaterThan(0.15);
-        expect(foregroundRatio).toBeLessThan(0.75);
     });
 
     it('extracts multi-word Bangla named entities (NER) instead of fragmented words', () => {

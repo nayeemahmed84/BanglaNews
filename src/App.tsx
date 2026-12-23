@@ -108,6 +108,7 @@ const TopicManager = lazy(() => import('./components/TopicManager'));
 const KeyboardShortcuts = lazy(() => import('./components/KeyboardShortcuts'));
 const DailyDigest = lazy(() => import('./components/DailyDigest'));
 const SearchModal = lazy(() => import('./components/SearchModal'));
+const ShareCard = lazy(() => import('./components/ShareCard'));
 
 const DEFAULT_SETTINGS: AppSettings = {
   sources: DEFAULT_SOURCES as NewsSource[],
@@ -162,6 +163,7 @@ function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState(() => normalizeCategoryId(DEFAULT_SETTINGS.defaultCategory));
   const [selectedNews, setSelectedNews] = useState<NewsArticle | null>(null);
+  const [shareCardNews, setShareCardNews] = useState<NewsArticle | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(Boolean(DEFAULT_SETTINGS.autoRefresh));
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [unreadPage, setUnreadPage] = useState(1);
@@ -1571,6 +1573,7 @@ function App() {
                                 toggleBookmark(item.primary.id);
                               }}
                               onArticleClick={handleCardClick}
+                              onOpenPhotoCard={setShareCardNews}
                               onMarkAllRead={handleMarkClusterRead}
                             />
                           ) : (
@@ -1589,6 +1592,7 @@ function App() {
                                   toggleBookmark(item.primary.id);
                                 }}
                                 onMarkAsRead={() => handleMarkArticleRead(item.primary)}
+                                onOpenPhotoCard={setShareCardNews}
                               />
                             </div>
                           )}
@@ -1650,6 +1654,7 @@ function App() {
                             toggleBookmark(item.primary.id);
                           }}
                           onArticleClick={handleCardClick}
+                          onOpenPhotoCard={setShareCardNews}
                           onMarkAllRead={handleMarkClusterRead}
                         />
                       ) : (
@@ -1668,6 +1673,7 @@ function App() {
                               toggleBookmark(item.primary.id);
                             }}
                             onMarkAsRead={() => handleMarkArticleRead(item.primary)}
+                            onOpenPhotoCard={setShareCardNews}
                           />
                         </div>
                       );
@@ -1750,6 +1756,12 @@ function App() {
             hasNext={displayedNews.findIndex(n => n.id === selectedNews.id) < displayedNews.length - 1}
             onEngagementSession={handleEngagementSession}
           />
+        </LazyFeatureBoundary>
+      )}
+
+      {shareCardNews && (
+        <LazyFeatureBoundary onClose={() => setShareCardNews(null)} loadingLabel="ফটো কার্ড লোড হচ্ছে...">
+          <ShareCard news={shareCardNews} onClose={() => setShareCardNews(null)} />
         </LazyFeatureBoundary>
       )}
 
