@@ -19,7 +19,7 @@ import {
     classifyTextBlock,
     stripHtmlTags,
 } from './articleCleaner.js';
-import { scrapeArticle, isBodyRelevantToTitle } from '../services/articleScraper.js';
+import { scrapeArticle, isBodyRelevantToTitle, hasMultipleArticleBlocks } from '../services/articleScraper.js';
 import { classifyCategorySemantic } from '../services/localAi/embeddingEngine.js';
 import { extractTrendingEntities } from './banglaNer.js';
 import { analyzeArticleIntelligence } from './feedIntelligence.js';
@@ -1261,6 +1261,7 @@ export function requestFullArticleSummary(
                     );
                     if (
                         cachedText.length >= FULL_SUMMARY_MIN_CONTENT_CHARS &&
+                        !hasMultipleArticleBlocks(cachedArt?.contentHtml) &&
                         isScrapedContentRelevantToTitle(article.title, cachedText)
                     ) {
                         return await summarizeAndCacheFullArticle(article, cachedText, { summarizerFn });
@@ -1306,8 +1307,11 @@ export function requestFullArticleSummary(
                                 return;
                             }
 
-                            // Guard against unrelated sidebar/SPA/redirect scrapes overwriting this card's summary
-                            if (!isScrapedContentRelevantToTitle(article.title, fullText, scraped.title)) {
+                            // Guard against unrelated sidebar/SPA/redirect/multi-article scrapes overwriting this card's summary
+                            if (
+                                hasMultipleArticleBlocks(scraped.contentHtml) ||
+                                !isScrapedContentRelevantToTitle(article.title, fullText, scraped.title)
+                            ) {
                                 failedFullSummaryIds.add(articleId);
                                 resolve('');
                                 return;

@@ -45,6 +45,7 @@ import {
 } from './database/repositories/boilerplateRepository';
 import {
     getDomainScraperProfile,
+    isGenericContainerSelector,
     normalizeHostname,
     recordDomainScraperOutcome,
 } from './database/repositories/scraperProfileRepository';
@@ -155,7 +156,7 @@ const HOSTNAME_SELECTORS: Record<string, string[]> = {
     'thedailystar.net': CONTENT_SELECTORS['daily-star'],
     'bbc.com': CONTENT_SELECTORS['bbc-bangla'],
     'bbc.co.uk': CONTENT_SELECTORS['bbc-bangla'],
-    'kalerkantho.com': ['.newsArticle', '.some-class-name2', '.article-content', '.details-text'],
+    'kalerkantho.com': ['.newsArticle', '.news-details-content', '.some-class-name2', '.article-content', '.details-text', '.details-body'],
     'jugantor.com': ['#myText', '.dtl_content_section', '.news-details', '.article-content'],
     'ittefaq.com.bd': ['.jw_article_body', '.content_detail_inner', '.article-body', '.news-details'],
     'samakal.com': ['.dNewsDesc', '.description', '.news-details', '.article-content'],
@@ -258,7 +259,7 @@ const getSelectorsForRequest = (
     preferredSelector?: string | null
 ): string[] => {
     const selectors: string[] = [];
-    if (preferredSelector && preferredSelector.trim()) {
+    if (preferredSelector && preferredSelector.trim() && !isGenericContainerSelector(preferredSelector)) {
         selectors.push(preferredSelector.trim());
     }
     if (sourceId && CONTENT_SELECTORS[sourceId]) {
@@ -833,8 +834,8 @@ const extractDomSelectorArticle = (
             const relevance = analyzeTitleBodyRelevance(plain, pageTitle);
             const relevanceBonus = computeTitleRelevanceBonus(plain, pageTitle);
             const irrelevantPenalty = relevance.totalTokens >= 3 && !relevance.isRelevant ? -6000 : 0;
-            // Penalize outer containers wrapping multiple distinct <article> / .newsArticle items (infinite scroll)
-            const nestedArticles = el.querySelectorAll('article, .newsArticle').length;
+            // Penalize outer containers wrapping multiple distinct <article> / .newsArticle / .news-details-content items (infinite scroll)
+            const nestedArticles = countTopLevelArticleBlocksInElement(el);
             const multiArticlePenalty = nestedArticles > 1 ? nestedArticles * 1800 : 0;
             // Slight preference for the first matching element (main article before infinite-scroll next articles)
             const orderPenalty = idx * 120;
@@ -847,7 +848,7 @@ const extractDomSelectorArticle = (
 
             if (!bestCandidate || score > bestScore) {
                 bestScore = score;
-                bestIsRelevant = relevance.isRelevant;
+                bestIsRelevant = relevance.isRelevant && nestedArticles <= 1;
                 bestCandidate = {
                     strategy: 'dom-selector',
                     content: plain,
@@ -857,8 +858,14 @@ const extractDomSelectorArticle = (
             }
         }
 
-        // If a high-priority site-specific selector found a substantial AND title-relevant article, prefer it
-        if (bestCandidate && bestCandidate.content.length > 400 && bestIsRelevant) {
+        // If a specific selector found a substantial, single-article, title-relevant body, prefer it.
+        // Never short-circuit on generic wrapper selectors (e.g. `main`, `article`, `section`) before checking tighter ones.
+        if (
+            bestCandidate &&
+            bestCandidate.content.length > 400 &&
+            bestIsRelevant &&
+            !isGenericContainerSelector(selector)
+        ) {
             break;
         }
     }
@@ -910,39 +917,10 @@ const extractReadabilityArticle = async (
         safePreClean.forEach((s) => doc.querySelectorAll(s).forEach((el) => el.remove()));
 
         // On infinite-scroll / multi-article pages (e.g. Kaler Kantho), Readability can merge
-        // sibling <article> / .newsArticle blocks into a single parent wrapper. Keep only the
-        // primary title-matching article block before invoking Readability.
-        const allArticleNodes = Array.from(doc.querySelectorAll('article, .newsArticle'));
-        const topLevelArticles = allArticleNodes.filter(
-            (el) => !allArticleNodes.some((other) => other !== el && other.contains(el))
-        );
-        if (topLevelArticles.length > 1) {
-            const substantive = topLevelArticles.filter(
-                (el) => (el.textContent || '').replace(/\s+/g, ' ').trim().length >= 140
-            );
-            if (substantive.length > 1) {
-                let primaryEl = substantive[0];
-                let bestScore = -Infinity;
-                substantive.forEach((el, idx) => {
-                    const plain = (el.textContent || '').replace(/\s+/g, ' ').trim();
-                    const rel = analyzeTitleBodyRelevance(plain, pageTitle);
-                    const score =
-                        computeTitleRelevanceBonus(plain, pageTitle) +
-                        (rel.totalTokens >= 3 && !rel.isRelevant ? -6000 : 0) +
-                        Math.min(plain.length, 2500) -
-                        idx * 150;
-                    if (score > bestScore) {
-                        bestScore = score;
-                        primaryEl = el;
-                    }
-                });
-                for (const el of topLevelArticles) {
-                    if (el !== primaryEl) {
-                        el.remove();
-                    }
-                }
-            }
-        }
+        // sibling <article> / .newsArticle / .news-details-content blocks into a single parent wrapper.
+        // Keep only the primary title-matching article block before invoking Readability.
+        const pruned = pruneDocToPrimaryArticleBlock(doc, pageTitle);
+        if (!pruned) return null;
 
         const { Readability } = await import('@mozilla/readability');
         if (!Readability) return null;
@@ -982,12 +960,20 @@ const extractHeuristicArticle = (
     normalizeDomUrlsAndImages(doc, url);
     JUNK_SELECTORS.forEach((s) => doc.querySelectorAll(s).forEach((el) => el.remove()));
 
+    // Never concatenate paragraphs across sibling <article> / .newsArticle / .news-details-content blocks
+    // (which strips <article> boundaries and defeats multi-article detection downstream).
+    const pruned = pruneDocToPrimaryArticleBlock(doc, pageTitle);
+    if (!pruned) return null;
+
     // Score candidate containers by paragraph text density + title relevance (penalizing link-heavy nav/sidebars & multi-article wrappers)
     const containers = Array.from(doc.querySelectorAll('article, main, section, div'));
     let bestContainer: ExtractedCandidate | null = null;
     let bestScore = -Infinity;
 
     for (const container of containers) {
+        const nestedArticles = countTopLevelArticleBlocksInElement(container);
+        if (nestedArticles > 1) continue;
+
         const directParagraphs = Array.from(container.querySelectorAll('p'))
             .filter((p) => (p.textContent || '').trim().length >= 35);
         if (directParagraphs.length < 2) continue;
@@ -1003,15 +989,12 @@ const extractHeuristicArticle = (
 
         // Slight preference for tighter containers (fewer nested divs) and single-article blocks
         const nestedDivs = container.querySelectorAll('div').length;
-        const nestedArticles = container.querySelectorAll('article, .newsArticle').length;
-        const multiArticlePenalty = nestedArticles > 1 ? nestedArticles * 1800 : 0;
         const relevance = analyzeTitleBodyRelevance(plain, pageTitle);
         const relevanceBonus = computeTitleRelevanceBonus(plain, pageTitle);
         const irrelevantPenalty = relevance.totalTokens >= 3 && !relevance.isRelevant ? -6000 : 0;
         const score =
             Math.min(totalText, 4000) * (1 - linkRatio) -
-            nestedDivs * 8 -
-            multiArticlePenalty +
+            nestedDivs * 8 +
             relevanceBonus +
             irrelevantPenalty;
 
@@ -1068,6 +1051,8 @@ const UBIQUITOUS_NEWS_WORDS = new Set([
     'কালের', 'কণ্ঠ', 'প্রথম', 'আলো', 'ডেইলি', 'স্টার', 'পোস্ট', 'বিডি',
     'জানান', 'জানালেন', 'জানাল', 'জানিয়েছে', 'জানিয়েছেন', 'বলেন', 'বললেন', 'বলেছে', 'বলেছেন',
     'থাকার', 'থাকবে', 'থাকছে', 'পাশে', 'এবার', 'নতুন', 'আরও', 'সব', 'বড়', 'বেশি', 'কম',
+    'অভিযোগ', 'বিরুদ্ধে', 'ঘটনা', 'ঘটনায়', 'ঘটনার', 'নিশ্চিত', 'তথ্য', 'সূত্রে', 'কারণে',
+    'দুই', 'তিন', 'চার', 'পাঁচ', 'একজন', 'একাধিক', 'ব্যক্তি', 'জানায়',
     'bangladesh', 'government', 'dhaka', 'news', 'report', 'today', 'latest', 'online', 'says', 'said',
 ]);
 
@@ -1094,6 +1079,86 @@ const tokenMatchesBody = (token: string, lowerBody: string): boolean => {
     }
     return false;
 };
+
+const ARTICLE_BLOCK_SELECTOR = 'article, .newsArticle, .news-details-content';
+
+const countTopLevelArticleBlocksInElement = (root: Element | Document): number => {
+    const nodes = Array.from(root.querySelectorAll(ARTICLE_BLOCK_SELECTOR));
+    if (nodes.length <= 1) return nodes.length;
+    const topLevel = nodes.filter(
+        (el) => !nodes.some((other) => other !== el && other.contains(el))
+    );
+    const substantive = topLevel.filter(
+        (el) => (el.textContent || '').replace(/\s+/g, ' ').trim().length >= 120
+    );
+    return substantive.length;
+};
+
+/**
+ * On infinite-scroll / multi-article pages (e.g. Kaler Kantho), prunes sibling
+ * top-level article blocks down to the single best title-matching block.
+ * Returns `false` if multiple substantive blocks exist and none individually match `pageTitle`
+ * (preventing unrelated stories from being flattened/merged into one body).
+ */
+const pruneDocToPrimaryArticleBlock = (doc: Document, pageTitle: string | null): boolean => {
+    const allArticleNodes = Array.from(doc.querySelectorAll(ARTICLE_BLOCK_SELECTOR));
+    const topLevelArticles = allArticleNodes.filter(
+        (el) => !allArticleNodes.some((other) => other !== el && other.contains(el))
+    );
+    if (topLevelArticles.length <= 1) return true;
+
+    const substantive = topLevelArticles.filter(
+        (el) => (el.textContent || '').replace(/\s+/g, ' ').trim().length >= 140
+    );
+    if (substantive.length <= 1) return true;
+
+    let primaryEl = substantive[0];
+    let bestScore = -Infinity;
+    let anyRelevant = false;
+    substantive.forEach((el, idx) => {
+        const plain = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        const rel = analyzeTitleBodyRelevance(plain, pageTitle);
+        if (rel.isRelevant) anyRelevant = true;
+        const score =
+            computeTitleRelevanceBonus(plain, pageTitle) +
+            (rel.totalTokens >= 3 && !rel.isRelevant ? -6000 : 0) +
+            Math.min(plain.length, 2500) -
+            idx * 150;
+        if (score > bestScore) {
+            bestScore = score;
+            primaryEl = el;
+        }
+    });
+
+    if (pageTitle && !anyRelevant) {
+        return false;
+    }
+
+    for (const el of topLevelArticles) {
+        if (el !== primaryEl) {
+            el.remove();
+        }
+    }
+    return true;
+};
+
+/**
+ * Counts distinct top-level substantive article blocks inside an HTML snippet.
+ * Used to detect poisoned multi-article / infinite-scroll scrapes (e.g. a `<main>`
+ * wrapper concatenating 4 unrelated news stories under one headline).
+ */
+export const countArticleBlocks = (html: string | null | undefined): number => {
+    if (!html || !/<article\b|newsArticle|news-details-content/i.test(html)) return 0;
+    try {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        return countTopLevelArticleBlocksInElement(doc);
+    } catch {
+        return 0;
+    }
+};
+
+export const hasMultipleArticleBlocks = (html: string | null | undefined): boolean =>
+    countArticleBlocks(html) > 1;
 
 export interface TitleBodyRelevance {
     totalTokens: number;
@@ -1135,12 +1200,16 @@ export const analyzeTitleBodyRelevance = (
 
     const ratio = matches / tokens.length;
     const leadRatio = leadMatches / tokens.length;
+    const isLongLeadlessMismatch =
+        plainText.trim().length > 2200 && leadMatches === 0 && ratio < 0.72;
     const isRelevant =
         tokens.length < 3
             ? true
-            : tokens.length === 3
-                ? matches >= 1
-                : matches >= 2 || ratio >= 0.34;
+            : isLongLeadlessMismatch
+                ? false
+                : tokens.length === 3
+                    ? matches >= 1
+                    : matches >= 2 && ratio >= 0.34;
 
     return {
         totalTokens: tokens.length,
@@ -1192,12 +1261,17 @@ const scoreCandidate = (candidate: ExtractedCandidate | null | undefined, pageTi
     };
     const strategyBonus = strategyBonuses[candidate.strategy] || 0;
 
-    // Heavily demote candidates whose body does not match the headline so any relevant candidate always wins
+    // Heavily demote candidates whose body does not match the headline or wraps multiple articles
+    const multiArticleCount = countArticleBlocks(candidate.contentHtml);
     if (relevance.totalTokens >= 3 && !relevance.isRelevant) {
         return Math.max(1, Math.min(plain.length, 250) + Math.round(strategyBonus * 0.25));
     }
+    const multiArticlePenalty = multiArticleCount > 1 ? multiArticleCount * 2200 : 0;
 
-    return effectiveLen + Math.min(pCount, 25) * 40 + hasImages + strategyBonus + relevanceBonus;
+    return Math.max(
+        1,
+        effectiveLen + Math.min(pCount, 25) * 40 + hasImages + strategyBonus + relevanceBonus - multiArticlePenalty
+    );
 };
 
 // Utility to deduplicate images between lead image and content
@@ -2015,7 +2089,8 @@ export const extractArticleFromHtml = async (
             continue;
         }
 
-        const isRelevant = !referenceTitle || isBodyRelevantToTitle(referenceTitle, cleanText);
+        const hasMultiArticleWrapper = hasMultipleArticleBlocks(processedHtml);
+        const isRelevant = !hasMultiArticleWrapper && (!referenceTitle || isBodyRelevantToTitle(referenceTitle, cleanText));
         const resultObj: ScrapedArticleResult & { matchedSelector?: string | null } = {
             content: cleanText,
             contentHtml: processedHtml,

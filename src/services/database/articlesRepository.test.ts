@@ -12,15 +12,17 @@ import {
     mergeFetchedArticles,
     pruneOldArticles,
     pruneExpiredCaches,
+    maybeVacuumDatabase,
     DEFAULT_RETENTION_DAYS,
     DEFAULT_FEED_FRESHNESS_MS,
 } from './repositories/articlesRepository.js';
 import { addBookmark, getBookmarks } from './repositories/bookmarksRepository.js';
 import { recordArticleReadInDb, getReadingHistory } from './repositories/readingHistoryRepository.js';
-import { saveSettings, getSettings } from './repositories/preferencesRepository.js';
+import { saveSettings, getSettings, getPreference, PREFERENCE_KEYS } from './repositories/preferencesRepository.js';
 import { saveSummaryToDb, getSummaryFromDb, countSummaryCacheEntries } from './repositories/summaryCacheRepository.js';
 import { setImageCacheEntryInDb, countImageCacheEntries } from './repositories/imageCacheRepository.js';
 import { saveFeedHttpCache, getFeedHttpCache } from './repositories/scraperProfileRepository.js';
+import { upsertArticleEmbeddings, countArticleEmbeddings, getAiCacheEntry } from './repositories/aiRepository.js';
 
 describe('Articles SQLite repository and feed cache (Action 4)', () => {
     beforeEach(async () => {
@@ -173,7 +175,7 @@ describe('Articles SQLite repository and feed cache (Action 4)', () => {
         expect(x2?.isNew).toBe(true);
     });
 
-    it('prunes stale unreferenced articles after 3 days (by pubDate or last_seen_at) in batches while keeping bookmarked, offline, and history rows', async () => {
+    it('prunes stale articles (including read ones) after retentionDays while keeping reading_history metadata, bookmarks, and offline rows', async () => {
         expect(DEFAULT_RETENTION_DAYS).toBe(3);
 
         const now = new Date('2026-11-30T12:00:00Z').getTime();
@@ -185,7 +187,7 @@ describe('Articles SQLite repository and feed cache (Action 4)', () => {
                 { id: 'stale-unreferenced-1', title: 'Old 1' },
                 { id: 'stale-unreferenced-2', title: 'Old 2' },
                 { id: 'stale-bookmarked', title: 'Old Bookmarked' },
-                { id: 'stale-history', title: 'Old History' },
+                { id: 'stale-history', title: 'OldHistoryUniqueToken' },
                 { id: 'stale-offline', title: 'Old Offline' },
             ],
             { now: fourDaysAgo, pruneStale: false }
@@ -207,24 +209,46 @@ describe('Articles SQLite repository and feed cache (Action 4)', () => {
             ['stale-offline', fourDaysAgo, JSON.stringify({ id: 'stale-offline', title: 'Old Offline' })]
         );
 
-        // Gradual batch 1 (batchSize = 2) deletes 2 oldest unreferenced rows and reports hasMore: true
+        // Gradual batch 1 (batchSize = 2) deletes 2 oldest eligible rows and reports hasMore: true
         const batch1 = await pruneOldArticles({ now, retentionDays: DEFAULT_RETENTION_DAYS, batchSize: 2 });
         expect(batch1).toEqual({ deletedCount: 2, hasMore: true });
 
-        // Gradual batch 2 deletes the 3rd unreferenced row and reports hasMore: false
+        // Gradual batch 2 deletes the remaining 2 eligible rows (stale-history + stale-by-pubdate);
+        // batchSize === deletedCount signals the scheduler to verify completion on the next batch.
         const batch2 = await pruneOldArticles({ now, retentionDays: DEFAULT_RETENTION_DAYS, batchSize: 2 });
-        expect(batch2).toEqual({ deletedCount: 1, hasMore: false });
+        expect(batch2).toEqual({ deletedCount: 2, hasMore: true });
+
+        const batch3 = await pruneOldArticles({ now, retentionDays: DEFAULT_RETENTION_DAYS, batchSize: 2 });
+        expect(batch3).toEqual({ deletedCount: 0, hasMore: false });
 
         expect(await getArticleById('stale-unreferenced-1')).toBeNull();
         expect(await getArticleById('stale-unreferenced-2')).toBeNull();
         expect(await getArticleById('stale-by-pubdate')).toBeNull();
+        expect(await getArticleById('stale-history')).toBeNull();
+
+        // When FTS5 is available (Tauri desktop SQLite), the AFTER DELETE trigger removes the FTS entry too
+        const ftsMeta = await db.select<{ name: string }>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'articles_fts'"
+        );
+        if (ftsMeta.length > 0) {
+            const ftsRows = await db.select<{ title: string }>(
+                'SELECT title FROM articles_fts WHERE articles_fts MATCH ?',
+                ['OldHistoryUniqueToken']
+            );
+            expect(ftsRows).toHaveLength(0);
+        }
+
+        // Lightweight reading_history metadata remains intact for stats and read state
+        const history = await getReadingHistory();
+        expect(history.records['stale-history']).toBeTruthy();
+
+        // Active, bookmarked, and offline articles remain protected
         expect(await getArticleById('within-3-days')).not.toBeNull();
         expect(await getArticleById('stale-bookmarked')).not.toBeNull();
-        expect(await getArticleById('stale-history')).not.toBeNull();
         expect(await getArticleById('stale-offline')).not.toBeNull();
     });
 
-    it('prunes secondary caches (summary_cache, image_cache, feed_http_cache) older than 3 days', async () => {
+    it('prunes secondary caches (summary_cache, image_cache, feed_http_cache, article_embeddings, ai_cache)', async () => {
         const now = new Date('2026-11-30T12:00:00Z').getTime();
         const fourDaysAgo = now - 4 * 24 * 60 * 60 * 1000;
         const oneDayAgo = now - 24 * 60 * 60 * 1000;
@@ -273,6 +297,22 @@ describe('Articles SQLite repository and feed cache (Action 4)', () => {
         ]);
         await saveFeedHttpCache('https://example.com/fresh-rss.xml', '"etag-fresh"', null);
 
+        // Article embeddings: 1 active (linked to fresh-art), 1 orphaned (linked to deleted-art)
+        await upsertArticleEmbeddings([
+            { articleId: 'fresh-art', modelId: 'm1', contentHash: 'h1', vector: [0.1, 0.2, 0.3] },
+            { articleId: 'deleted-art', modelId: 'm1', contentHash: 'h2', vector: [0.4, 0.5, 0.6] },
+        ]);
+
+        // AI cache: 1 expired, 1 active
+        await db.execute(
+            'INSERT INTO ai_cache (cache_key, feature, provider, payload_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+            ['ai-expired', 'qa', 'local', '{}', fourDaysAgo, oneDayAgo]
+        );
+        await db.execute(
+            'INSERT INTO ai_cache (cache_key, feature, provider, payload_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+            ['ai-active', 'qa', 'local', '{}', now, now + 24 * 60 * 60 * 1000]
+        );
+
         const result = await pruneExpiredCaches({ now, retentionDays: DEFAULT_RETENTION_DAYS });
 
         expect(result.summariesDeleted).toBe(2);
@@ -285,6 +325,33 @@ describe('Articles SQLite repository and feed cache (Action 4)', () => {
         expect(result.feedHttpDeleted).toBe(1);
         expect(await getFeedHttpCache('https://example.com/old-rss.xml')).toBeNull();
         expect(await getFeedHttpCache('https://example.com/fresh-rss.xml')).not.toBeNull();
+
+        expect(result.embeddingsDeleted).toBe(1);
+        expect(await countArticleEmbeddings()).toBe(1);
+
+        expect(result.aiCacheDeleted).toBe(1);
+        const remainingAiRows = await db.select<{ cache_key: string }>(
+            'SELECT cache_key FROM ai_cache ORDER BY cache_key ASC'
+        );
+        expect(remainingAiRows.map((r) => r.cache_key)).toEqual(['ai-active']);
+        expect(await getAiCacheEntry('ai-expired')).toBeNull();
+    });
+
+    it('maybeVacuumDatabase respects cooldown and runs when forced', async () => {
+        const now = new Date('2026-11-30T12:00:00Z').getTime();
+
+        const ran = await maybeVacuumDatabase({ now, force: true });
+        expect(ran).toBe(true);
+        expect(await getPreference(PREFERENCE_KEYS.LAST_DB_VACUUM_AT)).toBe(now);
+
+        // Immediately afterwards within cooldown, vacuum should skip even with loose thresholds
+        const skipped = await maybeVacuumDatabase({
+            now: now + 60_000,
+            minFreelistPages: 0,
+            minFreelistRatio: 0,
+            cooldownMs: 24 * 60 * 60 * 1000,
+        });
+        expect(skipped).toBe(false);
     });
 
     it('clearNewsCache deletes only feed rows and preserves user-owned data', async () => {

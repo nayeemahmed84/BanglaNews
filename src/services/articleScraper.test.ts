@@ -13,7 +13,9 @@ import {
     scrapeArticle,
     postProcessContent,
     cleanArticleDom,
+    hasMultipleArticleBlocks,
 } from './articleScraper';
+import { isGenericContainerSelector } from './database/repositories/scraperProfileRepository';
 import { parseFeedXml, parseHomepageHtml } from './newsService';
 import { extractImageFromHtml } from './imageScraper';
 
@@ -635,6 +637,96 @@ describe('articleScraper multi-strategy extraction', () => {
         expect(extracted?.best).toBeTruthy();
         expect(extracted!.best!.contentHtml).not.toContain('&amp;quot;');
         expect(extracted!.best!.content).toContain('"দেশের অর্থনীতি শক্তিশালী হচ্ছে"');
+    });
+
+    it('ignores generic preferredSelector=main and extracts only the matching Kaler Kantho news-details-content article', async () => {
+        const expectedTitle = 'গুলিস্তানে ফ্লাইওভার থেকে ককটেল নিক্ষেপ, বিস্ফোরণে আহত ১';
+        const matchingArticle =
+            'রাজধানীর গুলিস্তানে ফ্লাইওভার থেকে দুর্বৃত্তদের ককটেল নিক্ষেপের ঘটনায় বিস্ফোরণে আহত হয়েছেন ১ জন পথচারী। আহত ব্যক্তিকে ঢাকা মেডিকেল কলেজ হাসপাতালে ভর্তি করা হয়েছে এবং পুলিশ ঘটনাস্থল পরিদর্শন করেছে।';
+        const unrelated1 =
+            'চলতি বছর বিদেশ থেকে পাঁচ হাজারের বেশি প্রবাসী কর্মীর মরদেহ দেশে এসেছে। রিফিউজি অ্যান্ড মাইগ্রেটরি মুভমেন্টস রিসার্চ ইউনিট রামরুর বার্ষিক প্রতিবেদনে এ তথ্য উঠে এসেছে। ' +
+            'বিএমইটির একটি প্ল্যাটফর্মের বরাতে রামরু বলেছে, ২০ ডিসেম্বর পর্যন্ত এ সংখ্যা প্রায় দুই লাখ ৪২ হাজার ৮৬০। ';
+        const unrelated2 =
+            'রাজবাড়ীর গোয়ালন্দের দৌলতদিয়া ঘাটে ফেরিতে উঠতে গিয়ে নিয়ন্ত্রণ হারিয়ে পন্টুন থেকে পদ্মায় পড়ে গেছে মালবোঝাই একটি ট্রাকের সামনের অংশ। এতে হতাহতের কোনো খবর পাওয়া যায়নি। ';
+        const unrelated3 =
+            'ঢাকার দক্ষিণ কেরানীগঞ্জের শুভাঢ্যা ইউনিয়নে জাল দলিল করে জমি দখলের অভিযোগ উঠেছে। পুলিশ এ বিষয়ে তদন্ত করছে বলে জানিয়েছে। ';
+
+        const html = `
+            <html>
+              <head><title>${expectedTitle} | কালের কণ্ঠ</title></head>
+              <body>
+                <main>
+                  <article class="Vu_sVW_detailsBody news-details-content">
+                    <div class="Vu_sVW_moreAtticle"><p>${unrelated1.repeat(4)}</p></div>
+                  </article>
+                  <article class="Vu_sVW_detailsBody news-details-content">
+                    <div class="Vu_sVW_moreAtticle"><p>${unrelated2.repeat(4)}</p></div>
+                  </article>
+                  <article class="Vu_sVW_detailsBody news-details-content">
+                    <div class="Vu_sVW_moreAtticle"><p>${matchingArticle}</p></div>
+                  </article>
+                  <article class="Vu_sVW_detailsBody news-details-content">
+                    <div class="Vu_sVW_moreAtticle"><p>${unrelated3.repeat(3)}</p></div>
+                  </article>
+                </main>
+              </body>
+            </html>
+        `;
+
+        const extracted = await extractArticleFromHtml(
+            html,
+            'https://www.kalerkantho.com/online/dhaka/2026/12/24/1784314',
+            'kaler-kantho',
+            { expectedTitle, preferredSelector: 'main' }
+        );
+
+        expect(isGenericContainerSelector('main')).toBe(true);
+        expect(isGenericContainerSelector('article')).toBe(true);
+        expect(isGenericContainerSelector('.news-details-content')).toBe(false);
+        expect(extracted?.best).toBeTruthy();
+        expect(extracted!.best!.content).toContain('গুলিস্তানে ফ্লাইওভার');
+        expect(extracted!.best!.content).not.toContain('প্রবাসী কর্মীর মরদেহ');
+        expect(extracted!.best!.content).not.toContain('দৌলতদিয়া ঘাটে');
+        expect(hasMultipleArticleBlocks(extracted!.best!.contentHtml)).toBe(false);
+    });
+
+    it('rejects a multi-article wrapper whose 4 unrelated stories only scatter generic headline words', async () => {
+        const expectedTitle = 'দুই নারীকে ধর্ষণচেষ্টার অভিযোগ, পুলিশ সদস্যদের বিরুদ্ধে তদন্ত কমিটি';
+        const story1 = 'রাজবাড়ীর গোয়ালন্দের দৌলতদিয়া ঘাটে ফেরিতে উঠতে গিয়ে পদ্মায় পড়ে গেছে মালবোঝাই একটি ট্রাক। '.repeat(6);
+        const story2 = 'জাল দলিল করে জমি দখলের অভিযোগ উঠেছে এক প্রভাবশালী ব্যক্তির বিরুদ্ধে। '.repeat(8);
+        const story3 = 'হাটহাজারীতে কৃষকের কাটা ধানের পালায় আগুন দিয়েছে দুর্বৃত্তরা এবং ক্ষয়ক্ষতির তদন্ত চলছে। '.repeat(6);
+        const story4 = 'সিলেটের কদমতলী বাস টার্মিনালে দুটি বাসে অগ্নিসংযোগের ঘটনায় পুলিশ সদস্যরা ঘটনাস্থল পরিদর্শন করেছেন। '.repeat(6);
+
+        const html = `
+            <html>
+              <head><title>${expectedTitle} | কালের কণ্ঠ</title></head>
+              <body>
+                <main>
+                  <section class="py-4 bg-white">
+                    <article class="Vu_sVW_detailsBody news-details-content"><p>${story1}</p></article>
+                    <article class="Vu_sVW_detailsBody news-details-content"><p>${story2}</p></article>
+                    <article class="Vu_sVW_detailsBody news-details-content"><p>${story3}</p></article>
+                    <article class="Vu_sVW_detailsBody news-details-content"><p>${story4}</p></article>
+                  </section>
+                </main>
+              </body>
+            </html>
+        `;
+
+        expect(hasMultipleArticleBlocks(html)).toBe(true);
+        const extracted = await extractArticleFromHtml(
+            html,
+            'https://www.kalerkantho.com/online/country-news/2026/12/24/1784311',
+            'kaler-kantho',
+            { expectedTitle, preferredSelector: 'main' }
+        );
+
+        expect(extracted?.best).toBeNull();
+    });
+
+    it('counts nested element sharing article + news-details-content as a single article block', () => {
+        const single = `<article class="Vu_sVW_detailsBody news-details-content"><p>${'একটি সম্পূর্ণ সংবাদের বিস্তারিত বিবরণ এখানে দেওয়া হয়েছে যা যথেষ্ট দীর্ঘ। '.repeat(4)}</p></article>`;
+        expect(hasMultipleArticleBlocks(single)).toBe(false);
     });
 });
 

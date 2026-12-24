@@ -41,6 +41,32 @@ interface FeedHttpCacheRow {
     [key: string]: unknown;
 }
 
+const GENERIC_CONTAINER_SELECTORS = new Set([
+    'main',
+    'body',
+    'html',
+    'article',
+    'section',
+    'div',
+    '[role="main"]',
+    '#main',
+    '.main',
+    '.content',
+    '.container',
+    '.wrapper',
+]);
+
+/**
+ * Broad page/layout wrappers can contain multiple infinite-scroll or "more article"
+ * blocks (e.g. Kaler Kantho's `<main>` holding 4 unrelated `<article>` items).
+ * Never persist or prioritize them as a domain's `preferred_selector`.
+ */
+export function isGenericContainerSelector(selector: string | null | undefined): boolean {
+    if (!selector) return true;
+    const normalized = selector.trim().toLowerCase().replace(/\s+/g, ' ');
+    return !normalized || GENERIC_CONTAINER_SELECTORS.has(normalized);
+}
+
 export function normalizeHostname(urlOrHost: string | null | undefined): string {
     if (!urlOrHost) return '';
     try {
@@ -71,7 +97,9 @@ export async function getDomainScraperProfile(
         return {
             hostname: row.hostname,
             preferredStrategy: row.preferred_strategy ?? null,
-            preferredSelector: row.preferred_selector ?? null,
+            preferredSelector: isGenericContainerSelector(row.preferred_selector)
+                ? null
+                : (row.preferred_selector ?? null),
             requiresWebview: Boolean(row.requires_webview),
             successCount: Number(row.success_count) || 0,
             failureCount: Number(row.failure_count) || 0,
@@ -116,9 +144,16 @@ export async function recordDomainScraperOutcome(
             const preferredStrategy = shouldResetPreference
                 ? null
                 : (outcome.success && outcome.strategy ? outcome.strategy : existing?.preferred_strategy ?? null);
+            const sanitizedOutcomeSelector =
+                outcome.success && outcome.selector && !isGenericContainerSelector(outcome.selector)
+                    ? outcome.selector.trim()
+                    : null;
+            const existingPreferredSelector = isGenericContainerSelector(existing?.preferred_selector)
+                ? null
+                : (existing?.preferred_selector ?? null);
             const preferredSelector = shouldResetPreference
                 ? null
-                : (outcome.success && outcome.selector ? outcome.selector : existing?.preferred_selector ?? null);
+                : (sanitizedOutcomeSelector ?? existingPreferredSelector);
             const requiresWebview = shouldResetPreference
                 ? 0
                 : (outcome.success && typeof outcome.usedWebview === 'boolean'

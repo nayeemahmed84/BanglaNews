@@ -21,6 +21,7 @@ export const PREFERENCE_KEYS = Object.freeze({
     SETTINGS_ACTIVE_TAB: 'settings_active_tab',
     WEATHER_LOCATION_CONSENT: 'weather_location_consent',
     LAST_VISIT_TIME: 'last_visit_time',
+    LAST_DB_VACUUM_AT: 'last_db_vacuum_at',
     USER_INTEREST_PROFILE: 'user_interest_profile_v1',
     UNREAD_SORT_MODE: 'unread_sort_mode',
     LOCAL_AI_CONFIG: 'local_ai_config_v1',

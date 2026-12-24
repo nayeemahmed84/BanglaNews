@@ -246,6 +246,14 @@ export async function createSqlJsAdapter(options: SqlJsAdapterOptions = {}): Pro
 
         async execute(sql: string, params: readonly SqlParam[] = []): Promise<ExecuteResult> {
             return enqueue(async () => {
+                // SQLite forbids VACUUM inside an explicit BEGIN/COMMIT transaction
+                if (/^\s*VACUUM\b/i.test(sql)) {
+                    const activeDb = ensureOpen();
+                    const result = runExecuteOnDb(activeDb, sql, params);
+                    const exported = activeDb.export();
+                    await imageStore.writeImage(exported);
+                    return result;
+                }
                 return runTransactionInternal(async (tx) => tx.execute(sql, params));
             });
         },

@@ -102,6 +102,33 @@ describe('NewsModal HTML sanitization', () => {
         expect(container.querySelector('[role="alert"]')).not.toBeNull();
         expect(container.textContent).toContain('নিরাপদ প্লেইন টেক্সট কন্টেন্ট।');
     });
+
+    it('rejects poisoned multi-article inline HTML under a different headline', () => {
+        const poisonedHtml = `
+            <section>
+                <article class="news-details-content"><p>${'চলতি বছর বিদেশ থেকে পাঁচ হাজারের বেশি প্রবাসী কর্মীর মরদেহ দেশে এসেছে। রামরুর প্রতিবেদনে এই তথ্য উঠে এসেছে। '.repeat(4)}</p></article>
+                <article class="news-details-content"><p>${'গুলিস্তানে ফ্লাইওভার থেকে ককটেল নিক্ষেপের ঘটনায় আহত এক পথচারীকে হাসপাতালে নেওয়া হয়েছে। '.repeat(4)}</p></article>
+            </section>
+        `;
+        const { container } = render(
+            <NewsModal
+                news={{
+                    ...baseNews,
+                    id: 'poisoned-multi-1',
+                    title: 'গুলিস্তানে ফ্লাইওভার থেকে ককটেল নিক্ষেপ, বিস্ফোরণে আহত ১',
+                    content: 'বিস্তারিত দেখতে ক্লিক করুন...',
+                    contentHtml: poisonedHtml,
+                    revisions: [],
+                }}
+                onClose={() => {}}
+                isBookmarked={false}
+                onToggleBookmark={() => {}}
+            />
+        );
+
+        expect(container.textContent).not.toContain('প্রবাসী কর্মীর মরদেহ');
+        expect(container.textContent).toContain('বিস্তারিত দেখতে ক্লিক করুন...');
+    });
 });
 
 describe('NewsModal highlight right-click cleaner context menu', () => {

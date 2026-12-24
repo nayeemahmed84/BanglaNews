@@ -4,7 +4,7 @@ import {
     askArticleQuestion,
     type ArticleQaResponse,
 } from '../services/localAi/aiFeatures';
-import { scrapeArticle, scrapeArticleWithVerification, cleanArticleDom, isFooterOrBoilerplate, isBodyRelevantToTitle } from '../services/articleScraper';
+import { scrapeArticle, scrapeArticleWithVerification, cleanArticleDom, isFooterOrBoilerplate, isBodyRelevantToTitle, hasMultipleArticleBlocks } from '../services/articleScraper';
 import { wasHostChallengeDetected } from '../services/scraperHttp';
 import { isTauriDesktop } from '../services/webviewScraper';
 import {
@@ -160,7 +160,10 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                     const result = await scrapeArticle(link, sourceId, { expectedTitle: title });
                     if (result) {
                         const resultPlain = (result.content || result.contentHtml?.replace(/<[^>]+>/g, ' ') || '').trim();
-                        if (isBodyRelevantToTitle(title, resultPlain)) {
+                        if (
+                            !hasMultipleArticleBlocks(result.contentHtml) &&
+                            isBodyRelevantToTitle(title, resultPlain)
+                        ) {
                             articleToSave.contentHtml = result.contentHtml;
                             articleToSave.content = result.content || content;
                             articleToSave.image = result.image || image;
@@ -223,6 +226,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
         const hasRelevantInlineHtml = Boolean(
             news.contentHtml &&
+            !hasMultipleArticleBlocks(news.contentHtml) &&
             isBodyRelevantToTitle(
                 title,
                 news.contentHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
@@ -296,6 +300,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                             if (
                                 plainCached.length >= 100 &&
                                 !isFooterOrBoilerplate(plainCached, { learnedHashes: profile?.learnedHashes ?? null }) &&
+                                !hasMultipleArticleBlocks(cleanedCached) &&
                                 isBodyRelevantToTitle(title, plainCached)
                             ) {
                                 setFullContentHtml(cleanedCached);
@@ -329,7 +334,10 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                         (result.contentHtml ? result.contentHtml.replace(/<[^>]+>/g, ' ') : '')
                     ).replace(/\s+/g, ' ').trim();
 
-                    if (!isBodyRelevantToTitle(title, resultPlain)) {
+                    if (
+                        hasMultipleArticleBlocks(result.contentHtml) ||
+                        !isBodyRelevantToTitle(title, resultPlain)
+                    ) {
                         return;
                     }
 
@@ -394,7 +402,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
             cancelled = true;
             controller.abort();
         };
-    }, [link, news.id, news.contentHtml, sourceId, content]);
+    }, [link, news.id, news.contentHtml, sourceId, content, title]);
 
     const handleVerifyAndLoad = async () => {
         if (!link || verifying) return;
@@ -406,6 +414,17 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
             });
             if (res.article) {
                 const result = res.article;
+                const resultPlain = (
+                    result.content ||
+                    (result.contentHtml ? result.contentHtml.replace(/<[^>]+>/g, ' ') : '')
+                ).replace(/\s+/g, ' ').trim();
+                if (
+                    hasMultipleArticleBlocks(result.contentHtml) ||
+                    !isBodyRelevantToTitle(title, resultPlain)
+                ) {
+                    setVerifyError('এই পেজ থেকে শিরোনামের সাথে মিল থাকা মূল সংবাদ বের করা যায়নি।');
+                    return;
+                }
                 let sanitizedHtml: string | null = null;
                 if (result.contentHtml) {
                     const sanitized = sanitizeArticleHtmlResult(result.contentHtml);
@@ -734,7 +753,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
     const descriptionStyle = { fontSize: fontSize + 'px', lineHeight: 1.9 };
     const safeInlineContentHtml = useMemo(() => {
-        if (!news.contentHtml) return null;
+        if (!news.contentHtml || hasMultipleArticleBlocks(news.contentHtml)) return null;
         const plain = news.contentHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
         return isBodyRelevantToTitle(title, plain) ? news.contentHtml : null;
     }, [news.contentHtml, title]);

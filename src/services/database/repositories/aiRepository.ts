@@ -215,3 +215,24 @@ export async function clearAiCache(feature?: string): Promise<void> {
         await db.execute('DELETE FROM ai_cache');
     }
 }
+
+export async function pruneOrphanedArticleEmbeddings(): Promise<number> {
+    const db = await getDatabase();
+    const result = await db.execute(
+        `DELETE FROM article_embeddings
+         WHERE article_id NOT IN (SELECT id FROM articles)`
+    );
+    return Number(result?.rowsAffected ?? 0);
+}
+
+export async function pruneExpiredAiCache({
+    now = Date.now(),
+}: { now?: number } = {}): Promise<number> {
+    const db = await getDatabase();
+    const result = await db.execute(
+        `DELETE FROM ai_cache
+         WHERE expires_at IS NOT NULL AND expires_at <= ?`,
+        [now]
+    );
+    return Number(result?.rowsAffected ?? 0);
+}

@@ -5,6 +5,8 @@ import { isUnscrapableMediaArticle } from '../../../utils/mediaArticleFilter.js'
 import { pruneOldSummaries } from './summaryCacheRepository.js';
 import { pruneExpiredImageCache } from './imageCacheRepository.js';
 import { pruneOldFeedHttpCache } from './scraperProfileRepository.js';
+import { pruneOrphanedArticleEmbeddings, pruneExpiredAiCache } from './aiRepository.js';
+import { getPreference, setPreference, PREFERENCE_KEYS } from './preferencesRepository.js';
 import type { ArticleRevision, NewsArticle } from '../../../types/index.js';
 import type { DatabaseTransaction, SqlParam } from '../types.js';
 
@@ -12,6 +14,9 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 export const DEFAULT_RETENTION_DAYS = MAX_AGE_DAYS; // 3 days
 export const DEFAULT_FEED_FRESHNESS_MS = DEFAULT_RETENTION_DAYS * MS_PER_DAY; // 3 days
 export const DEFAULT_PRUNE_BATCH_SIZE = 200;
+export const VACUUM_MIN_FREELIST_PAGES = 512; // ~2 MB at default 4 KB SQLite page size
+export const VACUUM_MIN_FREELIST_RATIO = 0.2;
+export const VACUUM_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 export type ArticleInput = Pick<NewsArticle, 'id'> & Partial<NewsArticle>;
 
@@ -173,8 +178,10 @@ interface StaleCandidateRow {
 }
 
 /**
- * Deletes up to `batchSize` unreferenced articles older than `cutoff` ms
- * (checking both publication date and last_seen_at / cached_at).
+ * Deletes up to `batchSize` articles older than `cutoff` ms
+ * (checking both publication date and last_seen_at / cached_at)
+ * while protecting bookmarked and offline-saved articles.
+ * Lightweight `reading_history` metadata is kept separately and is not deleted.
  */
 async function deleteStaleArticlesBatch(
     executor: Pick<DatabaseTransaction, 'select' | 'execute'>,
@@ -185,8 +192,7 @@ async function deleteStaleArticlesBatch(
         `SELECT id, pub_date, is_date_unknown, cached_at, last_seen_at
          FROM articles
          WHERE id NOT IN (SELECT article_id FROM bookmarks)
-           AND id NOT IN (SELECT article_id FROM offline_articles)
-           AND id NOT IN (SELECT article_id FROM reading_history)`
+           AND id NOT IN (SELECT article_id FROM offline_articles)`
     );
 
     const stale: { id: string; sortTs: number }[] = [];
@@ -505,9 +511,10 @@ export async function countCachedArticles(): Promise<number> {
 }
 
 /**
- * Deletes one bounded batch of stale unreferenced articles older than `retentionDays` (default 3 days).
+ * Deletes one bounded batch of stale articles older than `retentionDays` (default 3 days).
  * Checks both publication date (`pub_date`) and cache timestamps (`last_seen_at` / `cached_at`).
- * Never deletes articles referenced by bookmarks, offline_articles, or reading_history.
+ * Never deletes articles referenced by bookmarks or offline_articles.
+ * Reading history rows live in `reading_history` independently and stay intact for stats/read state.
  */
 export async function pruneOldArticles({
     now = Date.now(),
@@ -527,26 +534,80 @@ export interface PruneCachesResult {
     summariesDeleted: number;
     imagesDeleted: number;
     feedHttpDeleted: number;
+    embeddingsDeleted: number;
+    aiCacheDeleted: number;
 }
 
 /**
- * Prunes entries older than `retentionDays` (default 3 days) from secondary SQLite caches
- * (`summary_cache`, `image_cache`, and `feed_http_cache`).
+ * Prunes entries older than `retentionDays` (default 3 days) or orphaned from `articles`
+ * across secondary SQLite caches (`summary_cache`, `image_cache`, `feed_http_cache`,
+ * `article_embeddings`, and `ai_cache`).
  */
 export async function pruneExpiredCaches({
     now = Date.now(),
     retentionDays = DEFAULT_RETENTION_DAYS,
 }: { now?: number; retentionDays?: number } = {}): Promise<PruneCachesResult> {
-    const [summariesDeleted, imagesDeleted, feedHttpDeleted] = await Promise.all([
+    const [summariesDeleted, imagesDeleted, feedHttpDeleted, embeddingsDeleted, aiCacheDeleted] = await Promise.all([
         pruneOldSummaries({ now, retentionDays }).catch(() => 0),
         pruneExpiredImageCache({ now, retentionDays }).catch(() => 0),
         pruneOldFeedHttpCache({ now, retentionDays }).catch(() => 0),
+        pruneOrphanedArticleEmbeddings().catch(() => 0),
+        pruneExpiredAiCache({ now }).catch(() => 0),
     ]);
-    return { summariesDeleted, imagesDeleted, feedHttpDeleted };
+    return { summariesDeleted, imagesDeleted, feedHttpDeleted, embeddingsDeleted, aiCacheDeleted };
 }
 
 /**
- * Gradually prunes articles and secondary caches older than 3 days in small deferred batches
+ * Reclaims free SQLite pages on disk via `VACUUM` when enough pages are free
+ * and at least `cooldownMs` (default 24 h) has elapsed since the previous vacuum.
+ * Runs outside any transaction; never throws on failure.
+ */
+export async function maybeVacuumDatabase({
+    now = Date.now(),
+    minFreelistPages = VACUUM_MIN_FREELIST_PAGES,
+    minFreelistRatio = VACUUM_MIN_FREELIST_RATIO,
+    cooldownMs = VACUUM_COOLDOWN_MS,
+    force = false,
+}: {
+    now?: number;
+    minFreelistPages?: number;
+    minFreelistRatio?: number;
+    cooldownMs?: number;
+    force?: boolean;
+} = {}): Promise<boolean> {
+    try {
+        const db = await getDatabase();
+        if (!force && cooldownMs > 0) {
+            const lastVacuum = await getPreference<number | null>(PREFERENCE_KEYS.LAST_DB_VACUUM_AT, null).catch(() => null);
+            if (typeof lastVacuum === 'number' && Number.isFinite(lastVacuum) && now - lastVacuum < cooldownMs) {
+                return false;
+            }
+        }
+
+        if (!force) {
+            const [freeRows, pageRows] = await Promise.all([
+                db.select<{ freelist_count?: number }>('PRAGMA freelist_count'),
+                db.select<{ page_count?: number }>('PRAGMA page_count'),
+            ]);
+            const freelistCount = Number(freeRows[0]?.freelist_count ?? 0);
+            const pageCount = Math.max(1, Number(pageRows[0]?.page_count ?? 0));
+            const ratio = freelistCount / pageCount;
+            if (freelistCount <= 0 || (freelistCount < minFreelistPages && ratio < minFreelistRatio)) {
+                return false;
+            }
+        }
+
+        await db.execute('VACUUM');
+        await setPreference(PREFERENCE_KEYS.LAST_DB_VACUUM_AT, now).catch(() => {});
+        return true;
+    } catch (err) {
+        console.warn('Database VACUUM skipped:', err);
+        return false;
+    }
+}
+
+/**
+ * Gradually prunes articles and secondary caches older than `retentionDays` in small deferred batches
  * after app launch so startup stays responsive and the SQLite database stays bounded.
  * Returns a cancel() callback for unmount cleanup.
  */
@@ -561,16 +622,21 @@ export function scheduleGradualArticlePruning({
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | null = null;
     let batchesRun = 0;
+    let totalDeleted = 0;
 
     const runStep = async () => {
         if (cancelled || batchesRun >= maxBatches) return;
         batchesRun += 1;
         try {
-            const { hasMore } = await pruneOldArticles({ retentionDays, batchSize });
+            const { deletedCount, hasMore } = await pruneOldArticles({ retentionDays, batchSize });
+            totalDeleted += deletedCount;
             if (!cancelled && hasMore && batchesRun < maxBatches) {
                 timerId = setTimeout(runStep, batchIntervalMs);
             } else if (!cancelled) {
                 await pruneExpiredCaches({ retentionDays });
+                if (!cancelled && totalDeleted > 0) {
+                    await maybeVacuumDatabase();
+                }
                 onCycleComplete?.();
             }
         } catch (err) {
