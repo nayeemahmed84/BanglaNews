@@ -240,7 +240,6 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
     return (
         <article ref={cardRef} className={classes.join(' ')}>
             <div className="card-top-actions">
-                {topAction}
                 {typeof onOpenPhotoCard === 'function' && (
                     <button
                         type="button"
@@ -252,6 +251,7 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
                         <ImageIcon size={16} />
                     </button>
                 )}
+                {topAction}
                 {!topAction && typeof onMarkAsRead === 'function' && (
                     <button
                         type="button"

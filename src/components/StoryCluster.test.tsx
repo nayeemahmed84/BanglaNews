@@ -117,4 +117,27 @@ describe('StoryCluster mark-all-read action', () => {
         fireEvent.click(markAllBtn);
         expect(onMarkAllRead).toHaveBeenCalledTimes(1);
     });
+
+    it('renders top action buttons in the same order as NewsCard: photo card, mark all read, bookmark', () => {
+        const { container } = render(
+            <StoryCluster
+                cluster={sampleCluster}
+                isRead={false}
+                readIds={new Set()}
+                isBookmarked={false}
+                onToggleBookmark={() => {}}
+                onArticleClick={() => {}}
+                onOpenPhotoCard={() => {}}
+                onMarkAllRead={() => {}}
+            />
+        );
+
+        const actionClasses = Array.from(container.querySelectorAll('.card-top-actions > button'))
+            .map((btn) => btn.className.trim().split(/\s+/)[0]);
+        expect(actionClasses).toEqual([
+            'photo-card-quick-btn',
+            'cluster-mark-read-btn',
+            'bookmark-btn',
+        ]);
+    });
 });
