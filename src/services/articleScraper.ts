@@ -39,6 +39,7 @@ import {
     type CleanerObservation,
     type LearnedCleanerProfile,
 } from '../utils/articleCleaner';
+import { deduplicateArticleImages } from '../utils/articleImageDedup';
 import {
     getLearnedCleanerProfile,
     recordCleanerObservations,
@@ -1274,87 +1275,6 @@ const scoreCandidate = (candidate: ExtractedCandidate | null | undefined, pageTi
     );
 };
 
-// Utility to deduplicate images between lead image and content
-const deduplicateImages = (html: string, leadImageUrl: string | null | undefined, sourceId?: string | null): string => {
-    if (!html || !html.includes('<img')) return html;
-
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(html, 'text/html');
-    let modified = false;
-
-    const getImageSignature = (imgUrl: string | null | undefined): string => {
-        if (!imgUrl) return '';
-        try {
-            return imgUrl.split('?')[0].replace(/^https?:\/\//, '').replace(/\/$/, '').toLowerCase();
-        } catch {
-            return imgUrl.toLowerCase();
-        }
-    };
-
-    const getImageBasename = (sig: string): string => {
-        const last = sig.split('/').pop() || '';
-        return last.replace(/\.(jpe?g|png|webp|avif|gif)$/i, '');
-    };
-
-    const isPhotoCaptionNode = (el: Element | null | undefined): boolean => {
-        if (!el || el.nodeType !== 1) return false;
-        if (el.querySelector('img, video, audio, table')) return false;
-        const tag = (el.tagName || '').toUpperCase();
-        const cls = (el.getAttribute('class') || '').toLowerCase();
-        if (tag === 'FIGCAPTION' || /caption|credit|photo-credit|img-cap|css-19g7urm/.test(cls)) {
-            return true;
-        }
-        const txt = normalizeBanglaText(el.textContent);
-        if (!txt || txt.length > 90) return false;
-        return /^(?:ছবি|ফাইল\s*ছবি|প্রতীকী\s*ছবি|সংগৃহীত\s*ছবি|ফাইল\s*ফটো|photo|image|credit|file\s*photo)\s*:?/i.test(txt);
-    };
-
-    const leadSig = getImageSignature(leadImageUrl);
-    const images = Array.from(doc.querySelectorAll('img'));
-
-    images.forEach((img, index) => {
-        if (!doc.body.contains(img)) return;
-
-        const src = img.getAttribute('src');
-        const dataSrc = img.getAttribute('data-src');
-        const srcSig = getImageSignature(src);
-        const dataSig = getImageSignature(dataSrc);
-
-        const isBbcFirst = (sourceId === 'bbc-bangla' || sourceId === 'channel-i') && index === 0 && leadImageUrl;
-
-        const leadBase = getImageBasename(leadSig);
-        const srcBase = getImageBasename(srcSig);
-        const sameAssetBasename = Boolean(
-            index === 0 &&
-            leadBase &&
-            srcBase &&
-            leadBase.length >= 12 &&
-            leadBase === srcBase
-        );
-
-        const isMatch = (leadImageUrl && isBbcFirst) ||
-            (leadSig && (srcSig === leadSig || dataSig === leadSig)) ||
-            sameAssetBasename;
-
-        if (isMatch) {
-            const parent = img.closest('figure, picture, .image-container, .wp-block-image, .css-1qn0xuy, .story-element-image');
-            if (parent && parent.classList.contains('qt-figure') && index > 0) {
-                return;
-            }
-
-            const target = parent || img;
-            const next = target.nextElementSibling;
-            if (next && (next.classList.contains('css-19g7urm') || next.querySelector('.css-19g7urm') || isPhotoCaptionNode(next))) {
-                next.remove();
-            }
-            target.remove();
-            modified = true;
-        }
-    });
-
-    return modified ? doc.body.innerHTML : html;
-};
-
 const PROMO_HREF_REGEX = /(news\.google\.com|whatsapp\.com\/channel|t\.me\/|youtube\.com\/(@|channel|c\/)|facebook\.com\/sharer|twitter\.com\/intent|play\.google\.com\/store|apps\.apple\.com|onelink\.to\/|doubleclick\.net|googlesyndication\.com|googleadservices\.com|adservice\.google\.|[?&]utm_medium=(?:banner|display|cpc|ad|sponsored)(?:&|$))/i;
 const PROMO_IMG_REGEX = /(google[-_ ]?news|follow[-_ ]?us|whatsapp[-_ ]?channel|subscribe[-_ ]?(now|btn|banner)|download[-_ ]?app|app[-_ ]?banner)/i;
 const AD_IMG_ALT_REGEX = /^(?:বিজ্ঞাপন|advertisement|ad\s*banner|sponsored(?:\s+content)?|স্পন্সরড|ads?)$/i;
@@ -2067,13 +1987,14 @@ export const extractArticleFromHtml = async (
     let fallbackBest: ScrapedArticleResult | null = null;
 
     for (const candidate of validCandidates) {
-        const leadImage = meta.leadImage || candidate.image || null;
-        const deduplicatedHtml = deduplicateImages(candidate.contentHtml, leadImage, sourceId);
+        const rawLeadImage = meta.leadImage || candidate.image || null;
         const articleTitle = expectedTitle || candidate.title || meta.title || null;
         const observations = shouldRecord ? createEmptyCleanerObservation() : null;
 
+        // Run semantic cleaning first so promo badges, ads, metadata, and title echoes
+        // are stripped before checking for duplicate hero/leading images.
         const cleanedHtml = cleanArticleDom(
-            postProcessContent(deduplicatedHtml, sourceId),
+            postProcessContent(candidate.contentHtml, sourceId),
             {
                 title: articleTitle,
                 learnedHashes: effectiveHashes,
@@ -2082,7 +2003,14 @@ export const extractArticleFromHtml = async (
             }
         );
 
-        const processedHtml = formatArticleHtmlForReadability(cleanedHtml);
+        const dedupResult = deduplicateArticleImages(cleanedHtml, rawLeadImage, {
+            sourceId,
+            articleUrl: effectiveUrl,
+            preferCleanBodyLead: true,
+        });
+        const leadImage = dedupResult.leadImage || rawLeadImage;
+
+        const processedHtml = formatArticleHtmlForReadability(dedupResult.html);
         const cleanText = stripTags(processedHtml) || candidate.content;
 
         if (isFooterOrBoilerplate(cleanText, { learnedHashes: effectiveHashes }) || cleanText.length < 100) {

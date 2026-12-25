@@ -23,6 +23,7 @@ import {
     createEmptyCleanerObservation,
     type LearnedCleanerProfile,
 } from '../utils/articleCleaner';
+import { deduplicateArticleImages } from '../utils/articleImageDedup';
 import {
     getLearnedCleanerProfile,
     recordCleanerObservations,
@@ -750,7 +751,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
 
 
 
-    const displayImage = fullImage || image || '/placeholder-news.jpg';
+    const rawHeroImage = fullImage || image || '';
     const displayContent = fullContent || content;
 
     const expectedReadMs = useMemo(() => {
@@ -774,6 +775,40 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
             userNoisePatterns: learnedProfile?.userNoisePatterns ?? null,
         });
 
+    const descriptionStyle = { fontSize: fontSize + 'px', lineHeight: 1.9 };
+    const safeInlineContentHtml = useMemo(() => {
+        if (!news.contentHtml || hasMultipleArticleBlocks(news.contentHtml)) return null;
+        const plain = news.contentHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        return isBodyRelevantToTitle(title, plain) ? news.contentHtml : null;
+    }, [news.contentHtml, title]);
+    const displayContentHtml = fullContentHtml || safeInlineContentHtml || null;
+    const articleBodyRef = useRef<HTMLDivElement>(null);
+
+    const articleProcessing = useMemo(() => {
+        const result = sanitizeArticleHtmlResult(displayContentHtml);
+        if (!result.ok || !result.html) {
+            return { result, preferredHeroImage: null as string | null };
+        }
+        const cleaned = cleanArticleDom(result.html, { title, learnedProfile });
+        const deduped = deduplicateArticleImages(cleaned, rawHeroImage || null, {
+            sourceId: effectiveSourceId,
+            articleUrl: link,
+            preferCleanBodyLead: true,
+        });
+        const formatted = formatArticleHtmlForReadability(deduped.html);
+        return {
+            result: { ...result, html: formatted },
+            preferredHeroImage: deduped.leadImage,
+        };
+    }, [displayContentHtml, title, learnedProfile, rawHeroImage, effectiveSourceId, link]);
+
+    const sanitizedMainResult = articleProcessing.result;
+    const displayImage = articleProcessing.preferredHeroImage || rawHeroImage || '/placeholder-news.jpg';
+    const fallbackHeroImage =
+        articleProcessing.preferredHeroImage && rawHeroImage && articleProcessing.preferredHeroImage !== rawHeroImage
+            ? rawHeroImage
+            : '/placeholder-news.jpg';
+
     // Prepare news object with full image & scraped content for ShareCard (memoized so ShareCard effects stay stable)
     const newsWithImage = useMemo(
         () => ({
@@ -784,23 +819,6 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         }),
         [news, displayImage, displayContent, fullContentHtml]
     );
-
-    const descriptionStyle = { fontSize: fontSize + 'px', lineHeight: 1.9 };
-    const safeInlineContentHtml = useMemo(() => {
-        if (!news.contentHtml || hasMultipleArticleBlocks(news.contentHtml)) return null;
-        const plain = news.contentHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-        return isBodyRelevantToTitle(title, plain) ? news.contentHtml : null;
-    }, [news.contentHtml, title]);
-    const displayContentHtml = fullContentHtml || safeInlineContentHtml || null;
-    const articleBodyRef = useRef<HTMLDivElement>(null);
-
-    const sanitizedMainResult = useMemo(() => {
-        const result = sanitizeArticleHtmlResult(displayContentHtml);
-        if (!result.ok || !result.html) return result;
-        const cleaned = cleanArticleDom(result.html, { title, learnedProfile });
-        const formatted = formatArticleHtmlForReadability(cleaned);
-        return { ...result, html: formatted };
-    }, [displayContentHtml, title, learnedProfile]);
 
     // Hide broken in-article images (and their enclosing <figure>/<figcaption>) if a remote photo fails to load
     useEffect(() => {
@@ -983,7 +1001,11 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                                 alt={title}
                                 onError={(e) => {
                                     const img = e.currentTarget;
-                                    if (img.src !== window.location.origin + '/placeholder-news.jpg') {
+                                    const fallbackAbs = new URL(fallbackHeroImage, window.location.origin).href;
+                                    const placeholderAbs = new URL('/placeholder-news.jpg', window.location.origin).href;
+                                    if (fallbackAbs !== placeholderAbs && img.src !== fallbackAbs) {
+                                        img.src = fallbackHeroImage;
+                                    } else if (img.src !== placeholderAbs) {
                                         img.src = '/placeholder-news.jpg';
                                     } else {
                                         img.style.display = 'none';

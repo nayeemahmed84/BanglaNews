@@ -129,6 +129,34 @@ describe('NewsModal HTML sanitization', () => {
         expect(container.textContent).not.toContain('প্রবাসী কর্মীর মরদেহ');
         expect(container.textContent).toContain('বিস্তারিত দেখতে ক্লিক করুন...');
     });
+
+    it('deduplicates a repeated leading body image against the hero image and promotes the clean RisingBD photo', () => {
+        const framedHero = 'https://cdn.risingbd.com/media/imgAll/2026December/SM/suvendu-2612251800.jpg';
+        const cleanLead = 'https://cdn.risingbd.com/media/imgAll/2026December/suvendu-2612251800.jpg';
+        const { container } = render(
+            <NewsModal
+                news={{
+                    ...baseNews,
+                    id: 'risingbd-dup-1',
+                    source: 'রাইজিংবিডি',
+                    sourceId: 'risingbd',
+                    title: 'শেখ হাসিনার দেশে ফেরা নিয়ে অবস্থান বদলালেন শুভেন্দু',
+                    image: framedHero,
+                    content: 'শেখ হাসিনার দেশে ফেরা নিয়ে অবস্থান বদলালেন পশ্চিমবঙ্গের বিরোধী দলনেতা শুভেন্দু অধিকারী।',
+                    contentHtml: `<figure><img src="${cleanLead}" alt="শুভেন্দু" /></figure><p>শেখ হাসিনার দেশে ফেরা নিয়ে অবস্থান বদলালেন পশ্চিমবঙ্গের বিরোধী দলনেতা শুভেন্দু অধিকারী।</p>`,
+                    revisions: [],
+                }}
+                onClose={() => {}}
+                isBookmarked={false}
+                onToggleBookmark={() => {}}
+            />
+        );
+
+        const heroImg = container.querySelector('.modal-image img') as HTMLImageElement | null;
+        expect(heroImg).not.toBeNull();
+        expect(heroImg?.getAttribute('src')).toBe(cleanLead);
+        expect(container.querySelectorAll('.modal-article-body img')).toHaveLength(0);
+    });
 });
 
 describe('NewsModal highlight right-click cleaner context menu', () => {
