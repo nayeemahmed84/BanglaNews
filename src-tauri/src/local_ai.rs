@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_http::reqwest;
 
 const MAX_LOCAL_RESPONSE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB safety cap
+const MAX_LOCAL_IMAGES: usize = 4;
+const MAX_IMAGE_BASE64_LEN: usize = 6 * 1024 * 1024; // 6 MiB per image cap
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +32,24 @@ pub struct LocalAiChatRequest {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub timeout_ms: Option<u64>,
+    /// Optional structured output format: `"json"` or a JSON schema object.
+    pub format: Option<Value>,
+    /// Optional base64-encoded images (raw base64 or data URI) for multimodal models like gemma3/gemma4.
+    pub images: Option<Vec<String>>,
+    /// Optional request identifier used to correlate streaming Tauri events.
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalAiStreamEvent {
+    pub request_id: String,
+    pub delta: String,
+    pub full_text: String,
+    pub done: bool,
+    pub model: String,
+    pub provider: String,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,32 +299,133 @@ pub async fn local_ai_probe(endpoint: Option<String>) -> Result<LocalAiProbeResu
     })
 }
 
-#[tauri::command]
-pub async fn local_ai_chat(request: LocalAiChatRequest) -> Result<LocalAiChatResponse, String> {
-    let endpoint = validate_loopback_endpoint(&request.endpoint)?;
-    let client = build_client(request.timeout_ms.unwrap_or(45_000))?;
-    let temperature = request.temperature.unwrap_or(0.25).clamp(0.0, 1.5);
-    let max_tokens = request.max_tokens.unwrap_or(600).clamp(32, 4096);
+fn strip_data_uri_prefix(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        if let Some((meta, data)) = rest.split_once(";base64,") {
+            let mime = if meta.is_empty() { "image/jpeg" } else { meta };
+            return (mime.to_string(), data.trim().to_string());
+        }
+    }
+    ("image/jpeg".to_string(), trimmed.to_string())
+}
 
+fn sanitize_images(raw: &Option<Vec<String>>) -> Result<Vec<(String, String)>, String> {
+    let Some(list) = raw else {
+        return Ok(vec![]);
+    };
+    if list.len() > MAX_LOCAL_IMAGES {
+        return Err(format!("Too many images (max {MAX_LOCAL_IMAGES})"));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let (mime, b64) = strip_data_uri_prefix(item);
+        if b64.is_empty() {
+            continue;
+        }
+        if b64.len() > MAX_IMAGE_BASE64_LEN {
+            return Err("Image payload exceeds 6 MiB base64 limit".to_string());
+        }
+        if !mime.starts_with("image/") {
+            return Err(format!("Unsupported image MIME type: {mime}"));
+        }
+        out.push((mime, b64));
+    }
+    Ok(out)
+}
+
+fn build_ollama_chat_body(
+    request: &LocalAiChatRequest,
+    temperature: f32,
+    max_tokens: u32,
+    stream: bool,
+    images: &[(String, String)],
+) -> Value {
     let mut messages = Vec::new();
     if let Some(sys) = &request.system_prompt {
         if !sys.trim().is_empty() {
             messages.push(json!({ "role": "system", "content": sys }));
         }
     }
-    messages.push(json!({ "role": "user", "content": request.prompt }));
+    let mut user_msg = json!({ "role": "user", "content": request.prompt });
+    if !images.is_empty() {
+        let raw_b64: Vec<&str> = images.iter().map(|(_, b)| b.as_str()).collect();
+        user_msg["images"] = json!(raw_b64);
+    }
+    messages.push(user_msg);
+
+    let mut body = json!({
+        "model": request.model,
+        "messages": messages,
+        "stream": stream,
+        "options": {
+            "temperature": temperature,
+            "num_predict": max_tokens
+        }
+    });
+    if let Some(fmt) = &request.format {
+        body["format"] = fmt.clone();
+    }
+    body
+}
+
+fn build_openai_chat_body(
+    request: &LocalAiChatRequest,
+    temperature: f32,
+    max_tokens: u32,
+    stream: bool,
+    images: &[(String, String)],
+) -> Value {
+    let mut messages = Vec::new();
+    if let Some(sys) = &request.system_prompt {
+        if !sys.trim().is_empty() {
+            messages.push(json!({ "role": "system", "content": sys }));
+        }
+    }
+    if images.is_empty() {
+        messages.push(json!({ "role": "user", "content": request.prompt }));
+    } else {
+        let mut parts = vec![json!({ "type": "text", "text": request.prompt })];
+        for (mime, b64) in images {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{mime};base64,{b64}") }
+            }));
+        }
+        messages.push(json!({ "role": "user", "content": parts }));
+    }
+
+    let mut body = json!({
+        "model": request.model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": stream
+    });
+    if let Some(fmt) = &request.format {
+        if fmt.as_str() == Some("json") {
+            body["response_format"] = json!({ "type": "json_object" });
+        } else if fmt.is_object() {
+            body["response_format"] = json!({
+                "type": "json_schema",
+                "json_schema": { "name": "structured_output", "schema": fmt }
+            });
+        }
+    }
+    body
+}
+
+#[tauri::command]
+pub async fn local_ai_chat(request: LocalAiChatRequest) -> Result<LocalAiChatResponse, String> {
+    let endpoint = validate_loopback_endpoint(&request.endpoint)?;
+    let images = sanitize_images(&request.images)?;
+    let client = build_client(request.timeout_ms.unwrap_or(45_000))?;
+    let temperature = request.temperature.unwrap_or(0.25).clamp(0.0, 1.5);
+    let max_tokens = request.max_tokens.unwrap_or(600).clamp(32, 4096);
 
     if request.provider == "ollama" {
         let url = format!("{endpoint}/api/chat");
-        let body = json!({
-            "model": request.model,
-            "messages": messages,
-            "stream": false,
-            "options": {
-                "temperature": temperature,
-                "num_predict": max_tokens
-            }
-        });
+        let body = build_ollama_chat_body(&request, temperature, max_tokens, false, &images);
         let resp = client
             .post(&url)
             .header("Content-Type", "application/json")
@@ -344,13 +466,7 @@ pub async fn local_ai_chat(request: LocalAiChatRequest) -> Result<LocalAiChatRes
 
     // OpenAI-compatible (/v1/chat/completions)
     let url = format!("{endpoint}/v1/chat/completions");
-    let body = json!({
-        "model": request.model,
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "stream": false
-    });
+    let body = build_openai_chat_body(&request, temperature, max_tokens, false, &images);
     let resp = client
         .post(&url)
         .header("Content-Type", "application/json")
@@ -385,6 +501,154 @@ pub async fn local_ai_chat(request: LocalAiChatRequest) -> Result<LocalAiChatRes
         text,
         model: request.model,
         provider: "openai-compatible".to_string(),
+    })
+}
+
+/// Streams tokens from a local Ollama (NDJSON) or OpenAI-compatible (SSE) server and emits
+/// `local-ai-stream` events to the frontend so Ask/Translate/RAG feel instantaneous.
+#[tauri::command]
+pub async fn local_ai_chat_stream(
+    app: AppHandle,
+    request: LocalAiChatRequest,
+) -> Result<LocalAiChatResponse, String> {
+    let endpoint = validate_loopback_endpoint(&request.endpoint)?;
+    let images = sanitize_images(&request.images)?;
+    let request_id = request
+        .request_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let client = build_client(request.timeout_ms.unwrap_or(60_000))?;
+    let temperature = request.temperature.unwrap_or(0.25).clamp(0.0, 1.5);
+    let max_tokens = request.max_tokens.unwrap_or(600).clamp(32, 4096);
+    let is_ollama = request.provider == "ollama";
+    let provider_label = if is_ollama { "ollama" } else { "openai-compatible" };
+
+    let (url, body) = if is_ollama {
+        (
+            format!("{endpoint}/api/chat"),
+            build_ollama_chat_body(&request, temperature, max_tokens, true, &images),
+        )
+    } else {
+        (
+            format!("{endpoint}/v1/chat/completions"),
+            build_openai_chat_body(&request, temperature, max_tokens, true, &images),
+        )
+    };
+
+    let mut resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .map_err(|e| format!("Local stream request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        let err_msg = format!("Local stream HTTP {}", resp.status());
+        let _ = app.emit(
+            "local-ai-stream",
+            LocalAiStreamEvent {
+                request_id,
+                delta: String::new(),
+                full_text: String::new(),
+                done: true,
+                model: request.model,
+                provider: provider_label.to_string(),
+                error: Some(err_msg.clone()),
+            },
+        );
+        return Err(err_msg);
+    }
+
+    let mut buffer = String::new();
+    let mut full_text = String::new();
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Stream read error: {e}"))?
+    {
+        if full_text.len() > MAX_LOCAL_RESPONSE_BYTES {
+            break;
+        }
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(nl_idx) = buffer.find('\n') {
+            let line = buffer[..nl_idx].trim().to_string();
+            buffer.drain(..=nl_idx);
+            if line.is_empty() {
+                continue;
+            }
+
+            let json_str = if is_ollama {
+                line.as_str()
+            } else if let Some(data) = line.strip_prefix("data:") {
+                let trimmed = data.trim();
+                if trimmed == "[DONE]" {
+                    continue;
+                }
+                trimmed
+            } else {
+                continue;
+            };
+
+            if let Ok(val) = serde_json::from_str::<Value>(json_str) {
+                let delta = if is_ollama {
+                    val.pointer("/message/content")
+                        .or_else(|| val.get("response"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                } else {
+                    val.pointer("/choices/0/delta/content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                };
+                if !delta.is_empty() {
+                    full_text.push_str(delta);
+                    let _ = app.emit(
+                        "local-ai-stream",
+                        LocalAiStreamEvent {
+                            request_id: request_id.clone(),
+                            delta: delta.to_string(),
+                            full_text: full_text.clone(),
+                            done: false,
+                            model: request.model.clone(),
+                            provider: provider_label.to_string(),
+                            error: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let final_text = full_text.trim().to_string();
+    let _ = app.emit(
+        "local-ai-stream",
+        LocalAiStreamEvent {
+            request_id,
+            delta: String::new(),
+            full_text: final_text.clone(),
+            done: true,
+            model: request.model.clone(),
+            provider: provider_label.to_string(),
+            error: if final_text.is_empty() {
+                Some("Local server returned an empty stream".to_string())
+            } else {
+                None
+            },
+        },
+    );
+
+    if final_text.is_empty() {
+        return Err("Local server returned an empty stream".to_string());
+    }
+
+    Ok(LocalAiChatResponse {
+        text: final_text,
+        model: request.model,
+        provider: provider_label.to_string(),
     })
 }
 
@@ -531,5 +795,47 @@ mod tests {
             pick_best(&embeds, score_multilingual_embed_model).as_deref(),
             Some("bge-m3:latest")
         );
+    }
+
+    #[test]
+    fn builds_structured_json_and_multimodal_payloads() {
+        let req = LocalAiChatRequest {
+            endpoint: "http://127.0.0.1:11434".to_string(),
+            provider: "ollama".to_string(),
+            model: "gemma3:4b".to_string(),
+            system_prompt: Some("Return JSON".to_string()),
+            prompt: "Describe".to_string(),
+            max_tokens: Some(200),
+            temperature: Some(0.1),
+            timeout_ms: None,
+            format: Some(json!("json")),
+            images: Some(vec!["data:image/png;base64,iVBORw0KGgo=".to_string()]),
+            request_id: Some("req-1".to_string()),
+        };
+        let imgs = sanitize_images(&req.images).unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].0, "image/png");
+        assert_eq!(imgs[0].1, "iVBORw0KGgo=");
+
+        let ollama_body = build_ollama_chat_body(&req, 0.1, 200, true, &imgs);
+        assert_eq!(ollama_body["format"], "json");
+        assert_eq!(ollama_body["stream"], true);
+        assert_eq!(ollama_body["messages"][1]["images"][0], "iVBORw0KGgo=");
+
+        let openai_body = build_openai_chat_body(&req, 0.1, 200, false, &imgs);
+        assert_eq!(openai_body["response_format"]["type"], "json_object");
+        assert_eq!(
+            openai_body["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+    }
+
+    #[test]
+    fn rejects_excessive_or_non_image_payloads() {
+        let too_many = Some(vec!["abc".to_string(); MAX_LOCAL_IMAGES + 1]);
+        assert!(sanitize_images(&too_many).is_err());
+
+        let bad_mime = Some(vec!["data:text/html;base64,PHNjcmlwdD4=".to_string()]);
+        assert!(sanitize_images(&bad_mime).is_err());
     }
 }

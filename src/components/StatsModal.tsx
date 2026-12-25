@@ -1,26 +1,45 @@
-import { useMemo, useRef, useState } from 'react';
-import { X, BookOpen, Award, Zap, PieChart as PieIcon, AlertTriangle, RotateCcw } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { X, BookOpen, Award, Zap, PieChart as PieIcon, AlertTriangle, RotateCcw, Sparkles } from 'lucide-react';
 import { computeReadingStats, createEmptyHistory } from '../services/readingHistory';
+import {
+    generateWeeklyReadingInsights,
+    type WeeklyReadingInsightsPayload,
+} from '../services/localAi/intelligenceFeatures';
 import { useModalFocusTrap } from '../utils/useModalFocusTrap';
-import type { ReadingHistory } from '../types';
+import type { NewsArticle, ReadingHistory } from '../types';
 import './StatsModal.css';
 
 interface StatsModalProps {
     isOpen: boolean;
     onClose: () => void;
     readingHistory?: ReadingHistory | null;
+    allNews?: NewsArticle[];
     historyCorrupted?: boolean;
     onRecoverHistory?: () => void;
 }
 
-const StatsModal = ({ isOpen, onClose, readingHistory, historyCorrupted = false, onRecoverHistory }: StatsModalProps) => {
+const StatsModal = ({ isOpen, onClose, readingHistory, allNews = [], historyCorrupted = false, onRecoverHistory }: StatsModalProps) => {
     const modalRef = useRef<HTMLDivElement>(null);
     useModalFocusTrap(isOpen, modalRef, onClose);
+    const [insights, setInsights] = useState<WeeklyReadingInsightsPayload | null>(null);
 
     const stats = useMemo(
         () => computeReadingStats(readingHistory || createEmptyHistory()),
         [readingHistory]
     );
+
+    useEffect(() => {
+        if (!isOpen) return;
+        let cancelled = false;
+        void generateWeeklyReadingInsights(readingHistory, allNews)
+            .then((res) => {
+                if (!cancelled) setInsights(res);
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+        };
+    }, [isOpen, readingHistory, allNews]);
 
     if (!isOpen) return null;
 
@@ -82,6 +101,29 @@ const StatsModal = ({ isOpen, onClose, readingHistory, historyCorrupted = false,
                     <h3>পড়ার ধারাবাহিকতা (গত ১২ সপ্তাহ)</h3>
                     <ReadingHeatmap activity={stats.activityLog} />
                 </div>
+
+                {insights && (
+                    <div className="heatmap-section" role="region" aria-label="সাপ্তাহিক AI পাঠ-বিশ্লেষণ">
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                            <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 6, margin: 0 }}>
+                                <Sparkles size={16} /> সাপ্তাহিক AI পাঠ-বিশ্লেষণ
+                            </h3>
+                            <span style={{ fontSize: '0.75rem', opacity: 0.7 }}>{insights.provider}</span>
+                        </div>
+                        <p style={{ margin: '0 0 10px', fontSize: '0.9rem', lineHeight: 1.55 }}>{insights.reflection}</p>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, fontSize: '0.8rem' }}>
+                            <span>বৈচিত্র্য স্কোর: <strong>{insights.sourceDiversityScore}%</strong></span>
+                            <span>• ইতিবাচক: <strong>{insights.moodBreakdown.uplifting}</strong></span>
+                            <span>• তথ্যমূলক: <strong>{insights.moodBreakdown.informative}</strong></span>
+                            <span>• উদ্বেগজনক: <strong>{insights.moodBreakdown.distressing}</strong></span>
+                        </div>
+                        {insights.blindSpots.length > 0 && (
+                            <p style={{ margin: '8px 0 0', fontSize: '0.8rem', opacity: 0.85 }}>
+                                মিস হওয়া বিভাগসমূহ (Blind spots): <strong>{insights.blindSpots.join(', ')}</strong>
+                            </p>
+                        )}
+                    </div>
+                )}
 
                 {/* Chart Section */}
                 <div className="chart-section">

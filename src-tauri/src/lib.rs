@@ -68,6 +68,7 @@ pub fn run() {
             webview_scraper::verify_and_scrape_html,
             local_ai::local_ai_probe,
             local_ai::local_ai_chat,
+            local_ai::local_ai_chat_stream,
             local_ai::local_ai_embed,
         ])
         .run(tauri::generate_context!())

@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { clusterArticles } from '../utils/storyClustering';
+import {
+  ensureArticleEmbeddings,
+  findNearDuplicatePairs,
+  getCachedVectorSnapshot,
+} from '../services/localAi/embeddingEngine';
 import type { NewsCluster } from '../components/StoryCluster';
 import type { NewsArticle } from '../types';
 import type { ClusteringWorkerResponse } from '../workers/clusteringWorker';
@@ -54,6 +59,26 @@ export function useClusteredNews(
   const requestIdRef = useRef(0);
 
   const [workerClusters, setWorkerClusters] = useState<FeedEntry[] | null>(null);
+  const [embeddingVersion, setEmbeddingVersion] = useState(0);
+  const externalVectorsRef = useRef<Map<string, Float32Array> | null>(null);
+
+  // Lazily warm SQLite / Ollama / ONNX embeddings so clustering upgrades transparently once ready
+  useEffect(() => {
+    if (!shouldCluster || filteredNews.length === 0) return;
+    let cancelled = false;
+    void ensureArticleEmbeddings(filteredNews.slice(0, 250), { persist: true, maxCompute: 120 })
+      .then(({ vectors }) => {
+        if (cancelled || vectors.size === 0) return;
+        externalVectorsRef.current = vectors;
+        setEmbeddingVersion((v) => v + 1);
+      })
+      .catch(() => {
+        // Built-in semantic fallback remains active
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldCluster, filteredNews]);
 
   useEffect(() => {
     return () => {
@@ -98,17 +123,24 @@ export function useClusteredNews(
       }
     };
 
+    const snapshot = externalVectorsRef.current ?? getCachedVectorSnapshot().vectors;
+    const serializedVectors: Record<string, number[]> | undefined =
+      snapshot.size > 0
+        ? Object.fromEntries(Array.from(snapshot.entries()).map(([k, v]) => [k, Array.from(v)]))
+        : undefined;
+
     worker.addEventListener('message', handleMessage);
     worker.addEventListener('error', handleError);
-    worker.postMessage({ id: reqId, articles: filteredNews });
+    worker.postMessage({ id: reqId, articles: filteredNews, externalVectors: serializedVectors });
 
     return () => {
       worker.removeEventListener('message', handleMessage);
       worker.removeEventListener('error', handleError);
     };
-  }, [canUseWorker, filteredNews]);
+  }, [canUseWorker, filteredNews, embeddingVersion]);
 
   return useMemo<FeedEntry[]>(() => {
+    const extVectors = externalVectorsRef.current ?? undefined;
     let result: FeedEntry[];
     if (!shouldCluster) {
       result = filteredNews.map((n) => ({
@@ -121,8 +153,32 @@ export function useClusteredNews(
     } else if (canUseWorker && workerClusters !== null) {
       result = workerClusters;
     } else {
-      result = clusterArticles(filteredNews) as FeedEntry[];
+      result = clusterArticles(filteredNews, { externalVectors: extVectors }) as FeedEntry[];
     }
+
+    // Detect syndicated near-duplicate reposts across remaining primary items
+    if (shouldCluster && result.length > 1) {
+      const primaries = result.map((entry) => entry.primary);
+      const dupPairs = findNearDuplicatePairs(primaries, extVectors, 0.92);
+      if (dupPairs.length > 0) {
+        const dupMap = new Map(dupPairs.map((p) => [p.duplicateId, p]));
+        result = result.map((entry) => {
+          const hit = dupMap.get(entry.primary.id);
+          return hit
+            ? {
+                ...entry,
+                primary: {
+                  ...entry.primary,
+                  isNearDuplicate: true,
+                  nearDuplicateSimilarity: hit.similarity,
+                  nearDuplicateOf: hit.primaryId,
+                },
+              }
+            : entry;
+        });
+      }
+    }
+
     return enrichCoverageMetadata(result, showSourceReliability);
-  }, [canUseWorker, filteredNews, shouldCluster, showSourceReliability, workerClusters]);
+  }, [canUseWorker, filteredNews, shouldCluster, showSourceReliability, workerClusters, embeddingVersion]);
 }

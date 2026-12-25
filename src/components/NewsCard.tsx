@@ -10,6 +10,7 @@ import {
     type LocalAiConfig,
 } from '../services/localAi/config';
 import { summarizeWholeArticleLocally } from '../services/localAi/aiFeatures';
+import { rewriteClickbaitHeadline } from '../services/localAi/intelligenceFeatures';
 import { getArticleById } from '../services/database/repositories/articlesRepository';
 import {
     getCachedFullArticleSummary,
@@ -40,6 +41,8 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
     const [fullSummary, setFullSummary] = useState(() => getCachedFullArticleSummary(articleKey));
     const [backfilledDate, setBackfilledDate] = useState<string | null>(null);
     const [aiConfig, setAiConfig] = useState<LocalAiConfig>(() => getCachedLocalAiConfig());
+    const [rewrittenTitle, setRewrittenTitle] = useState<string | null>(null);
+    const [rewritingTitle, setRewritingTitle] = useState(false);
     const cardRef = useRef<HTMLElement>(null);
     const readTime = estimateReadingTime(content || title);
     const intelligence = useMemo(
@@ -235,6 +238,24 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
         }
     };
 
+    const handleDeClickbait = async (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
+        if (rewritingTitle) return;
+        if (rewrittenTitle) {
+            setRewrittenTitle(null);
+            return;
+        }
+        setRewritingTitle(true);
+        try {
+            const res = await rewriteClickbaitHeadline(news);
+            if (res.isRewritten && res.factualHeadline) {
+                setRewrittenTitle(res.factualHeadline);
+            }
+        } finally {
+            setRewritingTitle(false);
+        }
+    };
+
     const coverageCount = news.coverageCount ?? 0;
 
     return (
@@ -356,21 +377,35 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
                             </span>
                         </>
                     )}
-                    {showAiBadges && intelligence.isClickbait && (
+                    {showAiBadges && news.isNearDuplicate && (
                         <>
                             <span className="dot">•</span>
                             <span
+                                className="reliability-badge"
+                                title={`অন্য উৎসের অনুরূপ প্রতিবেদন (${Math.round((news.nearDuplicateSimilarity ?? 0.92) * 100)}% মিল)`}
+                            >
+                                অনুরূপ কপি
+                            </span>
+                        </>
+                    )}
+                    {showAiBadges && intelligence.isClickbait && (
+                        <>
+                            <span className="dot">•</span>
+                            <button
+                                type="button"
                                 className="reliability-badge clickbait-flag"
-                                title={`ক্লিকবেট ইঙ্গিত: ${intelligence.clickbaitReasons.join(', ')}`}
+                                onClick={handleDeClickbait}
+                                title={`ক্লিকবেট ইঙ্গিত: ${intelligence.clickbaitReasons.join(', ')} — ক্লিক করে সহজ শিরোনাম দেখুন`}
+                                style={{ border: 'none', cursor: 'pointer' }}
                             >
                                 <AlertTriangle size={11} />
-                                ক্লিকবেট
-                            </span>
+                                {rewritingTitle ? 'সাজানো হচ্ছে...' : rewrittenTitle ? 'মূল শিরোনাম' : 'ক্লিকবেট · সহজ করুন'}
+                            </button>
                         </>
                     )}
                 </div>
 
-                <h3 className="card-title">{title}</h3>
+                <h3 className="card-title">{rewrittenTitle || title}</h3>
                 {displaySummary && (
                     <p
                         className={`card-summary ${isWholeArticleSummary ? 'card-summary--ai' : ''}`}

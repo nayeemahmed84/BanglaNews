@@ -27,6 +27,9 @@ export interface NewsArticle {
   coverageCount?: number;
   coverageSources?: string[];
   showCoverageBadge?: boolean;
+  isNearDuplicate?: boolean;
+  nearDuplicateSimilarity?: number;
+  nearDuplicateOf?: string;
   revisions?: ArticleRevision[];
   contentHtml?: string;
   fetchedAt?: number;

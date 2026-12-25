@@ -1,9 +1,19 @@
 import React, { useState, useEffect, useMemo, useRef, lazy } from 'react';
-import { X, ExternalLink, Clock, Link2, Check, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff, ShieldCheck, Copy, Eraser, Globe, Undo2, Sparkles, Send } from 'lucide-react';
+import { X, ExternalLink, Clock, Link2, Check, Loader, Image, Plus, Minus, Bookmark, ChevronLeft, ChevronRight, History, RotateCcw, Wifi, WifiOff, ShieldCheck, Copy, Eraser, Globe, Undo2, Sparkles, Send, Languages, ListChecks, BookOpen, GitBranch } from 'lucide-react';
 import {
     askArticleQuestion,
+    translateArticleLocally,
     type ArticleQaResponse,
+    type TranslatedArticlePayload,
 } from '../services/localAi/aiFeatures';
+import {
+    buildStorylineTimeline,
+    explainArticleBackground,
+    extractArticleKeyFacts,
+    type ArticleKeyFactsPayload,
+    type BackgroundContextPayload,
+    type StorylineTimelinePayload,
+} from '../services/localAi/intelligenceFeatures';
 import { scrapeArticle, scrapeArticleWithVerification, cleanArticleDom, isFooterOrBoilerplate, isBodyRelevantToTitle, hasMultipleArticleBlocks } from '../services/articleScraper';
 import { wasHostChallengeDetected } from '../services/scraperHttp';
 import { isTauriDesktop } from '../services/webviewScraper';
@@ -109,7 +119,21 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
     const [qaInput, setQaInput] = useState('');
     const [qaExcerpt, setQaExcerpt] = useState<string | null>(null);
     const [qaLoading, setQaLoading] = useState(false);
+    const [qaStreamText, setQaStreamText] = useState('');
     const [qaHistory, setQaHistory] = useState<Array<{ question: string; response: ArticleQaResponse }>>([]);
+    const [translation, setTranslation] = useState<TranslatedArticlePayload | null>(null);
+    const [translationError, setTranslationError] = useState<string | null>(null);
+    const [translationLoading, setTranslationLoading] = useState(false);
+    const [showTranslated, setShowTranslated] = useState(false);
+    const [keyFacts, setKeyFacts] = useState<ArticleKeyFactsPayload | null>(null);
+    const [keyFactsLoading, setKeyFactsLoading] = useState(false);
+    const [showKeyFacts, setShowKeyFacts] = useState(false);
+    const [backgroundCtx, setBackgroundCtx] = useState<BackgroundContextPayload | null>(null);
+    const [backgroundLoading, setBackgroundLoading] = useState(false);
+    const [showBackground, setShowBackground] = useState(false);
+    const [storyline, setStoryline] = useState<StorylineTimelinePayload | null>(null);
+    const [storylineLoading, setStorylineLoading] = useState(false);
+    const [showStoryline, setShowStoryline] = useState(false);
     const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const [contextMenu, setContextMenu] = useState<{
         x: number;
@@ -129,7 +153,17 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         setShowAiQa(false);
         setQaInput('');
         setQaExcerpt(null);
+        setQaStreamText('');
         setQaHistory([]);
+        setTranslation(null);
+        setTranslationError(null);
+        setShowTranslated(false);
+        setKeyFacts(null);
+        setShowKeyFacts(false);
+        setBackgroundCtx(null);
+        setShowBackground(false);
+        setStoryline(null);
+        setShowStoryline(false);
         let cancelled = false;
         const checkStatus = async () => {
             if (news.id) {
@@ -810,19 +844,94 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
         if (!q || qaLoading) return;
         setShowAiQa(true);
         setQaLoading(true);
+        setQaStreamText('');
         const excerptToUse = excerptOverride ?? qaExcerpt ?? undefined;
         try {
             const bodySource = fullContent || news.content || news.shortContent || news.summary || '';
             const response = await askArticleQuestion(
                 { id: news.id || news.link, title: news.title || '', content: bodySource, source: news.source },
                 q,
-                excerptToUse
+                excerptToUse,
+                { onToken: (_delta, full) => setQaStreamText(full) }
             );
             setQaHistory((prev) => [...prev, { question: q, response }]);
             setQaInput('');
             setQaExcerpt(null);
+            setQaStreamText('');
         } finally {
             setQaLoading(false);
+        }
+    };
+
+    const handleToggleTranslate = async () => {
+        if (showTranslated) {
+            setShowTranslated(false);
+            return;
+        }
+        setShowTranslated(true);
+        if (translation || translationLoading) return;
+        setTranslationLoading(true);
+        setTranslationError(null);
+        try {
+            const bodySource = fullContent || news.content || news.shortContent || news.summary || '';
+            const res = await translateArticleLocally(news.id || news.link, news.title || '', bodySource);
+            if ('error' in res) {
+                setTranslationError(res.error);
+            } else {
+                setTranslation(res);
+            }
+        } finally {
+            setTranslationLoading(false);
+        }
+    };
+
+    const handleToggleKeyFacts = async () => {
+        if (showKeyFacts) {
+            setShowKeyFacts(false);
+            return;
+        }
+        setShowKeyFacts(true);
+        if (keyFacts || keyFactsLoading) return;
+        setKeyFactsLoading(true);
+        try {
+            const bodySource = fullContent || news.content || news.shortContent || news.summary || '';
+            const res = await extractArticleKeyFacts({ ...news, content: bodySource });
+            setKeyFacts(res);
+        } finally {
+            setKeyFactsLoading(false);
+        }
+    };
+
+    const handleToggleBackground = async () => {
+        if (showBackground) {
+            setShowBackground(false);
+            return;
+        }
+        setShowBackground(true);
+        if (backgroundCtx || backgroundLoading) return;
+        setBackgroundLoading(true);
+        try {
+            const bodySource = fullContent || news.content || news.shortContent || news.summary || '';
+            const res = await explainArticleBackground({ ...news, content: bodySource });
+            setBackgroundCtx(res);
+        } finally {
+            setBackgroundLoading(false);
+        }
+    };
+
+    const handleToggleStoryline = async () => {
+        if (showStoryline) {
+            setShowStoryline(false);
+            return;
+        }
+        setShowStoryline(true);
+        if (storyline || storylineLoading) return;
+        setStorylineLoading(true);
+        try {
+            const res = await buildStorylineTimeline(news, allNews || []);
+            setStoryline(res);
+        } finally {
+            setStorylineLoading(false);
         }
     };
 
@@ -1062,6 +1171,115 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                             </div>
                         )}
 
+                        {showTranslated && (
+                            <section className="modal-ai-qa-panel fade-in" aria-label="লোকাল অনুবাদ">
+                                <div className="modal-ai-qa-head">
+                                    <span className="modal-ai-qa-title">
+                                        <Languages size={15} />
+                                        অনুবাদ {translation?.provider ? `(${translation.provider})` : ''}
+                                    </span>
+                                    <button type="button" className="modal-ai-notice-close" onClick={() => setShowTranslated(false)} aria-label="অনুবাদ বন্ধ করুন">
+                                        <X size={15} />
+                                    </button>
+                                </div>
+                                {translationLoading ? (
+                                    <p style={{ margin: 0, fontSize: '0.9rem' }}>অনুবাদ তৈরি হচ্ছে...</p>
+                                ) : translationError ? (
+                                    <p role="alert" style={{ margin: 0, fontSize: '0.88rem' }}>{translationError}</p>
+                                ) : translation ? (
+                                    <div style={{ fontSize: `${fontSize}px`, lineHeight: 1.7 }}>
+                                        <h3 style={{ margin: '0 0 10px' }}>{translation.translatedTitle}</h3>
+                                        {translation.translatedParagraphs.map((p, idx) => (
+                                            <p key={idx} style={{ margin: '0 0 10px' }}>{p}</p>
+                                        ))}
+                                    </div>
+                                ) : null}
+                            </section>
+                        )}
+
+                        {showKeyFacts && (
+                            <section className="modal-ai-qa-panel fade-in" aria-label="মূল তথ্য ও সংখ্যা">
+                                <div className="modal-ai-qa-head">
+                                    <span className="modal-ai-qa-title">
+                                        <ListChecks size={15} />
+                                        মূল তথ্য ও পরিসংখ্যান {keyFacts?.provider ? `(${keyFacts.provider})` : ''}
+                                    </span>
+                                    <button type="button" className="modal-ai-notice-close" onClick={() => setShowKeyFacts(false)} aria-label="মূল তথ্য বন্ধ করুন">
+                                        <X size={15} />
+                                    </button>
+                                </div>
+                                {keyFactsLoading ? (
+                                    <p style={{ margin: 0, fontSize: '0.9rem' }}>মূল তথ্য বের করা হচ্ছে...</p>
+                                ) : keyFacts ? (
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: '0.88rem' }}>
+                                        {keyFacts.what && <p style={{ margin: 0 }}><strong>মূল ঘটনা:</strong> {keyFacts.what}</p>}
+                                        {keyFacts.who.length > 0 && <p style={{ margin: 0 }}><strong>সংশ্লিষ্ট:</strong> {keyFacts.who.join(', ')}</p>}
+                                        {keyFacts.where.length > 0 && <p style={{ margin: 0 }}><strong>স্থান:</strong> {keyFacts.where.join(', ')}</p>}
+                                        {keyFacts.when && <p style={{ margin: 0 }}><strong>সময়:</strong> {keyFacts.when}</p>}
+                                        {keyFacts.numbers.length > 0 && <p style={{ margin: 0 }}><strong>সংখ্যা/পরিসংখ্যান:</strong> {keyFacts.numbers.join(' · ')}</p>}
+                                        {keyFacts.pullQuote && <blockquote style={{ margin: '4px 0', paddingLeft: 10, borderLeft: '3px solid var(--primary)', fontStyle: 'italic' }}>“{keyFacts.pullQuote}”</blockquote>}
+                                        {keyFacts.factVsOpinion && <p style={{ margin: 0, opacity: 0.85 }}><strong>ধরন:</strong> {keyFacts.factVsOpinion}</p>}
+                                    </div>
+                                ) : null}
+                            </section>
+                        )}
+
+                        {showBackground && (
+                            <section className="modal-ai-qa-panel fade-in" aria-label="প্রেক্ষাপট ও শব্দকোষ">
+                                <div className="modal-ai-qa-head">
+                                    <span className="modal-ai-qa-title">
+                                        <BookOpen size={15} />
+                                        প্রেক্ষাপট ও শব্দকোষ {backgroundCtx?.provider ? `(${backgroundCtx.provider})` : ''}
+                                    </span>
+                                    <button type="button" className="modal-ai-notice-close" onClick={() => setShowBackground(false)} aria-label="প্রেক্ষাপট বন্ধ করুন">
+                                        <X size={15} />
+                                    </button>
+                                </div>
+                                {backgroundLoading ? (
+                                    <p style={{ margin: 0, fontSize: '0.9rem' }}>আর্কাইভ থেকে প্রেক্ষাপট খোঁজা হচ্ছে...</p>
+                                ) : backgroundCtx ? (
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: '0.88rem' }}>
+                                        <p style={{ margin: 0 }}>{backgroundCtx.background}</p>
+                                        {backgroundCtx.glossary.length > 0 && (
+                                            <ul style={{ margin: 0, paddingLeft: 18 }}>
+                                                {backgroundCtx.glossary.map((g, i) => (
+                                                    <li key={i}><strong>{g.term}:</strong> {g.explanation}</li>
+                                                ))}
+                                            </ul>
+                                        )}
+                                    </div>
+                                ) : null}
+                            </section>
+                        )}
+
+                        {showStoryline && (
+                            <section className="modal-ai-qa-panel fade-in" aria-label="ঘটনার ধারাবাহিকতা">
+                                <div className="modal-ai-qa-head">
+                                    <span className="modal-ai-qa-title">
+                                        <GitBranch size={15} />
+                                        নতুন কী যুক্ত হয়েছে {storyline?.provider ? `(${storyline.provider})` : ''}
+                                    </span>
+                                    <button type="button" className="modal-ai-notice-close" onClick={() => setShowStoryline(false)} aria-label="ধারাবাহিকতা বন্ধ করুন">
+                                        <X size={15} />
+                                    </button>
+                                </div>
+                                {storylineLoading ? (
+                                    <p style={{ margin: 0, fontSize: '0.9rem' }}>ঘটনার ধারাবাহিকতা তৈরি হচ্ছে...</p>
+                                ) : storyline ? (
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: '0.88rem' }}>
+                                        <p style={{ margin: 0 }}>{storyline.deltaSummary}</p>
+                                        {storyline.events.length > 1 && (
+                                            <ul style={{ margin: 0, paddingLeft: 18 }}>
+                                                {storyline.events.map((ev, i) => (
+                                                    <li key={`${ev.articleId}-${i}`}><strong>{ev.dateLabel} ({ev.source}):</strong> {ev.title}</li>
+                                                ))}
+                                            </ul>
+                                        )}
+                                    </div>
+                                ) : null}
+                            </section>
+                        )}
+
                         {showAiQa && (
                             <section className="modal-ai-qa-panel fade-in" aria-label="AI প্রশ্নোত্তর">
                                 <div className="modal-ai-qa-head">
@@ -1102,7 +1320,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                                     </div>
                                 )}
 
-                                {qaHistory.length > 0 && (
+                                {(qaHistory.length > 0 || (qaLoading && qaStreamText)) && (
                                     <div className="modal-ai-qa-messages">
                                         {qaHistory.map((item, idx) => (
                                             <div key={idx} className="modal-ai-qa-entry">
@@ -1113,6 +1331,13 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                                                 </div>
                                             </div>
                                         ))}
+                                        {qaLoading && qaStreamText && (
+                                            <div className="modal-ai-qa-entry">
+                                                <div className="modal-ai-qa-a">
+                                                    <p>{qaStreamText}</p>
+                                                </div>
+                                            </div>
+                                        )}
                                     </div>
                                 )}
 
@@ -1152,6 +1377,42 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                             >
                                 <Sparkles size={16} strokeWidth={2} />
                                 <span>AI প্রশ্ন</span>
+                            </button>
+                            <button
+                                type="button"
+                                className={`modal-action-btn ${showTranslated ? 'is-bookmarked' : ''}`}
+                                onClick={() => void handleToggleTranslate()}
+                                title="লোকাল AI দিয়ে বাংলা ↔ ইংরেজি অনুবাদ"
+                            >
+                                <Languages size={16} strokeWidth={2} />
+                                <span>{showTranslated ? 'মূল লেখা' : 'অনুবাদ'}</span>
+                            </button>
+                            <button
+                                type="button"
+                                className={`modal-action-btn ${showKeyFacts ? 'is-bookmarked' : ''}`}
+                                onClick={() => void handleToggleKeyFacts()}
+                                title="কে, কী, কখন, কোথায় ও মূল সংখ্যা"
+                            >
+                                <ListChecks size={16} strokeWidth={2} />
+                                <span>মূল তথ্য</span>
+                            </button>
+                            <button
+                                type="button"
+                                className={`modal-action-btn ${showBackground ? 'is-bookmarked' : ''}`}
+                                onClick={() => void handleToggleBackground()}
+                                title="আর্কাইভ প্রেক্ষাপট ও শব্দকোষ"
+                            >
+                                <BookOpen size={16} strokeWidth={2} />
+                                <span>প্রেক্ষাপট</span>
+                            </button>
+                            <button
+                                type="button"
+                                className={`modal-action-btn ${showStoryline ? 'is-bookmarked' : ''}`}
+                                onClick={() => void handleToggleStoryline()}
+                                title="আগের খবরের তুলনায় নতুন কী যুক্ত হয়েছে"
+                            >
+                                <GitBranch size={16} strokeWidth={2} />
+                                <span>ধারাবাহিকতা</span>
                             </button>
                             <button
                                 type="button"

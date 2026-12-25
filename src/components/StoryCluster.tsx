@@ -163,6 +163,41 @@ const StoryCluster = ({
                                     ))}
                                 </ul>
                             )}
+                            {synthesis.agreements && synthesis.agreements.length > 0 && (
+                                <div className="cluster-synthesis-angles">
+                                    <div className="cluster-synthesis-sublabel">সব সূত্র একমত:</div>
+                                    <ul className="cluster-synthesis-points">
+                                        {synthesis.agreements.map((ag, i) => (
+                                            <li key={i}>{ag}</li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            )}
+                            {synthesis.differences && synthesis.differences.length > 0 && (
+                                <div className="cluster-synthesis-angles">
+                                    <div className="cluster-synthesis-sublabel">পার্থক্য / ভিন্ন তথ্য:</div>
+                                    <ul className="cluster-synthesis-points">
+                                        {synthesis.differences.map((diff, i) => (
+                                            <li key={i}>{diff}</li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            )}
+                            {synthesis.missingContext && synthesis.missingContext.length > 0 && (
+                                <div className="cluster-synthesis-angles">
+                                    <div className="cluster-synthesis-sublabel">অনুপস্থিত প্রেক্ষাপট / প্রশ্ন:</div>
+                                    <ul className="cluster-synthesis-points">
+                                        {synthesis.missingContext.map((mc, i) => (
+                                            <li key={i}>{mc}</li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            )}
+                            {synthesis.factVsOpinion && (
+                                <div className="cluster-synthesis-note">
+                                    <strong>তথ্য বনাম মতামত:</strong> {synthesis.factVsOpinion}
+                                </div>
+                            )}
                             {synthesis.sourceAngles.length > 1 && (
                                 <div className="cluster-synthesis-angles">
                                     <div className="cluster-synthesis-sublabel">কোন পত্রিকা কী জোর দিয়েছে:</div>

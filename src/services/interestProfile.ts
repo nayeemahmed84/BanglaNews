@@ -4,8 +4,11 @@ import { normalizeBanglaText, stripHtmlTags } from '../utils/articleCleaner';
 import {
   buildArticleEmbeddingText,
   computeBuiltinSemanticVector,
-  cosineSimilarity,
+  getCachedArticleVector,
+  matchSemanticTopic,
+  scoreAgainstTasteVectors,
   updateInterestCentroidVector,
+  updateInterestTasteVectors,
 } from './localAi/embeddingEngine';
 import {
   getPreference,
@@ -31,6 +34,8 @@ export interface UserInterestProfile {
   keywords: Record<string, InterestFeatureWeight>;
   /** L2-normalized semantic centroid vector learned from engaged articles (Pillar 1). */
   interestVector?: number[];
+  /** Multi-centroid reading taste vectors (up to 5 distinct topic clusters). */
+  interestVectors?: number[][];
 }
 
 export interface ArticleEngagementSignal {
@@ -303,12 +308,14 @@ export function applyEngagementToProfile(
     sources: { ...base.sources },
     keywords: { ...base.keywords },
     interestVector: base.interestVector ? [...base.interestVector] : undefined,
+    interestVectors: base.interestVectors ? base.interestVectors.map((v) => [...v]) : undefined,
   };
 
   const articleText = buildArticleEmbeddingText(signal.article);
   if (articleText.length >= 6) {
     const articleVec = computeBuiltinSemanticVector(articleText);
     next.interestVector = updateInterestCentroidVector(next.interestVector, articleVec, engagement * 0.65);
+    next.interestVectors = updateInterestTasteVectors(next.interestVectors, articleVec, engagement * 0.65);
   }
 
   const categoryKey = signal.article.category ? normalizeCategoryId(signal.article.category) : '';
@@ -354,14 +361,20 @@ export function applyQuickSkipToProfile(
     sources: { ...base.sources },
     keywords: { ...base.keywords },
     interestVector: base.interestVector ? [...base.interestVector] : undefined,
+    interestVectors: base.interestVectors ? base.interestVectors.map((v) => [...v]) : undefined,
   };
 
   const skipDelta = -0.22;
   const primary = valid[0];
   const skipText = buildArticleEmbeddingText(primary);
-  if (skipText.length >= 6 && next.interestVector && next.interestVector.length > 0) {
+  if (skipText.length >= 6 && (next.interestVector?.length || next.interestVectors?.length)) {
     const skipVec = computeBuiltinSemanticVector(skipText);
-    next.interestVector = updateInterestCentroidVector(next.interestVector, skipVec, skipDelta * 0.4, 0.98);
+    if (next.interestVector?.length) {
+      next.interestVector = updateInterestCentroidVector(next.interestVector, skipVec, skipDelta * 0.4, 0.98);
+    }
+    if (next.interestVectors?.length) {
+      next.interestVectors = updateInterestTasteVectors(next.interestVectors, skipVec, skipDelta * 0.4);
+    }
   }
   const categoryKey = primary.category ? normalizeCategoryId(primary.category) : '';
   if (categoryKey && categoryKey !== 'All') {
@@ -402,6 +415,7 @@ export function applyBookmarkToProfile(
     sources: { ...base.sources },
     keywords: { ...base.keywords },
     interestVector: base.interestVector ? [...base.interestVector] : undefined,
+    interestVectors: base.interestVectors ? base.interestVectors.map((v) => [...v]) : undefined,
   };
 
   const bookmarkDelta = 0.55;
@@ -409,6 +423,7 @@ export function applyBookmarkToProfile(
   if (bookmarkText.length >= 6) {
     const bookmarkVec = computeBuiltinSemanticVector(bookmarkText);
     next.interestVector = updateInterestCentroidVector(next.interestVector, bookmarkVec, bookmarkDelta * 0.7);
+    next.interestVectors = updateInterestTasteVectors(next.interestVectors, bookmarkVec, bookmarkDelta * 0.7);
   }
   const categoryKey = article.category ? normalizeCategoryId(article.category) : '';
   if (categoryKey && categoryKey !== 'All') {
@@ -452,7 +467,13 @@ export function scoreArticleInterest(
   // Subtle breaking-news boost for very fresh articles (< 2 hours old)
   const breakingBoost = ageHours < 2 ? (1 - ageHours / 2) * 0.14 : 0;
 
-  // Followed topics explicit boost (NFC-normalized so Bangla composition differences always match)
+  // Resolve article semantic vector once (uses cached neural vector when available and dim-compatible)
+  const articleId = article.id ? String(article.id) : '';
+  const builtinText = buildArticleEmbeddingText(article);
+  const articleBuiltinVec = builtinText.length >= 6 ? computeBuiltinSemanticVector(builtinText) : null;
+  const cachedNeuralVec = articleId ? getCachedArticleVector(articleId) : null;
+
+  // Followed topics explicit + cross-lingual semantic boost (e.g., "ক্রিকেট" matches BCB/ODI/Tigers)
   let followedBoost = 0;
   if (options.followedTopics && options.followedTopics.length > 0) {
     const haystack = normalizeBanglaText(
@@ -461,12 +482,15 @@ export function scoreArticleInterest(
     let topicHits = 0;
     for (const topic of options.followedTopics) {
       const normTopic = normalizeBanglaText(topic).toLowerCase();
-      if (normTopic && haystack.includes(normTopic)) {
+      if (!normTopic) continue;
+      if (haystack.includes(normTopic)) {
         topicHits++;
+      } else if (articleBuiltinVec && matchSemanticTopic(normTopic, articleBuiltinVec, 0.34).matched) {
+        topicHits += 0.8;
       }
     }
     if (topicHits > 0) {
-      followedBoost = Math.min(0.40, 0.28 + (topicHits - 1) * 0.06);
+      followedBoost = Math.min(0.40, 0.28 + Math.max(0, topicHits - 1) * 0.06);
     }
   }
 
@@ -501,17 +525,23 @@ export function scoreArticleInterest(
     }
   }
 
-  // 4. Semantic vector affinity in [-1, 1] (bridges synonyms & Bangla<->English concepts)
+  // 4. Multi-centroid semantic vector affinity in [-1, 1] (bridges synonyms & Bangla<->English concepts)
   let semanticAffinity = 0;
-  if (Array.isArray(profile.interestVector) && profile.interestVector.length > 0) {
-    const articleText = buildArticleEmbeddingText(article);
-    if (articleText.length >= 6) {
-      const articleVec = computeBuiltinSemanticVector(articleText);
-      semanticAffinity = Math.tanh(cosineSimilarity(articleVec, profile.interestVector) * 2.2);
+  const hasTasteVecs = Boolean(
+    (profile.interestVectors && profile.interestVectors.length > 0) ||
+      (Array.isArray(profile.interestVector) && profile.interestVector.length > 0)
+  );
+  if (hasTasteVecs) {
+    const candidateVec = cachedNeuralVec && cachedNeuralVec.length === 256
+      ? cachedNeuralVec
+      : articleBuiltinVec;
+    if (candidateVec && candidateVec.length > 0) {
+      const sim = scoreAgainstTasteVectors(candidateVec, profile.interestVectors, profile.interestVector);
+      semanticAffinity = Math.tanh(sim * 2.2);
     }
   }
 
-  const affinity = Array.isArray(profile.interestVector) && profile.interestVector.length > 0
+  const affinity = hasTasteVecs
     ? 0.28 * catAffinity + 0.34 * kwAffinity + 0.16 * srcAffinity + 0.22 * semanticAffinity + followedBoost
     : 0.36 * catAffinity + 0.44 * kwAffinity + 0.20 * srcAffinity + followedBoost;
 
@@ -666,4 +696,74 @@ export async function saveInterestProfile(profile: UserInterestProfile): Promise
 export async function resetInterestProfile(): Promise<UserInterestProfile> {
   const empty = createEmptyInterestProfile();
   return setPreference(PREFERENCE_KEYS.USER_INTEREST_PROFILE, empty);
+}
+
+/**
+ * Generates human-readable Bangla explanation tags for why an article was recommended ("কেন দেখানো হচ্ছে?").
+ */
+export function explainArticleInterest(
+  article: Partial<NewsArticle> | null | undefined,
+  profile: UserInterestProfile | null | undefined,
+  followedTopics: string[] = [],
+  now: number = Date.now()
+): string[] {
+  if (!article) return [];
+  const reasons: string[] = [];
+
+  const haystack = normalizeBanglaText(
+    `${article.title || ''} ${article.summary || article.shortContent || ''}`
+  ).toLowerCase();
+  const articleText = buildArticleEmbeddingText(article);
+  const articleVec = articleText.length >= 6 ? computeBuiltinSemanticVector(articleText) : null;
+
+  for (const topic of followedTopics) {
+    const normTopic = normalizeBanglaText(topic).toLowerCase();
+    if (!normTopic) continue;
+    if (haystack.includes(normTopic)) {
+      reasons.push(`ফলো করা টপিক: ${topic}`);
+      break;
+    }
+    if (articleVec && matchSemanticTopic(normTopic, articleVec, 0.34).matched) {
+      reasons.push(`“${topic}” বিষয়ের সাথে অর্থভিত্তিক মিল`);
+      break;
+    }
+  }
+
+  if (profile && profile.totalSignals > 0) {
+    const categoryKey = article.category ? normalizeCategoryId(article.category) : '';
+    if (categoryKey && categoryKey !== 'All') {
+      const catScore = decayFeatureScore(profile.categories[categoryKey], CATEGORY_HALF_LIFE_MS, now);
+      if (catScore >= 0.45) {
+        reasons.push(`আপনার পছন্দের বিভাগ (${categoryKey})`);
+      }
+    }
+
+    const keywords = extractInterestKeywords(article);
+    const matchedKw = keywords
+      .map((kw) => ({ kw, score: decayFeatureScore(profile.keywords[kw], KEYWORD_HALF_LIFE_MS, now) }))
+      .filter((k) => k.score >= 0.4)
+      .sort((a, b) => b.score - a.score)[0];
+    if (matchedKw) {
+      reasons.push(`সাম্প্রতিক পড়া “${matchedKw.kw}” খবরের সাথে মিলে`);
+    }
+
+    const sourceKey = (article.sourceId || article.source || '').trim().toLowerCase();
+    if (sourceKey && decayFeatureScore(profile.sources[sourceKey], SOURCE_HALF_LIFE_MS, now) >= 0.5) {
+      reasons.push(`প্রিয় উৎস: ${article.source || sourceKey}`);
+    }
+
+    if (articleVec && (profile.interestVectors?.length || profile.interestVector?.length)) {
+      const sim = scoreAgainstTasteVectors(articleVec, profile.interestVectors, profile.interestVector);
+      if (sim >= 0.34 && reasons.length === 0) {
+        reasons.push('আপনার পড়ার ধরন অনুযায়ী অর্থভিত্তিক মিল');
+      }
+    }
+  }
+
+  const pubTs = getValidTimestamp(article);
+  if (pubTs !== null && (now - pubTs) < 2 * 60 * 60 * 1000) {
+    reasons.push('সাম্প্রতিক ব্রেকিং খবর');
+  }
+
+  return reasons.slice(0, 3);
 }

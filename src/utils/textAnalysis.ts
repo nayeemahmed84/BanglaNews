@@ -1172,9 +1172,29 @@ export async function summarizeAndCacheFullArticle(
     if (!articleId) return '';
 
     const title = article.title || '';
+    const contentHash = getSummaryContentHash(cleaned, title);
     const summarizerFn = options.summarizerFn || generateSummary;
 
     try {
+        // Reuse any cached Local LLM whole-article summary before falling back to extractive
+        if (!options.summarizerFn) {
+            try {
+                const { getAiCacheEntry } = await import('../services/database/repositories/aiRepository.js');
+                const aiCacheKey = `whole_summary::card::card::${articleId}::${contentHash}`;
+                const cachedAi = await getAiCacheEntry<{ summary?: string }>(aiCacheKey);
+                if (cachedAi?.payload?.summary) {
+                    const cachedSummary = cachedAi.payload.summary.trim();
+                    if (cachedSummary) {
+                        setFullCachedSummary(articleId, cachedSummary);
+                        notifyArticleSummary(articleId, cachedSummary);
+                        return cachedSummary;
+                    }
+                }
+            } catch {
+                // Non-fatal cache lookup error
+            }
+        }
+
         const raw = await summarizerFn(cleaned, title);
         const normalized = typeof raw === 'string' ? raw.trim() : '';
         if (!normalized) return '';
@@ -1185,7 +1205,7 @@ export async function summarizeAndCacheFullArticle(
         try {
             await saveFullSummaryToDb({
                 articleId,
-                contentHash: getSummaryContentHash(cleaned, title),
+                contentHash,
                 summary: normalized,
             });
         } catch {

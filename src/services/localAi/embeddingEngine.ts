@@ -678,6 +678,215 @@ export function updateInterestCentroidVector(
     return Array.from(out, (v) => Math.round(v * 10000) / 10000);
 }
 
+const MAX_TASTE_CLUSTERS = 5;
+
+/**
+ * Maintains up to 5 distinct L2-normalized reading-taste centroids via online spherical clustering.
+ * Prevents diverse reading habits (e.g. cricket + macro-economics + AI) from blurring into one average vector.
+ */
+export function updateInterestTasteVectors(
+    currentVectors: number[][] | undefined,
+    articleVector: Float32Array | number[],
+    deltaWeight: number,
+    options: { maxClusters?: number; mergeThreshold?: number; decayFactor?: number } = {}
+): number[][] {
+    const maxClusters = options.maxClusters ?? MAX_TASTE_CLUSTERS;
+    const mergeThreshold = options.mergeThreshold ?? 0.36;
+    const decayFactor = options.decayFactor ?? 0.94;
+    const dims = articleVector.length;
+    if (dims === 0) return currentVectors ? currentVectors.map((v) => [...v]) : [];
+
+    const clusters = (currentVectors || [])
+        .filter((v) => Array.isArray(v) && v.length === dims)
+        .map((v) => [...v]);
+
+    if (clusters.length === 0) {
+        if (deltaWeight <= 0) return [];
+        return [updateInterestCentroidVector(null, articleVector, deltaWeight, decayFactor)];
+    }
+
+    // Find closest existing taste centroid
+    let bestIdx = 0;
+    let bestSim = -Infinity;
+    for (let i = 0; i < clusters.length; i++) {
+        const sim = cosineSimilarity(clusters[i], articleVector);
+        if (sim > bestSim) {
+            bestSim = sim;
+            bestIdx = i;
+        }
+    }
+
+    if (deltaWeight < 0) {
+        // Negative signal gently nudges only the matching centroid away
+        if (bestSim >= 0.25) {
+            clusters[bestIdx] = updateInterestCentroidVector(
+                clusters[bestIdx],
+                articleVector,
+                deltaWeight,
+                0.98
+            );
+        }
+        return clusters;
+    }
+
+    if (bestSim >= mergeThreshold || clusters.length >= maxClusters) {
+        clusters[bestIdx] = updateInterestCentroidVector(
+            clusters[bestIdx],
+            articleVector,
+            deltaWeight,
+            decayFactor
+        );
+    } else {
+        // Spawn a new distinct taste centroid
+        clusters.push(updateInterestCentroidVector(null, articleVector, deltaWeight, decayFactor));
+    }
+
+    return clusters;
+}
+
+/**
+ * Computes max semantic affinity against a user's multi-centroid taste vectors (dimension-safe).
+ */
+export function scoreAgainstTasteVectors(
+    articleVector: Float32Array | number[],
+    tasteVectors: number[][] | undefined,
+    fallbackSingle?: number[]
+): number {
+    if (!articleVector || articleVector.length === 0) return 0;
+    const pool = (tasteVectors || []).filter((v) => Array.isArray(v) && v.length === articleVector.length);
+    if (pool.length === 0) {
+        if (fallbackSingle && fallbackSingle.length === articleVector.length) {
+            return cosineSimilarity(articleVector, fallbackSingle);
+        }
+        return 0;
+    }
+    let best = -1;
+    for (const centroid of pool) {
+        const sim = cosineSimilarity(articleVector, centroid);
+        if (sim > best) best = sim;
+    }
+    return best;
+}
+
+const topicVectorCache = new Map<string, Float32Array>();
+
+/**
+ * Cross-lingual semantic matching for user-followed topics (e.g., following "ক্রিকেট" matches BCB/ODI/Tigers).
+ */
+export function getSemanticTopicVector(topic: string): Float32Array {
+    const key = topic.normalize('NFC').trim().toLowerCase();
+    const cached = topicVectorCache.get(key);
+    if (cached) return cached;
+    const vec = computeBuiltinSemanticVector(`${key} ${key}`);
+    if (topicVectorCache.size > 200) {
+        topicVectorCache.clear();
+    }
+    topicVectorCache.set(key, vec);
+    return vec;
+}
+
+export function matchSemanticTopic(
+    topic: string,
+    articleVector: Float32Array | number[],
+    threshold = 0.28
+): { matched: boolean; score: number } {
+    if (!topic?.trim() || !articleVector || articleVector.length === 0) {
+        return { matched: false, score: 0 };
+    }
+    const topicVec = getSemanticTopicVector(topic);
+    if (topicVec.length !== articleVector.length) {
+        return { matched: false, score: 0 };
+    }
+    const sim = cosineSimilarity(topicVec, articleVector);
+    return { matched: sim >= threshold, score: Math.max(0, sim) };
+}
+
+/**
+ * Returns a snapshot map of already-cached semantic vectors for `articleIds`, preferring
+ * the currently active neural model (Ollama / ONNX) and falling back to any cached entry.
+ * Synchronous so clustering, related news, and interest ranking can reuse neural vectors with 0 latency.
+ */
+export function getCachedArticleVector(
+    articleId: string,
+    preferredModelId?: string
+): Float32Array | null {
+    if (!articleId) return null;
+    const active = preferredModelId ?? getActiveEmbeddingModelId();
+    const activePrefix = `${active}::${articleId}::`;
+    for (const [k, v] of memoryVectorCache.entries()) {
+        if (k.startsWith(activePrefix) && v.length > 0) return v;
+    }
+    return null;
+}
+
+export function getCachedVectorSnapshot(
+    articleIds?: string[],
+    preferredModelId?: string
+): { modelId: string; vectors: Map<string, Float32Array> } {
+    const active = preferredModelId ?? getActiveEmbeddingModelId();
+    const vectors = new Map<string, Float32Array>();
+    const filter = articleIds ? new Set(articleIds) : null;
+    const prefix = `${active}::`;
+
+    for (const [k, v] of memoryVectorCache.entries()) {
+        if (!k.startsWith(prefix) || v.length === 0) continue;
+        const rest = k.slice(prefix.length);
+        const sepIdx = rest.indexOf('::');
+        const id = sepIdx >= 0 ? rest.slice(0, sepIdx) : rest;
+        if (filter && !filter.has(id)) continue;
+        vectors.set(id, v);
+    }
+
+    return { modelId: active, vectors };
+}
+
+/**
+ * Detects near-duplicate syndicated / wire reposts across different outlets (cosine > threshold).
+ */
+export interface NearDuplicatePair {
+    primaryId: string;
+    duplicateId: string;
+    similarity: number;
+}
+
+export function findNearDuplicatePairs(
+    articles: Array<Partial<NewsArticle>>,
+    externalVectors?: Map<string, Float32Array>,
+    threshold = 0.92
+): NearDuplicatePair[] {
+    if (!articles || articles.length < 2) return [];
+    const items = articles
+        .filter((a) => a?.id)
+        .map((a) => {
+            const id = String(a.id);
+            const ext = externalVectors?.get(id);
+            const vec = ext && ext.length > 0 ? ext : computeBuiltinSemanticVector(buildArticleEmbeddingText(a));
+            return {
+                id,
+                source: (a.sourceId || a.source || '').toLowerCase(),
+                vec,
+            };
+        });
+
+    const pairs: NearDuplicatePair[] = [];
+    for (let i = 0; i < items.length; i++) {
+        for (let j = i + 1; j < items.length; j++) {
+            if (items[i].source && items[i].source === items[j].source) continue;
+            if (items[i].vec.length !== items[j].vec.length) continue;
+            const sim = cosineSimilarity(items[i].vec, items[j].vec);
+            if (sim >= threshold) {
+                pairs.push({
+                    primaryId: items[i].id,
+                    duplicateId: items[j].id,
+                    similarity: Number(sim.toFixed(3)),
+                });
+            }
+        }
+    }
+    return pairs.sort((a, b) => b.similarity - a.similarity);
+}
+
 export function clearEmbeddingMemoryCache(): void {
     memoryVectorCache.clear();
+    topicVectorCache.clear();
 }

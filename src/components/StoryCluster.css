@@ -373,6 +373,15 @@
     margin-bottom: 3px;
 }
 
+.cluster-synthesis-note {
+    margin-top: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 0.8rem;
+    background: rgba(var(--primary-rgb), 0.08);
+    color: var(--text-main);
+}
+
 .cluster-synthesis-angles {
     border-top: 1px dashed var(--glass-hairline);
     padding-top: 8px;

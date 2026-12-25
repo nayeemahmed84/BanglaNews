@@ -1785,6 +1785,7 @@ function App() {
             isOpen={showStats}
             onClose={() => setShowStats(false)}
             readingHistory={readingHistory}
+            allNews={allNews}
             historyCorrupted={historyCorrupted}
             onRecoverHistory={handleClearHistory}
           />

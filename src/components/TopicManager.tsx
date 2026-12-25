@@ -31,7 +31,7 @@ const TopicManager = ({ isOpen, onClose, topics, onAddTopic, onRemoveTopic }: To
                         <Tag size={20} className="text-primary" />
                         টপিক ম্যানেজ করুন
                     </h2>
-                    <p className="modal-subtitle">আপনার পছন্দের টপিকগুলো এখানে যোগ করুন।</p>
+                    <p className="modal-subtitle">আপনার পছন্দের টপিকগুলো এখানে যোগ করুন। বাংলা ও ইংরেজি অর্থভিত্তিক মিল (Semantic Match) স্বয়ংক্রিয়ভাবে চালু থাকে।</p>
                     <button className="modal-close-btn" onClick={onClose}>
                         <X size={24} />
                     </button>

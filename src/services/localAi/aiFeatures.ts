@@ -17,6 +17,7 @@ import {
 import {
     detectTextLanguage,
     runLocalGeneration,
+    runLocalStructuredJson,
     translateTextLocally,
 } from './generativeEngine.js';
 import {
@@ -130,7 +131,21 @@ export interface ClusterSynthesisPayload {
     overview: string;
     keyPoints: string[];
     sourceAngles: Array<{ source: string; angle: string }>;
+    /** Shared factual points confirmed across multiple outlets. */
+    agreements?: string[];
+    /** Conflicting numbers, claims, or framing differences between outlets. */
+    differences?: string[];
+    /** Context or unanswered questions missing across the reports. */
+    missingContext?: string[];
+    /** Brief note separating reported facts from commentary/opinion. */
+    factVsOpinion?: string;
     provider: string;
+}
+
+function extractNumericTokens(text: string): string[] {
+    const normalized = text.replace(/[০-৯]/g, (d) => String(d.charCodeAt(0) - 0x09e6));
+    const matches = normalized.match(/\d+(?:[.,]\d+)?(?:\s*(?:কোটি|লাখ|হাজার|শতাংশ|%|টাকা|ডলার|জন|টি|crore|lakh|million|billion))?/gi);
+    return matches ? Array.from(new Set(matches.map((m) => m.trim()))).slice(0, 6) : [];
 }
 
 function buildOfflineClusterSynthesis(articles: NewsArticle[]): ClusterSynthesisPayload {
@@ -150,6 +165,7 @@ function buildOfflineClusterSynthesis(articles: NewsArticle[]): ClusterSynthesis
     const primaryVec = computeBuiltinSemanticVector(primary.title || '');
     const sourceAngles: Array<{ source: string; angle: string }> = [];
     const seenSources = new Set<string>();
+    const perSourceNums = new Map<string, string[]>();
 
     for (const art of articles) {
         if (!art.source || seenSources.has(art.source)) continue;
@@ -162,6 +178,8 @@ function buildOfflineClusterSynthesis(articles: NewsArticle[]): ClusterSynthesis
             source: art.source,
             angle: normalizeBanglaText(candidate),
         });
+        const nums = extractNumericTokens(`${art.title} ${lead || stripHtmlTags(art.content || '').slice(0, 300)}`);
+        if (nums.length > 0) perSourceNums.set(art.source, nums);
         if (sourceAngles.length >= 5) break;
     }
 
@@ -173,22 +191,52 @@ function buildOfflineClusterSynthesis(articles: NewsArticle[]): ClusterSynthesis
 
     const keyPoints: string[] = [];
     const selectedVecs: Float32Array[] = [];
+    const agreements: string[] = [];
+
     for (const sent of allSentences) {
         const vec = computeBuiltinSemanticVector(sent);
         const simToPrimary = cosineSimilarity(vec, primaryVec);
         if (simToPrimary < 0.12 && selectedVecs.length > 0) continue;
-        const tooSimilar = selectedVecs.some((prev) => cosineSimilarity(prev, vec) > 0.72);
-        if (!tooSimilar) {
-            keyPoints.push(sent);
-            selectedVecs.push(vec);
+        const matchedIdx = selectedVecs.findIndex((prev) => cosineSimilarity(prev, vec) > 0.65);
+        if (matchedIdx >= 0) {
+            if (agreements.length < 2 && !agreements.includes(keyPoints[matchedIdx])) {
+                agreements.push(keyPoints[matchedIdx]);
+            }
+            continue;
         }
-        if (keyPoints.length >= 3) break;
+        keyPoints.push(sent);
+        selectedVecs.push(vec);
+        if (keyPoints.length >= 4) break;
     }
+
+    // Detect numeric discrepancies across outlets reporting on the same event
+    const differences: string[] = [];
+    const numEntries = Array.from(perSourceNums.entries());
+    if (numEntries.length >= 2) {
+        const allNumSets = numEntries.map(([, nums]) => new Set(nums));
+        const sharedNums = numEntries[0][1].filter((n) => allNumSets.every((s) => s.has(n)));
+        for (const [src, nums] of numEntries) {
+            const unique = nums.filter((n) => !sharedNums.includes(n));
+            if (unique.length > 0 && differences.length < 3) {
+                differences.push(`${src} উল্লেখ করেছে: ${unique.slice(0, 2).join(', ')}`);
+            }
+        }
+    }
+
+    const hasOpinionTone = articles.some((a) =>
+        /মতামত|বিশ্লেষণ|সম্পাদকীয়|কলাম|opinion|editorial|analysis/i.test(`${a.title} ${a.category || ''}`)
+    );
 
     return {
         overview,
-        keyPoints,
+        keyPoints: keyPoints.slice(0, 3),
         sourceAngles,
+        agreements,
+        differences,
+        missingContext: [],
+        factVsOpinion: hasOpinionTone
+            ? 'কিছু প্রতিবেদনে বিশ্লেষণ/মতামতধর্মী ভাষা রয়েছে; মূল তথ্য যাচাই করে পড়ুন।'
+            : 'অধিকাংশ প্রতিবেদন ঘটনাভিত্তিক (Factual)।',
         provider: 'Offline NLP',
     };
 }
@@ -204,7 +252,7 @@ export async function synthesizeStoryCluster(
         .map((a) => a.id)
         .sort()
         .join('|');
-    const cacheKey = `cluster::${shortHash(idsKey)}`;
+    const cacheKey = `cluster::v2::${shortHash(idsKey)}`;
 
     try {
         const cached = await getAiCacheEntry<ClusterSynthesisPayload>(cacheKey);
@@ -217,66 +265,67 @@ export async function synthesizeStoryCluster(
 
     const offlineFallback = buildOfflineClusterSynthesis(articles);
 
-    // Attempt local generative LLM synthesis for richer neutral multi-source comparison
+    // Attempt structured JSON local LLM synthesis for rich multi-source fact comparison
     const digestInput = articles
         .slice(0, 6)
         .map((a, idx) => {
-            const snippet = stripHtmlTags(a.summary || a.shortContent || a.content || '').slice(0, 320);
+            const snippet = stripHtmlTags(a.summary || a.shortContent || a.content || '').slice(0, 360);
             return `[${idx + 1}] ${a.source}: ${a.title}\n${snippet}`;
         })
         .join('\n\n');
 
-    const gen = await runLocalGeneration({
-        systemPrompt:
-            'You are a neutral Bangladeshi news editor. Synthesize multiple outlets covering the same event in natural, concise Bangla (বাংলা). Return plain text with:\nSUMMARY: (2 neutral sentences)\nPOINTS:\n- (3 short factual bullets)\nANGLES:\n- SourceName: (what unique angle or emphasis this source added)',
-        prompt: digestInput,
-        maxTokens: 450,
-        temperature: 0.2,
-        timeoutMs: 30000,
-    });
+    interface StructuredClusterJson {
+        overview?: string;
+        keyPoints?: string[];
+        agreements?: string[];
+        differences?: string[];
+        missingContext?: string[];
+        factVsOpinion?: string;
+        sourceAngles?: Array<{ source?: string; angle?: string }>;
+    }
 
-    if (gen?.text && /[\u0980-\u09FF]/.test(gen.text)) {
-        const lines = gen.text.split('\n').map((l) => l.trim()).filter(Boolean);
-        let section: 'summary' | 'points' | 'angles' = 'summary';
-        const summaryLines: string[] = [];
-        const points: string[] = [];
-        const angles: Array<{ source: string; angle: string }> = [];
+    const jsonRes = await runLocalStructuredJson<StructuredClusterJson>(
+        {
+            systemPrompt:
+                'You are a neutral Bangladeshi news editor comparing multiple outlets covering the same event. Respond ONLY in valid JSON with natural Bangla (বাংলা) string values:\n{"overview":"2 neutral sentences","keyPoints":["3 short facts"],"agreements":["facts agreed by multiple outlets"],"differences":["differing numbers, claims, or framing across outlets"],"missingContext":["unanswered questions or missing facts"],"factVsOpinion":"1 concise note distinguishing facts vs commentary","sourceAngles":[{"source":"OutletName","angle":"unique focus"}]}',
+            prompt: digestInput,
+            maxTokens: 650,
+            temperature: 0.15,
+            timeoutMs: 35000,
+        },
+        (val): val is StructuredClusterJson =>
+            Boolean(val && typeof val === 'object' && typeof (val as StructuredClusterJson).overview === 'string')
+    );
 
-        for (const line of lines) {
-            if (/^SUMMARY\s*:/i.test(line)) {
-                section = 'summary';
-                const rest = line.replace(/^SUMMARY\s*:/i, '').trim();
-                if (rest) summaryLines.push(rest);
-                continue;
-            }
-            if (/^POINTS\s*:/i.test(line)) {
-                section = 'points';
-                continue;
-            }
-            if (/^ANGLES\s*:/i.test(line)) {
-                section = 'angles';
-                continue;
-            }
-            const cleanBullet = line.replace(/^[-•*]\s*/, '').trim();
-            if (section === 'summary') {
-                summaryLines.push(cleanBullet);
-            } else if (section === 'points' && cleanBullet.length > 8) {
-                points.push(cleanBullet);
-            } else if (section === 'angles' && cleanBullet.includes(':')) {
-                const colonIdx = cleanBullet.indexOf(':');
-                const src = cleanBullet.slice(0, colonIdx).trim();
-                const ang = cleanBullet.slice(colonIdx + 1).trim();
-                if (src && ang) angles.push({ source: src, angle: ang });
-            }
-        }
-
+    if (jsonRes?.data?.overview && /[\u0980-\u09FF]/.test(jsonRes.data.overview)) {
+        const d = jsonRes.data;
+        const cleanAngles = Array.isArray(d.sourceAngles)
+            ? d.sourceAngles
+                  .filter((a) => a?.source && a?.angle)
+                  .map((a) => ({ source: String(a.source).trim(), angle: String(a.angle).trim() }))
+                  .slice(0, 5)
+            : [];
         const result: ClusterSynthesisPayload = {
-            overview: summaryLines.join(' ').trim() || offlineFallback.overview,
-            keyPoints: points.length > 0 ? points.slice(0, 4) : offlineFallback.keyPoints,
-            sourceAngles: angles.length > 0 ? angles.slice(0, 5) : offlineFallback.sourceAngles,
-            provider: gen.provider,
+            overview: (d.overview ?? '').trim(),
+            keyPoints: Array.isArray(d.keyPoints) && d.keyPoints.length > 0
+                ? d.keyPoints.map(String).filter(Boolean).slice(0, 4)
+                : offlineFallback.keyPoints,
+            sourceAngles: cleanAngles.length > 0 ? cleanAngles : offlineFallback.sourceAngles,
+            agreements: Array.isArray(d.agreements)
+                ? d.agreements.map(String).filter(Boolean).slice(0, 4)
+                : offlineFallback.agreements,
+            differences: Array.isArray(d.differences)
+                ? d.differences.map(String).filter(Boolean).slice(0, 4)
+                : offlineFallback.differences,
+            missingContext: Array.isArray(d.missingContext)
+                ? d.missingContext.map(String).filter(Boolean).slice(0, 3)
+                : [],
+            factVsOpinion: typeof d.factVsOpinion === 'string' && d.factVsOpinion.trim()
+                ? d.factVsOpinion.trim()
+                : offlineFallback.factVsOpinion,
+            provider: jsonRes.provider,
         };
-        void saveAiCacheEntry(cacheKey, 'cluster_synthesis', gen.provider, result, 12 * 60 * 60 * 1000).catch(() => {});
+        void saveAiCacheEntry(cacheKey, 'cluster_synthesis', jsonRes.provider, result, 12 * 60 * 60 * 1000).catch(() => {});
         return result;
     }
 
@@ -455,7 +504,8 @@ function answerArticleOfflineSemantic(
 export async function askArticleQuestion(
     article: { id?: string; title: string; content: string; source?: string },
     question: string,
-    selectedExcerpt?: string
+    selectedExcerpt?: string,
+    options: { onToken?: (delta: string, fullText: string) => void; signal?: AbortSignal } = {}
 ): Promise<ArticleQaResponse> {
     const trimmedQ = question.trim();
     const cleanBody = stripHtmlTags(article.content || '').slice(0, 5500);
@@ -485,6 +535,8 @@ export async function askArticleQuestion(
         maxTokens: 320,
         temperature: 0.2,
         timeoutMs: 30000,
+        onToken: options.onToken,
+        signal: options.signal,
     });
 
     if (gen?.text) {

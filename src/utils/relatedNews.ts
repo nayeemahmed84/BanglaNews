@@ -3,18 +3,20 @@ import {
     buildArticleEmbeddingText,
     computeBuiltinSemanticVector,
     cosineSimilarity,
+    getCachedArticleVector,
 } from '../services/localAi/embeddingEngine';
 import type { NewsArticle } from '../types';
 
 /**
  * Deterministically scores and ranks related articles from `allNews` for `currentNews`
- * using hybrid semantic vector similarity + category + keyword overlap.
- * Excludes the current article and omits zero-relevance candidates.
+ * using hybrid semantic vector similarity (neural embeddings when cached, built-in fallback)
+ * + category + keyword overlap. Excludes the current article and omits zero-relevance candidates.
  */
 export const computeRelatedArticles = <T extends Partial<NewsArticle>>(
     currentNews: T | null | undefined,
     allNews: T[] | null | undefined,
-    limit: number = 4
+    limit: number = 4,
+    externalVectors?: Map<string, Float32Array>
 ): T[] => {
     if (!currentNews || !Array.isArray(allNews) || allNews.length === 0) {
         return [];
@@ -30,8 +32,15 @@ export const computeRelatedArticles = <T extends Partial<NewsArticle>>(
         )
     );
 
-    const currentText = buildArticleEmbeddingText(currentNews);
-    const currentVec = currentText.length >= 6 ? computeBuiltinSemanticVector(currentText) : null;
+    const resolveVector = (article: Partial<NewsArticle>): Float32Array | null => {
+        const id = article.id ? String(article.id) : '';
+        const ext = (id && externalVectors?.get(id)) || (id ? getCachedArticleVector(id) : null);
+        if (ext && ext.length > 0) return ext;
+        const text = buildArticleEmbeddingText(article);
+        return text.length >= 6 ? computeBuiltinSemanticVector(text) : null;
+    };
+
+    const currentVec = resolveVector(currentNews);
 
     const scored: { item: T; score: number }[] = [];
     for (const item of allNews) {
@@ -52,9 +61,9 @@ export const computeRelatedArticles = <T extends Partial<NewsArticle>>(
 
         // Cross-lingual & semantic similarity boost (catches paraphrased & bilingual related stories)
         if (currentVec) {
-            const candidateText = buildArticleEmbeddingText(item);
-            if (candidateText.length >= 6) {
-                const sim = cosineSimilarity(currentVec, computeBuiltinSemanticVector(candidateText));
+            const candVec = resolveVector(item);
+            if (candVec && candVec.length === currentVec.length) {
+                const sim = cosineSimilarity(currentVec, candVec);
                 if (sim >= 0.28) {
                     score += Number((sim * 12).toFixed(3));
                 }

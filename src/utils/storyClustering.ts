@@ -9,6 +9,7 @@ import { compareByPubDateDesc, getValidTimestamp } from './dateUtils';
 import {
     computeBuiltinSemanticVector,
     cosineSimilarity,
+    getCachedArticleVector,
     normalizeL2,
 } from '../services/localAi/embeddingEngine';
 import type { NewsArticle } from '../types';
@@ -21,6 +22,8 @@ export interface ClusterArticlesOptions {
     threshold?: number;
     maxTimeDiffMs?: number;
     requireDifferentSources?: boolean;
+    /** Optional preloaded embeddings (e.g. Ollama bge-m3 or ONNX e5-small) keyed by article id. */
+    externalVectors?: Map<string, Float32Array>;
 }
 
 export interface ArticleCluster<T extends Partial<NewsArticle> = NewsArticle> {
@@ -505,7 +508,8 @@ function buildClusterCentroid<T extends Partial<NewsArticle>>(
  * Extracts article features + corpus IDF map for a batch of articles.
  */
 function prepareFeatures<T extends Partial<NewsArticle>>(
-    articles: T[]
+    articles: T[],
+    externalVectors?: Map<string, Float32Array>
 ): { features: ArticleFeature<T>[]; idfMap: Map<string, number> } {
     const rawFeatures = articles.map((article) => {
         const title = article?.title || '';
@@ -513,6 +517,10 @@ function prepareFeatures<T extends Partial<NewsArticle>>(
         const titleTokens = tokenize(title);
         const leadTokens = tokenize(leadRaw);
         const bodyTokens = leadTokens.length > 0 ? [...titleTokens, ...leadTokens] : titleTokens;
+        const articleId = article?.id ? String(article.id) : '';
+        const extVec =
+            (articleId && externalVectors?.get(articleId)) ||
+            (articleId ? getCachedArticleVector(articleId) : null);
 
         return {
             article,
@@ -521,7 +529,10 @@ function prepareFeatures<T extends Partial<NewsArticle>>(
             timestamp: getValidTimestamp(article),
             titleTokens,
             bodyTokens,
-            semanticVec: computeBuiltinSemanticVector(`${title} ${title} ${leadRaw}`),
+            semanticVec:
+                extVec && extVec.length > 0
+                    ? extVec
+                    : computeBuiltinSemanticVector(`${title} ${title} ${leadRaw}`),
             hasBangla: /[\u0980-\u09FF]/.test(title),
             hasLead: leadTokens.length >= 3,
             titleNgrams: buildCharNgrams(titleTokens, 4),
@@ -598,7 +609,7 @@ export function clusterArticles<T extends Partial<NewsArticle>>(
         sorted.push(item);
     }
 
-    const { features, idfMap } = prepareFeatures(sorted);
+    const { features, idfMap } = prepareFeatures(sorted, options.externalVectors);
 
     // Each cluster tracks its member features, seen source keys, and aggregate centroid
     const clusters: InternalCluster<T>[] = [];

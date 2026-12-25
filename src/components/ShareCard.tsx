@@ -25,8 +25,13 @@ import { detectSmartFrame } from '../utils/smartFraming';
 import { loadLocalAiConfig } from '../services/localAi/config';
 import {
     getPhotoCardSummaryLimits,
+    suggestPhotoCardCopy,
     summarizeWholeArticleLocally,
 } from '../services/localAi/aiFeatures';
+import {
+    describeOrOcrImageLocally,
+    extractPhotoCardPresets,
+} from '../services/localAi/intelligenceFeatures';
 import {
     createQrMatrix,
     getQrQualityWarning,
@@ -2033,6 +2038,71 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
         }
     }, [activeRatio.id, activeSummary, aiSummaryLoading, articleKey, flashStatus, link, resolveArticleBodyForAi, source, title]);
 
+    const handleAiCopySuggest = useCallback(async () => {
+        if (aiSummaryLoading) return;
+        setAiSummaryLoading(true);
+        try {
+            const bestBody = await resolveArticleBodyForAi();
+            const res = await suggestPhotoCardCopy(
+                { id: articleKey, title, content: bestBody, summary: activeSummary },
+                activeRatio.id,
+                { forceRefresh: true }
+            );
+            if (res.headline) setCustomTitle(res.headline);
+            if (res.subtitle) {
+                setCustomSummary(res.subtitle);
+                setShowSummary(true);
+            }
+            setSummaryProvider(res.provider);
+            flashStatus('success', `AI শিরোনাম ও হাইলাইট তৈরি হয়েছে (${res.provider})`);
+        } finally {
+            setAiSummaryLoading(false);
+        }
+    }, [activeRatio.id, activeSummary, aiSummaryLoading, articleKey, flashStatus, resolveArticleBodyForAi, title]);
+
+    const handleAiPresetApply = useCallback(async (mode: 'quote' | 'bullets') => {
+        if (aiSummaryLoading) return;
+        setAiSummaryLoading(true);
+        try {
+            const bestBody = await resolveArticleBodyForAi();
+            const presets = await extractPhotoCardPresets({
+                id: articleKey,
+                title,
+                content: bestBody,
+                summary: activeSummary,
+            });
+            if (mode === 'quote' && presets.pullQuote) {
+                setCustomSummary(`“${presets.pullQuote}”`);
+                setShowSummary(true);
+                flashStatus('success', `উক্তি প্রিসেট যুক্ত হয়েছে (${presets.provider})`);
+            } else if (mode === 'bullets' && presets.bullets.length > 0) {
+                setCustomSummary(presets.bullets.map((b) => `• ${b}`).join('\n'));
+                setShowSummary(true);
+                flashStatus('success', `৩টি মূল পয়েন্ট যুক্ত হয়েছে (${presets.provider})`);
+            }
+        } finally {
+            setAiSummaryLoading(false);
+        }
+    }, [activeSummary, aiSummaryLoading, articleKey, flashStatus, resolveArticleBodyForAi, title]);
+
+    const handleAiImageCaption = useCallback(async () => {
+        const src = customImageUrl || exportImageUrl || image;
+        if (!src || aiSummaryLoading) return;
+        setAiSummaryLoading(true);
+        try {
+            const res = await describeOrOcrImageLocally(src, 'caption');
+            if ('error' in res) {
+                flashStatus('error', res.error);
+            } else if (res.text) {
+                setCustomSummary(res.text);
+                setShowSummary(true);
+                flashStatus('success', `ছবি বিশ্লেষণ সম্পন্ন (${res.provider})`);
+            }
+        } finally {
+            setAiSummaryLoading(false);
+        }
+    }, [aiSummaryLoading, customImageUrl, exportImageUrl, flashStatus, image]);
+
     const saveBlobToDisk = useCallback(async (blob: Blob) => {
         const fmt = activeExportFormat;
         const filename = `bangla-news-${template}-${ratioId}-${Date.now()}.${fmt.extension}`;
@@ -2721,6 +2791,43 @@ const ShareCard = ({ news, onClose }: ShareCardProps) => {
                                     >
                                         {aiSummaryLoading ? <Loader2 size={12} className="sc-spin" /> : <Sparkles size={12} />}
                                         <span>AI মূল পয়েন্ট</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="sc-mini-btn sc-tool-btn--ai"
+                                        onClick={handleAiCopySuggest}
+                                        disabled={aiSummaryLoading}
+                                        title="AI শিরোনাম হাইলাইট ও সারসংক্ষেপ সাজান"
+                                    >
+                                        <Sparkles size={12} />
+                                        <span>AI কপি</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="sc-mini-btn"
+                                        onClick={() => void handleAiPresetApply('quote')}
+                                        disabled={aiSummaryLoading}
+                                        title="সেরা উক্তি (Pull-quote) বসান"
+                                    >
+                                        <span>উক্তি</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="sc-mini-btn"
+                                        onClick={() => void handleAiPresetApply('bullets')}
+                                        disabled={aiSummaryLoading}
+                                        title="৩টি সংক্ষিপ্ত মূল তথ্য বসান"
+                                    >
+                                        <span>৩ পয়েন্ট</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="sc-mini-btn"
+                                        onClick={handleAiImageCaption}
+                                        disabled={aiSummaryLoading}
+                                        title="ভিশন মডেল দিয়ে ছবির ক্যাপশন/বর্ণনা তৈরি করুন"
+                                    >
+                                        <span>ছবি AI</span>
                                     </button>
                                     {hasCustomText && (
                                         <button

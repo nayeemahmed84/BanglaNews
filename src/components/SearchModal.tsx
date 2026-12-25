@@ -11,6 +11,10 @@ import {
     type SearchHistoryEntry,
     type SearchParams,
 } from '../services/search';
+import {
+    askArchiveQuestion,
+    type ArchiveRagResponse,
+} from '../services/localAi/intelligenceFeatures';
 import type { NewsArticle } from '../types';
 import './SearchModal.css';
 
@@ -48,6 +52,9 @@ export const SearchModal: React.FC<SearchModalProps> = ({
     const [tookMs, setTookMs] = useState(0);
     const [showHistory, setShowHistory] = useState(false);
     const [activeIndex, setActiveIndex] = useState(-1);
+    const [ragLoading, setRagLoading] = useState(false);
+    const [ragStreamText, setRagStreamText] = useState('');
+    const [ragResult, setRagResult] = useState<ArchiveRagResponse | null>(null);
     const inputRef = useRef<HTMLInputElement>(null);
     const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const searchSeqRef = useRef(0);
@@ -138,6 +145,29 @@ export const SearchModal: React.FC<SearchModalProps> = ({
         }
     }, [isOpen, query]);
 
+    const handleAskArchive = useCallback(async () => {
+        const q = query.trim();
+        if (!q || ragLoading) return;
+        setRagLoading(true);
+        setRagStreamText('');
+        setRagResult(null);
+        try {
+            const resp = await askArchiveQuestion(q, {
+                limit: 6,
+                onToken: (_delta, full) => setRagStreamText(full),
+            });
+            setRagResult(resp);
+        } catch {
+            setRagResult({
+                answer: 'আর্কাইভ থেকে উত্তর তৈরি করতে সমস্যা হয়েছে।',
+                citations: [],
+                provider: 'Offline Archive RAG',
+            });
+        } finally {
+            setRagLoading(false);
+        }
+    }, [query, ragLoading]);
+
     const handleResultClick = useCallback(
         (result: SearchResult) => {
             const article = searchResultToArticle(result);
@@ -222,6 +252,16 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                         <div className="search-controls-actions">
                             <button
                                 type="button"
+                                className={`search-semantic-toggle ${ragResult || ragLoading ? 'active' : ''}`}
+                                onClick={() => void handleAskArchive()}
+                                disabled={ragLoading}
+                                title="আর্কাইভের সেরা খবরগুলো বিশ্লেষণ করে AI উত্তর নিন"
+                            >
+                                {ragLoading ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
+                                <span>আর্কাইভ AI উত্তর</span>
+                            </button>
+                            <button
+                                type="button"
                                 className={`search-semantic-toggle ${semanticEnabled ? 'active' : ''}`}
                                 onClick={() => setSemanticEnabled((prev) => !prev)}
                                 aria-pressed={semanticEnabled}
@@ -279,6 +319,36 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                                     </li>
                                 ))}
                             </ul>
+                        </div>
+                    )}
+
+                    {(ragLoading || ragResult) && query.trim() && (
+                        <div className="search-rag-panel fade-in" role="region" aria-label="লোকাল আর্কাইভ AI উত্তর" style={{ margin: '0 0 12px', padding: '12px 14px', borderRadius: 10, border: '1px solid rgba(99, 102, 241, 0.25)', background: 'rgba(99, 102, 241, 0.06)' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, fontSize: '0.82rem', fontWeight: 600 }}>
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                    <Sparkles size={13} /> আর্কাইভ সারসংক্ষেপ
+                                </span>
+                                {ragResult?.provider && (
+                                    <span style={{ opacity: 0.7, fontWeight: 400 }}>{ragResult.provider}</span>
+                                )}
+                            </div>
+                            <p style={{ margin: 0, whiteSpace: 'pre-line', fontSize: '0.9rem', lineHeight: 1.55 }}>
+                                {ragResult ? ragResult.answer : ragStreamText || 'আর্কাইভের প্রতিবেদন বিশ্লেষণ করা হচ্ছে...'}
+                            </p>
+                            {ragResult?.citations && ragResult.citations.length > 0 && (
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+                                    {ragResult.citations.map((c, i) => (
+                                        <button
+                                            key={c.id}
+                                            type="button"
+                                            className="search-semantic-toggle"
+                                            onClick={() => handleResultClick(c)}
+                                        >
+                                            [{i + 1}] {c.source}
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
                         </div>
                     )}
 
