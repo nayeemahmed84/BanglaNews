@@ -30,6 +30,7 @@ import {
 import {
     normalizeBanglaText,
     polishInlinePunctuation,
+    stripLeadingDecorativeSymbols,
     splitIntoSentences,
     stripHtmlTags,
 } from '../../utils/articleCleaner.js';
@@ -597,14 +598,16 @@ export function getPhotoCardSummaryLimits(ratioId: string): PhotoCardSummaryLimi
 }
 
 function cleanAiSummaryOutput(raw: string, maxChars: number): string {
-    const cleaned = polishInlinePunctuation(
-        normalizeBanglaText(
-            raw
-                .replace(/^(?:SUMMARY|সারাংশ|সারসংক্ষেপ|মূল\s*পয়েন্ট)\s*[:\-–—]\s*/i, '')
-                .replace(/^[-•*]\s+/gm, '')
-                .replace(/\*{1,2}([^*]+)\*{1,2}/g, '$1')
-                .replace(/\s*\n+\s*/g, ' ')
-                .trim()
+    const cleaned = stripLeadingDecorativeSymbols(
+        polishInlinePunctuation(
+            normalizeBanglaText(
+                raw
+                    .replace(/^(?:SUMMARY|সারাংশ|সারসংক্ষেপ|মূল\s*পয়েন্ট)\s*[:\-–—]\s*/i, '')
+                    .replace(/^[-•*]\s+/gm, '')
+                    .replace(/\*{1,2}([^*]+)\*{1,2}/g, '$1')
+                    .replace(/\s*\n+\s*/g, ' ')
+                    .trim()
+            )
         )
     ).trim();
 

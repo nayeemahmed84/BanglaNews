@@ -626,6 +626,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                 learnedMediaUrls: new Set(refreshed.learnedMediaUrls),
                 learnedPrefixes: new Set(refreshed.learnedPrefixes),
                 learnedSuffixes: new Set(refreshed.learnedSuffixes),
+                learnedLeadingSymbols: new Set(refreshed.learnedLeadingSymbols),
                 userNoisePatterns: new Set(refreshed.userNoisePatterns),
             });
         }
@@ -657,6 +658,7 @@ const NewsModal = ({ news, onClose, isBookmarked, onToggleBookmark, allNews = []
                 learnedMediaUrls: new Set(refreshed.learnedMediaUrls),
                 learnedPrefixes: new Set(refreshed.learnedPrefixes),
                 learnedSuffixes: new Set(refreshed.learnedSuffixes),
+                learnedLeadingSymbols: new Set(refreshed.learnedLeadingSymbols),
                 userNoisePatterns: new Set(refreshed.userNoisePatterns),
             });
         }

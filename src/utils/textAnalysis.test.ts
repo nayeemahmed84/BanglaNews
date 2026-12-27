@@ -393,4 +393,33 @@ describe('Lazy, bounded, SQLite-persisted summary generation (Action 5)', () => 
         expect(createMock).not.toHaveBeenCalled();
         expect(summary).toContain('৩৯৩');
     });
+
+    it('strips leading decorative arrows from generated and cached full-article summaries', async () => {
+        const title = 'বাবা, তোমার স্পর্শ সর্বক্ষণ খুঁজে বেড়াই: চঞ্চল চৌধুরী';
+        const body = [
+            '→ → → বাবা-মায়ের প্রতি অভিনেতা চঞ্চল চৌধুরীর শ্রদ্ধা-ভালোবাসার কথা সবারই জানা।',
+            'চঞ্চল চৌধুরীর পোস্টের মন্তব্যের ঘরে তেমনটাই দেখা যায়।',
+            'নীলকান্ত সরদার নামে একজন লেখেন, বাবার প্রতি এমন ভালোবাসা সবার জন্য অনুপ্রেরণা।'
+        ].join(' ');
+
+        const summary = generateExtractiveSummary(body, title);
+        expect(summary).not.toMatch(/^[→←⇒➜➔➤►▸▶»›]/);
+        expect(summary).not.toContain('→ → →');
+        expect(summary).toContain('বাবা-মায়ের প্রতি অভিনেতা চঞ্চল চৌধুরীর');
+
+        // Cached full summary persisted with leading arrows must be sanitized on read
+        const { saveFullSummaryToDb } = await import('../services/database/repositories/summaryCacheRepository');
+        await saveFullSummaryToDb({
+            articleId: 'risingbd-arrow-1',
+            contentHash: 'h1',
+            summary: '→ → → বাবা-মায়ের প্রতি অভিনেতা চঞ্চল চৌধুরীর শ্রদ্ধা-ভালোবাসার কথা সবারই জানা।',
+        });
+
+        const loaded = await requestFullArticleSummary({
+            id: 'risingbd-arrow-1',
+            title,
+            link: 'https://www.risingbd.com/entertainment/news/1',
+        });
+        expect(loaded).toBe('বাবা-মায়ের প্রতি অভিনেতা চঞ্চল চৌধুরীর শ্রদ্ধা-ভালোবাসার কথা সবারই জানা।');
+    });
 });

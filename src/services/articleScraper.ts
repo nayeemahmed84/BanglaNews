@@ -30,6 +30,7 @@ import {
     extractFingerprintableBlocks,
     extractElementNoiseSelectors,
     extractInlinePatternCandidates,
+    extractLeadingSymbolCandidates,
     normalizeMediaUrlForLearning,
     stripLearnedSelectorsFromRoot,
     stripLearnedMediaFromRoot,
@@ -1383,6 +1384,7 @@ export const cleanArticleDom = (html: string, options: CleanArticleDomOptions = 
     const learnedMediaUrls = learnedProfile?.learnedMediaUrls ?? null;
     const learnedPrefixes = learnedProfile?.learnedPrefixes ?? null;
     const learnedSuffixes = learnedProfile?.learnedSuffixes ?? null;
+    const learnedLeadingSymbols = learnedProfile?.learnedLeadingSymbols ?? null;
     const userNoisePatterns = learnedProfile?.userNoisePatterns ?? null;
 
     const parser = new DOMParser();
@@ -1413,6 +1415,10 @@ export const cleanArticleDom = (html: string, options: CleanArticleDomOptions = 
             const normUrl = normalizeMediaUrlForLearning(img.getAttribute('src'));
             if (normUrl) observations.bodyMediaUrls.push(normUrl);
         });
+
+        // Observe leading non-prose symbol runs (even 1-char glyphs / "→ → →") before stripping
+        const leadingSymbols = extractLeadingSymbolCandidates(root);
+        for (const sym of leadingSymbols) observations.leadingSymbolCandidates.push(sym);
     }
 
     // 0. Apply self-learned per-source unusual DOM selectors, recurring banner/promo images & user-added noise rules
@@ -1640,6 +1646,7 @@ export const cleanArticleDom = (html: string, options: CleanArticleDomOptions = 
     //    imprints, contact/phone/fax/email footers, learned source boilerplate & promo clusters)
     stripBoilerplateBlocksFromRoot(root, {
         learnedHashes: effectiveHashes,
+        learnedLeadingSymbols,
         onRemovedElement: noteRemoved,
         onSuspectBlock: noteSuspect,
     });
@@ -1660,8 +1667,8 @@ export const cleanArticleDom = (html: string, options: CleanArticleDomOptions = 
         for (const s of inlineCandidates.suffixes) observations.inlineSuffixCandidates.push(s);
     }
 
-    // 10. Surgical inline noise cleanup (glued reporter initials, inline Read More tails, learned tags, datelines)
-    cleanInlineNoiseInRoot(root, { learnedPrefixes, learnedSuffixes });
+    // 10. Surgical inline noise cleanup (glued reporter initials, inline Read More tails, learned tags, symbols, datelines)
+    cleanInlineNoiseInRoot(root, { learnedPrefixes, learnedSuffixes, learnedLeadingSymbols });
 
     // 11. Final sweep of empty wrapper elements
     Array.from(root.querySelectorAll('p, div, figure, section, span')).forEach((el) => {

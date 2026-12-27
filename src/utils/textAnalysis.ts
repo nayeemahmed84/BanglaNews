@@ -15,6 +15,7 @@ import {
 import {
     normalizeBanglaText,
     polishInlinePunctuation,
+    stripLeadingDecorativeSymbols,
     splitIntoSentences,
     classifyTextBlock,
     stripHtmlTags,
@@ -375,7 +376,8 @@ const setFullCachedSummary = (articleId: string, value: string): void => {
 
 export const getCachedFullArticleSummary = (articleId: string | null | undefined): string => {
     if (!articleId) return '';
-    return fullSummaryCache.get(String(articleId)) ?? '';
+    const cached = fullSummaryCache.get(String(articleId));
+    return cached ? stripLeadingDecorativeSymbols(cached) : '';
 };
 
 /**
@@ -388,7 +390,7 @@ export const publishFullArticleSummary = async (
     options: { contentHash?: string; persist?: boolean } = {}
 ): Promise<string> => {
     const id = String(articleId || '').trim();
-    const normalized = typeof summary === 'string' ? summary.trim() : '';
+    const normalized = typeof summary === 'string' ? stripLeadingDecorativeSymbols(summary.trim()) : '';
     if (!id || normalized.length < 20) return '';
 
     setFullCachedSummary(id, normalized);
@@ -652,10 +654,12 @@ export function generateExtractiveSummary(
         : Math.max(maxChars, HARD_MAX_CARD_SUMMARY_CHARS);
     const maxSelectedSentences = options.maxSentences ?? 3;
 
-    const normalized = polishInlinePunctuation(
-        normalizeBanglaText(stripHtmlTags(content))
-            .replace(SUMMARY_LEADING_PREFIX_REGEX, '')
-            .trim()
+    const normalized = stripLeadingDecorativeSymbols(
+        polishInlinePunctuation(
+            normalizeBanglaText(stripHtmlTags(content))
+                .replace(SUMMARY_LEADING_PREFIX_REGEX, '')
+                .trim()
+        )
     ).trim();
 
     if (normalized.length < 50) return normalized;
@@ -663,7 +667,7 @@ export function generateExtractiveSummary(
     const boundedContent = normalized.slice(0, MAX_SUMMARY_INPUT_CHARS);
 
     const filteredSentences = splitIntoSentences(boundedContent)
-        .map((s) => s.replace(SUMMARY_LEADING_PREFIX_REGEX, '').trim())
+        .map((s) => stripLeadingDecorativeSymbols(s.replace(SUMMARY_LEADING_PREFIX_REGEX, '')).trim())
         .filter((s) => s.length >= 22 && s.length < 520)
         .filter((s, idx, arr) => {
             const pos = idx === 0 || idx === arr.length - 1 ? 'edge' : 'middle';
@@ -1008,7 +1012,9 @@ export async function generateSummary(content: unknown, title: string = ''): Pro
                     3500
                 );
                 if (summary && typeof summary === 'string') {
-                    const cleanedAi = polishInlinePunctuation(normalizeBanglaText(summary)).trim();
+                    const cleanedAi = stripLeadingDecorativeSymbols(
+                        polishInlinePunctuation(normalizeBanglaText(summary))
+                    ).trim();
                     const aiHasBangla = /[\u0980-\u09FF]/.test(cleanedAi);
                     // Reject cross-language drift (e.g. English Nano output on a Bangla article)
                     if (cleanedAi.length > 20 && (!inputIsBangla || aiHasBangla)) {
@@ -1087,8 +1093,11 @@ export function requestArticleSummary(
             try {
                 const persisted = await getSummaryFromDb(cacheKey);
                 if (persisted && persisted.length > 0) {
-                    setCachedSummary(cacheKey, persisted);
-                    return persisted;
+                    const sanitized = stripLeadingDecorativeSymbols(persisted);
+                    if (sanitized.length > 0) {
+                        setCachedSummary(cacheKey, sanitized);
+                        return sanitized;
+                    }
                 }
             } catch (dbErr) {
                 console.warn('Summary cache DB lookup failed:', dbErr);
@@ -1183,7 +1192,7 @@ export async function summarizeAndCacheFullArticle(
                 const aiCacheKey = `whole_summary::card::card::${articleId}::${contentHash}`;
                 const cachedAi = await getAiCacheEntry<{ summary?: string }>(aiCacheKey);
                 if (cachedAi?.payload?.summary) {
-                    const cachedSummary = cachedAi.payload.summary.trim();
+                    const cachedSummary = stripLeadingDecorativeSymbols(cachedAi.payload.summary.trim());
                     if (cachedSummary) {
                         setFullCachedSummary(articleId, cachedSummary);
                         notifyArticleSummary(articleId, cachedSummary);
@@ -1196,7 +1205,7 @@ export async function summarizeAndCacheFullArticle(
         }
 
         const raw = await summarizerFn(cleaned, title);
-        const normalized = typeof raw === 'string' ? raw.trim() : '';
+        const normalized = typeof raw === 'string' ? stripLeadingDecorativeSymbols(raw.trim()) : '';
         if (!normalized) return '';
 
         setFullCachedSummary(articleId, normalized);
@@ -1256,9 +1265,12 @@ export function requestFullArticleSummary(
             try {
                 const dbSummary = await getFullSummaryFromDb(articleId);
                 if (dbSummary && dbSummary.length > 0) {
-                    setFullCachedSummary(articleId, dbSummary);
-                    notifyArticleSummary(articleId, dbSummary);
-                    return dbSummary;
+                    const sanitizedDbSummary = stripLeadingDecorativeSymbols(dbSummary);
+                    if (sanitizedDbSummary.length > 0) {
+                        setFullCachedSummary(articleId, sanitizedDbSummary);
+                        notifyArticleSummary(articleId, sanitizedDbSummary);
+                        return sanitizedDbSummary;
+                    }
                 }
             } catch {
                 // Continue if DB unavailable

@@ -66,4 +66,16 @@ describe('NewsCard search keyword highlighting', () => {
         expect(summaryMarks).toEqual(['নতুন মেট্রোরেল']);
         expect(sourceMarks).toEqual(['আলো']);
     });
+
+    it('strips leading decorative arrows from displayed card summary', () => {
+        const articleWithArrows: NewsArticle = {
+            ...sampleArticle,
+            id: 'card-arrows-1',
+            summary: '→ → → বাবা-মায়ের প্রতি অভিনেতা চঞ্চল চৌধুরীর শ্রদ্ধা-ভালোবাসার কথা সবারই জানা।',
+        };
+        const { container } = render(<NewsCard news={articleWithArrows} />);
+        expect(container.querySelector('.card-summary')?.textContent).toBe(
+            'বাবা-মায়ের প্রতি অভিনেতা চঞ্চল চৌধুরীর শ্রদ্ধা-ভালোবাসার কথা সবারই জানা।'
+        );
+    });
 });

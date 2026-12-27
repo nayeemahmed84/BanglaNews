@@ -4,6 +4,7 @@ import { estimateReadingTime } from '../utils/readingTime';
 import { formatPublicationDate } from '../utils/dateUtils';
 import { analyzeArticleIntelligence } from '../utils/feedIntelligence';
 import { extractHighlightTerms, splitTextBySearchTerms } from '../utils/searchUtils';
+import { stripLeadingDecorativeSymbols } from '../utils/articleCleaner';
 import {
     getCachedLocalAiConfig,
     hasConfiguredLocalLlm,
@@ -204,7 +205,7 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
         };
     }, [articleKey, news, aiConfig.autoLocalLlmCardSummaries, aiConfig.enabled, aiConfig.chatModel, aiConfig.localProvider]);
 
-    const displaySummary = fullSummary || news.summary || lazySummary;
+    const displaySummary = stripLeadingDecorativeSymbols(fullSummary || news.summary || lazySummary);
     const isWholeArticleSummary = Boolean(fullSummary);
     const highlightTerms = useMemo(
         () => extractHighlightTerms(searchQuery || ''),

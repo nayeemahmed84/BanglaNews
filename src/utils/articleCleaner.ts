@@ -104,6 +104,7 @@ export interface LearnedCleanerProfile {
     learnedMediaUrls: Set<string>;
     learnedPrefixes: Set<string>;
     learnedSuffixes: Set<string>;
+    learnedLeadingSymbols: Set<string>;
     userNoisePatterns: Set<string>;
 }
 
@@ -114,6 +115,7 @@ export interface CleanerObservation {
     bodyMediaUrls: string[];
     inlinePrefixCandidates: string[];
     inlineSuffixCandidates: string[];
+    leadingSymbolCandidates: string[];
 }
 
 export const createEmptyLearnedProfile = (): LearnedCleanerProfile => ({
@@ -122,6 +124,7 @@ export const createEmptyLearnedProfile = (): LearnedCleanerProfile => ({
     learnedMediaUrls: new Set(),
     learnedPrefixes: new Set(),
     learnedSuffixes: new Set(),
+    learnedLeadingSymbols: new Set(),
     userNoisePatterns: new Set(),
 });
 
@@ -132,6 +135,7 @@ export const createEmptyCleanerObservation = (): CleanerObservation => ({
     bodyMediaUrls: [],
     inlinePrefixCandidates: [],
     inlineSuffixCandidates: [],
+    leadingSymbolCandidates: [],
 });
 
 /**
@@ -314,8 +318,33 @@ const STANDALONE_READ_MORE_LINE_REGEX = /^(?:আর[োও]\s*প\u09DCুন|�
 // Social embed placeholders, loading stubs & reading-time/view-count metadata pills
 const EMBED_OR_UI_STUB_REGEX = /^(?:view\s*this\s*post\s*on\s*(?:instagram|facebook|x|twitter|threads)|loading\.{0,3}|লোড\s*হচ্ছে\.{0,3}|ভিডিও\s*দেখুন|আর[োও]\s*ভিডিও|ফটো\s*গ্যালারি|লাইভ\s*দেখুন|watch\s*(?:video|live)|photo\s*gallery|related\s*video|প\u09DCতে\s*সম\u09DF\s*লাগবে\s*[০-৯0-9]+\s*মিনিট|[০-৯0-9]+\s*মিনিট\s*প\u09DCা|[০-৯0-9]+\s*min(?:ute)?s?\s*read|[০-৯0-9.,kKmM]+\s*(?:views|বার\s*পঠিত)|(?:ট্যাগ|বিষ\u09DF|বিভাগ|tags?|topics?|category|filed\s*under)\s*:\s*\S.{0,120})$/i;
 
+// Decorative arrows, pointers, geometric bullets, dingbats, box-drawing, and icon-font PUA glyphs
+const DECORATIVE_ARROW_CLASS = '[\\u2190-\\u2199\\u21D0-\\u21D9\\u2794\\u2799-\\u279F\\u27A1-\\u27AF\\u25B6\\u25B8\\u25BA\\u25C0\\u25C2\\u25C4\\u00BB\\u203A]';
+const NON_PROSE_SYMBOL_CLASS = '[\\u2190-\\u21FF\\u2500-\\u25FF\\u2600-\\u27BF\\u2B00-\\u2BFF\\uE000-\\uF8FF\\u00BB\\u203A\\u2022\\u00B7]';
+const ASCII_SEP_CHAR_CLASS = '[>|*~=/\\\\:;.,।\\-–—+]';
+const LEADING_NON_PROSE_RUN_REGEX = new RegExp(
+    `^(?:\\s*(?:${NON_PROSE_SYMBOL_CLASS}+(?:\\s*${NON_PROSE_SYMBOL_CLASS}+)*|${ASCII_SEP_CHAR_CLASS}{2,}|${ASCII_SEP_CHAR_CLASS}(?=\\s)))+`
+);
+const REPEATED_DECORATIVE_ARROWS_REGEX = new RegExp(`${DECORATIVE_ARROW_CLASS}(?:\\s*${DECORATIVE_ARROW_CLASS})+`, 'g');
+const STANDALONE_DECORATIVE_SYMBOL_REGEX = new RegExp(`^(?:${NON_PROSE_SYMBOL_CLASS}|[\\s\\-–—|>*~=/\\\\:;.,।+!?])+$`);
+
+/**
+ * Strips leading non-prose symbol/punctuation runs (e.g. "→ → → ", ">>> ", "*** ", "● ", "❖ ",
+ * icon-font PUA glyphs) and repeated arrow runs (2+ arrows separated only by spaces),
+ * while preserving legitimate sentence openers ("...", quotes, brackets, currency, "-5%", "+10%")
+ * and single mid-sentence arrows such as "ঢাকা → চট্টগ্রাম".
+ */
+export const stripLeadingDecorativeSymbols = (rawText: string): string => {
+    if (!rawText) return rawText;
+    return rawText
+        .replace(LEADING_NON_PROSE_RUN_REGEX, '')
+        .replace(REPEATED_DECORATIVE_ARROWS_REGEX, ' ')
+        .replace(/ {2,}/g, ' ')
+        .trim();
+};
+
 // Breadcrumb or pipe-delimited navigation bars (e.g. "প্রচ্ছদ > জাতীয় > শিক্ষা", "Home / News / Tech")
-const BREADCRUMB_OR_NAV_REGEX = /^(?:[\u0980-\u09FFa-zA-Z0-9\s-]{2,28}(?:\s*(?:>|»|›|\||\/)\s*[\u0980-\u09FFa-zA-Z0-9\s-]{2,28}){2,})$/;
+const BREADCRUMB_OR_NAV_REGEX = /^(?:[\u0980-\u09FFa-zA-Z0-9\s-]{2,28}(?:\s*(?:>|»|›|→|←|⇒|➜|➔|➤|►|▸|▶|\||\/)\s*[\u0980-\u09FFa-zA-Z0-9\s-]{2,28}){2,})$/;
 
 // Positive journalistic prose signals (attribution verbs, reporting phrases, quoted speech)
 const JOURNALISTIC_VERB_REGEX = /(?:বলেন|জানান|জানিয়েছেন|উল্লেখ\s*করেন|বলা\s*হয়|জানা\s*গেছে|অভিযোগ\s*করেন|দাবি\s*করেন|নিশ্চিত\s*করেছেন|জানানো\s*হয়েছে|ঘোষণা\s*করেছেন|ব্যাখ্যা\s*করেন|জানিয়েছে|হয়েছে|করেছে|করেন|রয়েছে|said|told|reported|according\s+to|stated|announced|confirmed)/i;
@@ -344,6 +373,7 @@ export interface TextBlockClassification {
 
 export interface BoilerplateOptions {
     learnedHashes?: Set<string> | null;
+    learnedLeadingSymbols?: Set<string> | null;
     onRemovedElement?: (el: Element) => void;
     onSuspectBlock?: (text: string) => void;
 }
@@ -351,6 +381,7 @@ export interface BoilerplateOptions {
 export interface CleanInlineNoiseOptions {
     learnedPrefixes?: Set<string> | null;
     learnedSuffixes?: Set<string> | null;
+    learnedLeadingSymbols?: Set<string> | null;
 }
 
 export interface DeduplicateOptions {
@@ -439,6 +470,17 @@ export const classifyTextBlock = (
                 reasons: ['learned-fingerprint'],
             };
         }
+    }
+
+    // Standalone decorative arrow/symbol blocks (e.g. "→", "→ → →", "•••")
+    if (text.length <= 40 && STANDALONE_DECORATIVE_SYMBOL_REGEX.test(text)) {
+        return {
+            score: 4.5,
+            proseScore: 0,
+            isBoilerplate: true,
+            isSuspect: true,
+            reasons: ['decorative-symbol-only'],
+        };
     }
 
     // Standalone in-article ad-slot labels (e.g. "বিজ্ঞাপন", "Advertisement", "Sponsored")
@@ -676,7 +718,7 @@ export const stripBoilerplateBlocksFromRoot = (
 ): void => {
     if (!root) return;
 
-    const { learnedHashes = null, onRemovedElement, onSuspectBlock } = options;
+    const { learnedHashes = null, learnedLeadingSymbols = null, onRemovedElement, onSuspectBlock } = options;
     const candidates = collectLeafTextBlocks(root);
     if (candidates.length === 0) return;
 
@@ -689,7 +731,12 @@ export const stripBoilerplateBlocksFromRoot = (
             .reduce((sum, a) => sum + normalizeBanglaText(a.textContent).length, 0);
         const linkRatio = totalLen > 0 ? linkLen / totalLen : 0;
         const position: 'edge' | 'middle' = idx <= 1 || idx >= candidates.length - 2 ? 'edge' : 'middle';
-        const classification = classifyTextBlock(text, { position, linkRatio, learnedHashes, dominantScript });
+        const isLearnedSymbolBlock = Boolean(
+            learnedLeadingSymbols && learnedLeadingSymbols.size > 0 && text.length <= 24 && learnedLeadingSymbols.has(text)
+        );
+        const classification = isLearnedSymbolBlock
+            ? { score: 8, proseScore: 0, isBoilerplate: true, isSuspect: true, reasons: ['learned-leading-symbol'] }
+            : classifyTextBlock(text, { position, linkRatio, learnedHashes, dominantScript });
         if (onSuspectBlock && (classification.isSuspect || (position === 'edge' && classification.proseScore === 0 && text.length < 120))) {
             onSuspectBlock(text);
         }
@@ -1020,6 +1067,13 @@ const NAMED_HTML_ENTITIES: Record<string, string> = {
     raquo: '»',
     lsaquo: '‹',
     rsaquo: '›',
+    rarr: '→',
+    larr: '←',
+    uarr: '↑',
+    darr: '↓',
+    harr: '↔',
+    rArr: '⇒',
+    lArr: '⇐',
     bull: '•',
     middot: '·',
     copy: '©',
@@ -1218,6 +1272,8 @@ export const polishInlinePunctuation = (rawText: string): string => {
     const hasTrailingSpace = /\s$/.test(rawText);
     let cleaned = decodeStrayHtmlEntities(rawText)
         .replace(/\u00A0/g, ' ')
+        // Collapse repeated decorative arrow runs (e.g. "→ → →") while preserving single mid-sentence arrows
+        .replace(REPEATED_DECORATIVE_ARROWS_REGEX, ' ')
         // Stray space before Bangla dari, comma, semicolon, question/exclamation mark
         .replace(/\s+([।,;?!])/g, '$1')
         // Missing space after Bangla dari or comma when glued directly to the next word
@@ -1241,11 +1297,79 @@ const getLastMeaningfulChild = (el: Element): ChildNode | null => {
     return curr;
 };
 
-const INLINE_PREFIX_CANDIDATE_REGEX = /^([^\s।.?!][^।.?!]{2,34}?)\s*[:\-–—|]\s+\S/;
+const INLINE_PREFIX_DELIMITER_CLASS = '[:\\-–—|→←⇒➜➔➤►▸▶»›>]';
+const INLINE_PREFIX_CANDIDATE_REGEX = new RegExp(`^([^\\s।.?!][^।.?!]{2,34}?)\\s*${INLINE_PREFIX_DELIMITER_CLASS}+\\s+\\S`);
 const INLINE_SUFFIX_CANDIDATE_REGEX = /(?:\s*[—–\-|/]\s*|\s*[\(\[])([^\s।.?!][^।.?!]{1,34}?)(?:[\)\]])?\s*\.?\s*$/;
 
 const normalizeInlineTag = (raw: string): string =>
-    normalizeBanglaText(raw).toLowerCase().replace(/^[\s:,\-–—|/(\[]+|[\s:,\-–—|/)\].]+$/g, '').trim();
+    normalizeBanglaText(raw).toLowerCase().replace(/^[\s:,\-–—|/(\[→←⇒➜➔➤►▸▶»›>]+|[\s:,\-–—|/)\].→←⇒➜➔➤►▸▶»›>]+$/g, '').trim();
+
+/**
+ * Extracts short leading non-prose symbol prefixes (even 1-char glyphs like "→", "❖",
+ * icon-font PUA chars, or ">>>") from text nodes and leading inline wrapper nodes
+ * so recurring site-specific layout artifacts are self-learned without any 12-char limit.
+ */
+export const extractLeadingSymbolCandidates = (
+    root: Element | null | undefined
+): string[] => {
+    if (!root) return [];
+    const found = new Set<string>();
+    const blocks = Array.from(root.querySelectorAll('p, div, li, blockquote'))
+        .filter((el) => {
+            if (!root.contains(el)) return false;
+            if (el.querySelector('p, div, blockquote, ul, ol')) return false;
+            return normalizeBanglaText(el.textContent).length > 0;
+        })
+        .slice(0, 6);
+
+    for (const el of blocks) {
+        // Standalone symbol-only block (e.g. "<p>→ → →</p>", "<div>\uE901</div>")
+        const fullText = normalizeBanglaText(el.textContent);
+        if (fullText && fullText.length <= 24 && STANDALONE_DECORATIVE_SYMBOL_REGEX.test(fullText)) {
+            found.add(fullText);
+            continue;
+        }
+
+        // Walk leading inline symbol nodes / text nodes inside the paragraph
+        let curr: ChildNode | null = el.firstChild;
+        let steps = 0;
+        while (curr && steps++ < 6) {
+            if (curr.nodeType === 3) {
+                const raw = curr.textContent || '';
+                if (!raw.trim()) {
+                    curr = curr.nextSibling;
+                    continue;
+                }
+                const match = raw.match(LEADING_NON_PROSE_RUN_REGEX);
+                if (match) {
+                    const sym = normalizeBanglaText(match[0]);
+                    if (sym && sym.length <= 24) {
+                        found.add(sym);
+                    }
+                    if (!raw.slice(match[0].length).trim()) {
+                        curr = curr.nextSibling;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (curr.nodeType === 1) {
+                const childEl = curr as Element;
+                if (childEl.querySelector('img, video, audio')) break;
+                const childText = normalizeBanglaText(childEl.textContent);
+                if (childText && childText.length <= 24 && STANDALONE_DECORATIVE_SYMBOL_REGEX.test(childText)) {
+                    found.add(childText);
+                    curr = curr.nextSibling;
+                    continue;
+                }
+                break;
+            }
+            break;
+        }
+    }
+
+    return Array.from(found);
+};
 
 /**
  * Extracts short delimiter-separated leading prefix (from paragraph 1) and
@@ -1300,7 +1424,7 @@ export const cleanInlineNoiseInRoot = (
     options: CleanInlineNoiseOptions = {}
 ): void => {
     if (!root) return;
-    const { learnedPrefixes = null, learnedSuffixes = null } = options;
+    const { learnedPrefixes = null, learnedSuffixes = null, learnedLeadingSymbols = null } = options;
 
     const paragraphs = Array.from(root.querySelectorAll('p'));
     if (paragraphs.length === 0) return;
@@ -1410,6 +1534,61 @@ export const cleanInlineNoiseInRoot = (
     // Unwrap leading whitespace text nodes
     trimLeadingEmptyTextNodes(firstP);
 
+    // Strip leading decorative arrow/symbol noise (e.g. "<span>→</span><span>→</span>", "→ → → ", ">>> ",
+    // icon-font PUA glyphs, or source-learned leading symbols) across paragraphs
+    const matchesLeadingSymbol = (txt: string): boolean =>
+        Boolean(
+            txt &&
+                txt.length <= 24 &&
+                (STANDALONE_DECORATIVE_SYMBOL_REGEX.test(txt) ||
+                    (learnedLeadingSymbols && learnedLeadingSymbols.has(txt)))
+        );
+
+    for (const p of paragraphs) {
+        if (!root.contains(p)) continue;
+        let symGuard = 0;
+        while (symGuard++ < 8) {
+            trimLeadingEmptyTextNodes(p);
+            const first = p.firstChild;
+            if (!first) break;
+            if (first.nodeType === 1) {
+                const firstEl = first as Element;
+                if (firstEl.querySelector('img, video, audio')) break;
+                const elText = normalizeBanglaText(firstEl.textContent);
+                if (matchesLeadingSymbol(elText)) {
+                    firstEl.remove();
+                    continue;
+                }
+                break;
+            }
+            if (first.nodeType === 3) {
+                const raw = first.textContent || '';
+                let stripped = raw.replace(LEADING_NON_PROSE_RUN_REGEX, '');
+                if (stripped === raw && learnedLeadingSymbols && learnedLeadingSymbols.size > 0) {
+                    const trimmedLead = raw.trimStart();
+                    for (const sym of learnedLeadingSymbols) {
+                        if (sym && trimmedLead.startsWith(sym)) {
+                            const after = trimmedLead.slice(sym.length);
+                            // Ensure symbol isn't part of a longer word/number if it contains letters
+                            if (!/[\p{L}\p{N}]/u.test(sym) || /^\s|^$/.test(after)) {
+                                stripped = after.trimStart();
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (stripped !== raw) {
+                    first.textContent = stripped;
+                    if (!stripped.trim()) {
+                        first.remove();
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+    }
+
     // Strip leading desk prefix or learned source prefix wrapped in <strong>/<b>/<span> (e.g. "<strong>অনলাইন ডেস্ক:</strong> ...")
     if (firstP.firstChild && firstP.firstChild.nodeType === 1) {
         const firstEl = firstP.firstChild as Element;
@@ -1447,7 +1626,7 @@ export const cleanInlineNoiseInRoot = (
                 const normPrefix = normalizeInlineTag(prefixMatch[1]);
                 if (normPrefix && learnedPrefixes.has(normPrefix)) {
                     const delimiterEnd = leadText.indexOf(prefixMatch[1]) + prefixMatch[1].length;
-                    const afterPrefix = leadText.slice(delimiterEnd).replace(/^\s*[:\-–—|]+\s*/, '').trim();
+                    const afterPrefix = leadText.slice(delimiterEnd).replace(new RegExp(`^\\s*${INLINE_PREFIX_DELIMITER_CLASS}+\\s*`), '').trim();
                     if (afterPrefix.length >= 15) {
                         leadText = afterPrefix;
                         leadNode.textContent = leadText;

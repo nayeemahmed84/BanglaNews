@@ -12,6 +12,7 @@ export const SUSPECT_BOILERPLATE_THRESHOLD = 2;
 export const SELECTOR_LEARNING_THRESHOLD = 2;
 export const MEDIA_LEARNING_THRESHOLD = 3;
 export const INLINE_PATTERN_THRESHOLD = 3;
+export const LEADING_SYMBOL_THRESHOLD = 2;
 export const USER_PATTERN_THRESHOLD = 1;
 export const GLOBAL_CLEANER_SOURCE_ID = '*';
 
@@ -24,6 +25,7 @@ type CleanerPatternType =
     | 'media_url'
     | 'inline_prefix'
     | 'inline_suffix'
+    | 'leading_symbol'
     | 'suspect_hash'
     | 'user_text';
 
@@ -194,6 +196,11 @@ export async function getLearnedCleanerProfile(
                 case 'inline_suffix':
                     if (count >= INLINE_PATTERN_THRESHOLD) {
                         profile.learnedSuffixes.add(row.pattern_value);
+                    }
+                    break;
+                case 'leading_symbol':
+                    if (count >= LEADING_SYMBOL_THRESHOLD) {
+                        profile.learnedLeadingSymbols.add(row.pattern_value);
                     }
                     break;
                 case 'user_text':
@@ -457,6 +464,13 @@ export async function recordCleanerObservations(
     for (const suffix of observation.inlineSuffixCandidates || []) {
         if (suffix && suffix.length >= 2 && suffix.length <= 35) {
             addPattern('inline_suffix', suffix, suffix);
+        }
+    }
+
+    for (const sym of observation.leadingSymbolCandidates || []) {
+        const cleanSym = normalizeBanglaText(sym);
+        if (cleanSym && cleanSym.length >= 1 && cleanSym.length <= 24) {
+            addPattern('leading_symbol', cleanSym, cleanSym);
         }
     }
 

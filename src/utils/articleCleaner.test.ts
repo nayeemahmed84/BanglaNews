@@ -9,6 +9,8 @@ import {
     formatArticleHtmlForReadability,
     decodeStrayHtmlEntities,
     stripUserNoiseFromString,
+    stripLeadingDecorativeSymbols,
+    extractLeadingSymbolCandidates,
 } from './articleCleaner';
 import { cleanArticleDom, extractArticleFromHtml, scrapeArticle } from '../services/articleScraper';
 import { setupTestDatabase } from '../services/database/testHelpers';
@@ -639,5 +641,127 @@ describe('articleCleaner advanced intelligence (prose island, inline surgery, de
         await removeUserCleanerPattern('prothomalo', 'এক্সক্লুসিভ-ট্যাগ');
         const afterUndo = await getLearnedCleanerProfile('prothomalo');
         expect(afterUndo.userNoisePatterns.has('এক্সক্লুসিভ-ট্যাগ')).toBe(false);
+    });
+
+    it('strips leading decorative arrows, standalone arrow blocks, and double-encoded arrow entities while keeping single mid-sentence arrows', () => {
+        expect(
+            stripLeadingDecorativeSymbols('→ → → বাবা-মায়ের প্রতি অভিনেতা চঞ্চল চৌধুরীর শ্রদ্ধা-ভালোবাসার কথা সবারই জানা।')
+        ).toBe('বাবা-মায়ের প্রতি অভিনেতা চঞ্চল চৌধুরীর শ্রদ্ধা-ভালোবাসার কথা সবারই জানা।');
+
+        // Single mid-sentence route arrow is preserved
+        expect(stripLeadingDecorativeSymbols('ঢাকা → চট্টগ্রাম ট্রেন চলাচল স্বাভাবিক হয়েছে।')).toBe(
+            'ঢাকা → চট্টগ্রাম ট্রেন চলাচল স্বাভাবিক হয়েছে।'
+        );
+
+        expect(classifyTextBlock('→ → →').isBoilerplate).toBe(true);
+        expect(decodeStrayHtmlEntities('&rarr; &rarr; &rarr; শুরু')).toBe('→ → → শুরু');
+
+        const html = `
+            <article>
+                <p>→ → →</p>
+                <p><span>→</span><span>→</span><span>→</span> বাবা-মায়ের প্রতি অভিনেতা চঞ্চল চৌধুরীর শ্রদ্ধা-ভালোবাসার কথা সবারই জানা।</p>
+                <p>&amp;rarr; &amp;rarr; &amp;rarr; তিনি প্রায়ই বাবাকে নিয়ে সামাজিক যোগাযোগমাধ্যমে পোস্ট করেন।</p>
+                <p>আজ ঢাকা → চট্টগ্রাম রুটে নতুন ট্রেন চালু হয়েছে।</p>
+                <p><strong>ঢাকা</strong> → চট্টগ্রাম রুটে যাত্রী বেড়েছে।</p>
+            </article>
+        `;
+        const cleaned = cleanArticleDom(html);
+        expect(cleaned).not.toContain('→ → →');
+        expect(cleaned).not.toContain('&rarr;');
+        expect(cleaned).toContain('বাবা-মায়ের প্রতি অভিনেতা চঞ্চল চৌধুরীর শ্রদ্ধা-ভালোবাসার কথা সবারই জানা।');
+        expect(cleaned).toContain('তিনি প্রায়ই বাবাকে নিয়ে সামাজিক যোগাযোগমাধ্যমে পোস্ট করেন।');
+        expect(cleaned).toContain('ঢাকা → চট্টগ্রাম রুটে নতুন ট্রেন চালু হয়েছে।');
+        expect(cleaned).toContain('<strong>ঢাকা</strong> → চট্টগ্রাম রুটে যাত্রী বেড়েছে।');
+    });
+
+    it('strips generic leading non-prose runs while preserving quotes, brackets, currency, signed numbers, and handles', () => {
+        expect(stripLeadingDecorativeSymbols('>>> ব্রেকিং খবর এসেছে।')).toBe('ব্রেকিং খবর এসেছে।');
+        expect(stripLeadingDecorativeSymbols('*** গুরুত্বপূর্ণ আপডেট।')).toBe('গুরুত্বপূর্ণ আপডেট।');
+        expect(stripLeadingDecorativeSymbols('● ● ঢাকায় বৃষ্টি শুরু।')).toBe('ঢাকায় বৃষ্টি শুরু।');
+        expect(stripLeadingDecorativeSymbols('❖ আজকের প্রধান সংবাদ।')).toBe('আজকের প্রধান সংবাদ।');
+        expect(stripLeadingDecorativeSymbols('\uE901 আজকের প্রতিবেদন।')).toBe('আজকের প্রতিবেদন।');
+        expect(stripLeadingDecorativeSymbols('| আজকের খবর।')).toBe('আজকের খবর।');
+
+        // Legitimate openers must remain untouched
+        expect(stripLeadingDecorativeSymbols('-5% কমেছে মূল্যস্ফীতি।')).toBe('-5% কমেছে মূল্যস্ফীতি।');
+        expect(stripLeadingDecorativeSymbols('+10% বেড়েছে রপ্তানি।')).toBe('+10% বেড়েছে রপ্তানি।');
+        expect(stripLeadingDecorativeSymbols('“আমি আসব,” বললেন তিনি।')).toBe('“আমি আসব,” বললেন তিনি।');
+        expect(stripLeadingDecorativeSymbols('(ইউএনবি) আজ বৈঠক হয়েছে।')).toBe('(ইউএনবি) আজ বৈঠক হয়েছে।');
+        expect(stripLeadingDecorativeSymbols('৳৫০০ কোটি বরাদ্দ দেওয়া হয়েছে।')).toBe('৳৫০০ কোটি বরাদ্দ দেওয়া হয়েছে।');
+        expect(stripLeadingDecorativeSymbols('@user এর পোস্টটি ভাইরাল হয়েছে।')).toBe('@user এর পোস্টটি ভাইরাল হয়েছে।');
+    });
+
+    it('self-learns short leading symbol artifacts across 2 distinct articles and arrow-delimited prefixes across 3 distinct articles', async () => {
+        await setupTestDatabase();
+        clearLearnedBoilerplateCache();
+
+        const art1 = `
+            <article>
+                <p>❖ রাজধানীতে শীতের তীব্রতা বাড়ায় জনজীবনে প্রভাব পড়েছে বলে আবহাওয়া অফিস জানিয়েছে।</p>
+            </article>
+        `;
+        const art2 = `
+            <article>
+                <p>❖ দেশের রপ্তানি আয় চলতি মাসে উল্লেখযোগ্য হারে বৃদ্ধি পেয়েছে বলে বাণিজ্য মন্ত্রণালয় জানিয়েছে।</p>
+            </article>
+        `;
+
+        // Extract observations before cleaning (same flow as cleanArticleDom)
+        const doc1 = new DOMParser().parseFromString(art1, 'text/html');
+        expect(extractLeadingSymbolCandidates(doc1.body)).toContain('❖');
+
+        const obs1 = createEmptyCleanerObservation();
+        cleanArticleDom(art1, { observations: obs1 });
+        expect(obs1.leadingSymbolCandidates).toContain('❖');
+
+        // Re-observing the same article must NOT prematurely promote `❖`
+        await recordCleanerObservations('symbol-portal', 'sym-1', obs1);
+        await recordCleanerObservations('symbol-portal', 'sym-1', obs1);
+        let profile = await getLearnedCleanerProfile('symbol-portal');
+        expect(profile.learnedLeadingSymbols.has('❖')).toBe(false);
+
+        // Second distinct article promotes `❖` automatically (no 12-char limit!)
+        const obs2 = createEmptyCleanerObservation();
+        cleanArticleDom(art2, { observations: obs2 });
+        await recordCleanerObservations('symbol-portal', 'sym-2', obs2);
+        profile = await getLearnedCleanerProfile('symbol-portal');
+        expect(profile.learnedLeadingSymbols.has('❖')).toBe(true);
+
+        // Arrow/chevron-delimited leading word prefix self-learns across 3 distinct articles
+        const makePrefixed = (body: string) => `<article><p>রাইজিংবিডি » ${body}</p></article>`;
+        const samples = [
+            makePrefixed('খুলনায় নতুন কৃষি গবেষণা কেন্দ্র স্থাপনের উদ্যোগ নেওয়া হয়েছে বলে সূত্র জানিয়েছে।'),
+            makePrefixed('সিলেটে পর্যটন খাতে নতুন বিনিয়োগ বাড়ছে বলে সংশ্লিষ্ট কর্মকর্তারা জানিয়েছেন।'),
+            makePrefixed('চট্টগ্রামে বন্দর কার্যক্রম স্বাভাবিক গতিতে চলছে বলে কর্তৃপক্ষ নিশ্চিত করেছে।'),
+        ];
+        for (let i = 0; i < samples.length; i++) {
+            const obs = createEmptyCleanerObservation();
+            cleanArticleDom(samples[i], { observations: obs });
+            await recordCleanerObservations('delim-portal', `delim-${i + 1}`, obs);
+        }
+        const delimProfile = await getLearnedCleanerProfile('delim-portal');
+        expect(delimProfile.learnedPrefixes.has('রাইজিংবিডি')).toBe(true);
+
+        const cleanedNext = cleanArticleDom(
+            makePrefixed('রাজশাহীতে নতুন শিক্ষাপ্রতিষ্ঠান উদ্বোধন করা হয়েছে বলে মন্ত্রণালয় জানিয়েছে।'),
+            { learnedProfile: delimProfile }
+        );
+        expect(cleanedNext).not.toContain('রাইজিংবিডি »');
+        expect(cleanedNext).toContain('রাজশাহীতে নতুন শিক্ষাপ্রতিষ্ঠান উদ্বোধন করা হয়েছে বলে মন্ত্রণালয় জানিয়েছে।');
+
+        // Normal Bangla news opening words without delimiters must NEVER be learned as prefixes
+        const plainSamples = [
+            '<article><p>রাজধানীতে আজ সকাল থেকে বৃষ্টি শুরু হয়েছে এবং যানবাহন চলাচল কিছুটা ধীর।</p></article>',
+            '<article><p>রাজধানীতে নতুন মেট্রোরেল স্টেশন চালু হওয়ায় যাত্রীদের যাতায়াত সহজ হয়েছে।</p></article>',
+            '<article><p>রাজধানীতে বায়ুদূষণ রোধে বিশেষ অভিযান শুরু করেছে পরিবেশ অধিদপ্তর।</p></article>',
+        ];
+        for (let i = 0; i < plainSamples.length; i++) {
+            const obs = createEmptyCleanerObservation();
+            cleanArticleDom(plainSamples[i], { observations: obs });
+            await recordCleanerObservations('plain-portal', `plain-${i + 1}`, obs);
+        }
+        const plainProfile = await getLearnedCleanerProfile('plain-portal');
+        expect(plainProfile.learnedPrefixes.size).toBe(0);
+        expect(plainProfile.learnedLeadingSymbols.size).toBe(0);
     });
 });
