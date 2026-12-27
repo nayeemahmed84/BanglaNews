@@ -603,24 +603,36 @@ export function buildContextSnippet(
     return truncateCodePoints(cleanContent, maxChars);
 }
 
+export interface HighlightSegment {
+    text: string;
+    matched: boolean;
+}
+
 /**
- * Highlights matching terms in `text` using `<mark>...</mark>` while safely HTML-escaping
- * all non-tag text. Works across Unicode case folding, NFC/NFD normalization, diacritics,
- * Arabic harakat, CJK, Bengali, and never corrupts HTML entities like `&amp;`.
+ * Extracts normalized positive search terms from a raw query string for highlighting.
+ * Excludes `-negated` terms, boolean operators (`OR`, `AND`), and lone punctuation.
  */
-export function highlightSearchTerms(text: string, terms: readonly string[]): string {
-    if (!text) return '';
+export function extractHighlightTerms(rawQuery: string): string[] {
+    if (!rawQuery?.trim()) return [];
+    return parseSearchQuery(rawQuery).positiveTerms;
+}
+
+/**
+ * Finds merged UTF-16 [start, end) match spans in `text` for normalized `terms`.
+ */
+function findMatchSpans(text: string, terms: readonly string[]): [number, number][] {
+    if (!text) return [];
     const normalizedTerms = Array.from(
         new Set(terms.map((t) => normalizeForSearch(t)).filter(Boolean))
     ).sort((a, b) => b.length - a.length); // longest terms first
 
     if (normalizedTerms.length === 0) {
-        return escapeHtml(text);
+        return [];
     }
 
     const { normalized, ranges } = buildNormalizedIndexMap(text);
     if (!normalized || ranges.length === 0) {
-        return escapeHtml(text);
+        return [];
     }
 
     const matchSpans: [number, number][] = [];
@@ -638,7 +650,7 @@ export function highlightSearchTerms(text: string, terms: readonly string[]): st
     }
 
     if (matchSpans.length === 0) {
-        return escapeHtml(text);
+        return [];
     }
 
     // Merge overlapping or adjacent spans
@@ -651,6 +663,46 @@ export function highlightSearchTerms(text: string, terms: readonly string[]): st
         } else if (span[1] > last[1]) {
             last[1] = span[1];
         }
+    }
+    return merged;
+}
+
+/**
+ * Splits `text` into plain-text segments marked as matched or unmatched for safe React rendering
+ * (avoids `dangerouslySetInnerHTML` and DOMPurify overhead).
+ */
+export function splitTextBySearchTerms(text: string, terms: readonly string[]): HighlightSegment[] {
+    if (!text) return [];
+    const merged = findMatchSpans(text, terms);
+    if (merged.length === 0) {
+        return [{ text, matched: false }];
+    }
+
+    const segments: HighlightSegment[] = [];
+    let cursor = 0;
+    for (const [start, end] of merged) {
+        if (start > cursor) {
+            segments.push({ text: text.slice(cursor, start), matched: false });
+        }
+        segments.push({ text: text.slice(start, end), matched: true });
+        cursor = end;
+    }
+    if (cursor < text.length) {
+        segments.push({ text: text.slice(cursor), matched: false });
+    }
+    return segments;
+}
+
+/**
+ * Highlights matching terms in `text` using `<mark>...</mark>` while safely HTML-escaping
+ * all non-tag text. Works across Unicode case folding, NFC/NFD normalization, diacritics,
+ * Arabic harakat, CJK, Bengali, and never corrupts HTML entities like `&amp;`.
+ */
+export function highlightSearchTerms(text: string, terms: readonly string[]): string {
+    if (!text) return '';
+    const merged = findMatchSpans(text, terms);
+    if (merged.length === 0) {
+        return escapeHtml(text);
     }
 
     // Reconstruct HTML with escaped segments and <mark> tags

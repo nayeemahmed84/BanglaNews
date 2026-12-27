@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import NewsCard from './NewsCard';
 import { ChevronDown, ChevronUp, Layers, CheckCheck, Check, Sparkles, Loader2 } from 'lucide-react';
 import { formatPublicationTime } from '../utils/dateUtils';
+import { extractHighlightTerms, splitTextBySearchTerms } from '../utils/searchUtils';
 import {
     synthesizeStoryCluster,
     type ClusterSynthesisPayload,
@@ -25,6 +26,7 @@ interface StoryClusterProps {
     onArticleClick: (article: NewsArticle) => void;
     onOpenPhotoCard?: (article: NewsArticle) => void;
     onMarkAllRead?: (cluster: NewsCluster) => void;
+    searchQuery?: string;
 }
 
 const StoryCluster = ({
@@ -35,13 +37,32 @@ const StoryCluster = ({
     onToggleBookmark,
     onArticleClick,
     onOpenPhotoCard,
-    onMarkAllRead
+    onMarkAllRead,
+    searchQuery
 }: StoryClusterProps) => {
     const [isExpanded, setIsExpanded] = useState(true);
     const [showSynthesis, setShowSynthesis] = useState(false);
     const [synthesisLoading, setSynthesisLoading] = useState(false);
     const [synthesis, setSynthesis] = useState<ClusterSynthesisPayload | null>(null);
     const { primary, related = [], count, sources = [] } = cluster;
+    const highlightTerms = useMemo(
+        () => extractHighlightTerms(searchQuery || ''),
+        [searchQuery]
+    );
+    const renderHighlighted = (text: string) => {
+        if (!text || highlightTerms.length === 0) return text;
+        const segments = splitTextBySearchTerms(text, highlightTerms);
+        if (segments.length === 1 && !segments[0].matched) return text;
+        return segments.map((seg, idx) =>
+            seg.matched ? (
+                <mark key={idx} className="search-highlight">
+                    {seg.text}
+                </mark>
+            ) : (
+                seg.text
+            )
+        );
+    };
 
     const allArticles = [primary, ...related].filter(Boolean);
 
@@ -222,6 +243,7 @@ const StoryCluster = ({
                     onOpenPhotoCard={onOpenPhotoCard}
                     onClick={() => onArticleClick(primary)}
                     topAction={markAllReadButton}
+                    searchQuery={searchQuery}
                 />
             </div>
 
@@ -238,7 +260,7 @@ const StoryCluster = ({
                             >
                                 <div className="related-meta">
                                     <span className="related-source" style={{ color: item.sourceColor }}>
-                                        {item.source}
+                                        {renderHighlighted(item.source)}
                                     </span>
                                     <span className="related-dot">•</span>
                                     <span className="related-time">
@@ -251,7 +273,7 @@ const StoryCluster = ({
                                         </span>
                                     )}
                                 </div>
-                                <h4 className="related-title">{item.title}</h4>
+                                <h4 className="related-title">{renderHighlighted(item.title)}</h4>
                             </button>
                         );
                     })}

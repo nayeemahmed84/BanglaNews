@@ -1575,6 +1575,7 @@ function App() {
                               onArticleClick={handleCardClick}
                               onOpenPhotoCard={setShareCardNews}
                               onMarkAllRead={handleMarkClusterRead}
+                              searchQuery={searchQuery}
                             />
                           ) : (
                             <div
@@ -1593,6 +1594,7 @@ function App() {
                                 }}
                                 onMarkAsRead={() => handleMarkArticleRead(item.primary)}
                                 onOpenPhotoCard={setShareCardNews}
+                                searchQuery={searchQuery}
                               />
                             </div>
                           )}
@@ -1656,6 +1658,7 @@ function App() {
                           onArticleClick={handleCardClick}
                           onOpenPhotoCard={setShareCardNews}
                           onMarkAllRead={handleMarkClusterRead}
+                          searchQuery={searchQuery}
                         />
                       ) : (
                         <div
@@ -1674,6 +1677,7 @@ function App() {
                             }}
                             onMarkAsRead={() => handleMarkArticleRead(item.primary)}
                             onOpenPhotoCard={setShareCardNews}
+                            searchQuery={searchQuery}
                           />
                         </div>
                       );

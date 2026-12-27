@@ -414,3 +414,17 @@
     background: rgba(245, 158, 11, 0.2);
     color: #fbbf24;
 }
+
+.search-highlight {
+    background: rgba(250, 204, 21, 0.45);
+    color: inherit;
+    padding: 0 2px;
+    border-radius: 3px;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+}
+
+[data-theme='dark'] .search-highlight {
+    background: rgba(250, 204, 21, 0.32);
+    color: #fef08a;
+}

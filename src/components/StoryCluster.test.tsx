@@ -140,4 +140,32 @@ describe('StoryCluster mark-all-read action', () => {
             'bookmark-btn',
         ]);
     });
+
+    it('highlights matched search keywords in primary card and expanded related articles', () => {
+        const { container } = render(
+            <StoryCluster
+                cluster={sampleCluster}
+                isRead={false}
+                readIds={new Set()}
+                isBookmarked={false}
+                onToggleBookmark={() => {}}
+                onArticleClick={() => {}}
+                searchQuery="মেট্রোরেল বিবিসি"
+            />
+        );
+
+        const primaryMarks = Array.from(
+            container.querySelectorAll('.primary-article .card-title mark.search-highlight')
+        ).map((el) => el.textContent);
+        const relatedTitleMarks = Array.from(
+            container.querySelectorAll('.related-title mark.search-highlight')
+        ).map((el) => el.textContent);
+        const relatedSourceMarks = Array.from(
+            container.querySelectorAll('.related-source mark.search-highlight')
+        ).map((el) => el.textContent);
+
+        expect(primaryMarks).toEqual(['মেট্রোরেল']);
+        expect(relatedTitleMarks).toEqual(['মেট্রোরেল']);
+        expect(relatedSourceMarks).toEqual(['বিবিসি']);
+    });
 });

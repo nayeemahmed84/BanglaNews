@@ -3,6 +3,7 @@ import { Clock, Bookmark, TrendingUp, RotateCcw, Check, AlertTriangle, Sparkles,
 import { estimateReadingTime } from '../utils/readingTime';
 import { formatPublicationDate } from '../utils/dateUtils';
 import { analyzeArticleIntelligence } from '../utils/feedIntelligence';
+import { extractHighlightTerms, splitTextBySearchTerms } from '../utils/searchUtils';
 import {
     getCachedLocalAiConfig,
     hasConfiguredLocalLlm,
@@ -32,9 +33,10 @@ interface NewsCardProps {
     onOpenPhotoCard?: (article: NewsArticle) => void;
     onClick?: () => void;
     topAction?: React.ReactNode;
+    searchQuery?: string;
 }
 
-const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onMarkAsRead, onOpenPhotoCard, onClick, topAction }: NewsCardProps) => {
+const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onMarkAsRead, onOpenPhotoCard, onClick, topAction, searchQuery }: NewsCardProps) => {
     const { title, pubDate, isDateUnknown, image, source, sourceColor, category, isNew, isCached, sentiment, content } = news;
     const articleKey = String(news.id || news.link || '');
     const [lazySummary, setLazySummary] = useState('');
@@ -204,6 +206,24 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
 
     const displaySummary = fullSummary || news.summary || lazySummary;
     const isWholeArticleSummary = Boolean(fullSummary);
+    const highlightTerms = useMemo(
+        () => extractHighlightTerms(searchQuery || ''),
+        [searchQuery]
+    );
+    const renderHighlighted = (text: string) => {
+        if (!text || highlightTerms.length === 0) return text;
+        const segments = splitTextBySearchTerms(text, highlightTerms);
+        if (segments.length === 1 && !segments[0].matched) return text;
+        return segments.map((seg, idx) =>
+            seg.matched ? (
+                <mark key={idx} className="search-highlight">
+                    {seg.text}
+                </mark>
+            ) : (
+                seg.text
+            )
+        );
+    };
 
     const sentimentEmojis: Record<string, string> = {
         positive: '😊',
@@ -335,7 +355,7 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
             <div className="card-content">
                 <div className="card-meta">
                     <span className="source-name" style={{ color: sourceColor }}>
-                        {source}
+                        {renderHighlighted(source)}
                     </span>
                     <span className="dot">•</span>
                     <span className="pub-date">
@@ -405,7 +425,7 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
                     )}
                 </div>
 
-                <h3 className="card-title">{rewrittenTitle || title}</h3>
+                <h3 className="card-title">{renderHighlighted(rewrittenTitle || title)}</h3>
                 {displaySummary && (
                     <p
                         className={`card-summary ${isWholeArticleSummary ? 'card-summary--ai' : ''}`}
@@ -414,7 +434,7 @@ const NewsCard = ({ news, isRead, isBookmarked, isFocused, onToggleBookmark, onM
                         {isWholeArticleSummary && (
                             <Sparkles size={12} className="card-summary-ai-icon" aria-hidden="true" />
                         )}
-                        {displaySummary}
+                        {renderHighlighted(displaySummary)}
                     </p>
                 )}
             </div>

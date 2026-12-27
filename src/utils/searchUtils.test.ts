@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
     buildContextSnippet,
+    extractHighlightTerms,
     filterAndRankArticles,
     highlightSearchTerms,
     matchesAnyTopic,
     normalizeForSearch,
     parseSearchQuery,
+    splitTextBySearchTerms,
 } from './searchUtils';
 
 describe('searchUtils — UTF-8 multilingual normalization & robust query engine', () => {
@@ -128,5 +130,35 @@ describe('searchUtils — UTF-8 multilingual normalization & robust query engine
         expect(matchesAnyTopic(article, ['cafe'])).toBe(true);
         expect(matchesAnyTopic(article, ['ঢাকা'])).toBe(true);
         expect(matchesAnyTopic(article, ['ফুটবল'])).toBe(false);
+    });
+
+    it('extracts only positive highlight terms (excludes negated terms and boolean operators)', () => {
+        expect(extractHighlightTerms('')).toEqual([]);
+        expect(extractHighlightTerms('   ')).toEqual([]);
+        expect(extractHighlightTerms('"ঢাকা মেট্রো" রেল -যানজট OR বাস AND স্টেশন')).toEqual([
+            'ঢাকা মেট্রো',
+            'রেল',
+            'বাস',
+            'স্টেশন',
+        ]);
+    });
+
+    it('splits text into safe highlight segments preserving original Unicode casing and diacritics', () => {
+        expect(splitTextBySearchTerms('Café à Montréal', ['cafe', 'montreal'])).toEqual([
+            { text: 'Café', matched: true },
+            { text: ' à ', matched: false },
+            { text: 'Montréal', matched: true },
+        ]);
+
+        // Overlapping terms are merged cleanly
+        expect(splitTextBySearchTerms('বাংলাদেশ ক্রিকেট', ['বাংলা', 'বাংলাদেশ'])).toEqual([
+            { text: 'বাংলাদেশ', matched: true },
+            { text: ' ক্রিকেট', matched: false },
+        ]);
+
+        // Empty terms return single unmatched segment
+        expect(splitTextBySearchTerms('Hello <world>', [])).toEqual([
+            { text: 'Hello <world>', matched: false },
+        ]);
     });
 });
